@@ -91,7 +91,11 @@ impl App {
         {
             return None;
         }
-        let index = self.view_start + (row - area.y) as usize;
+        let row = (row - area.y) as usize;
+        if row < self.view_pad {
+            return None;
+        }
+        let index = self.view_start + row - self.view_pad;
         Some((index, (column - area.x) as usize))
     }
 

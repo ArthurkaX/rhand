@@ -312,7 +312,7 @@ fn a_jump_highlights_the_message_even_when_the_whole_feed_fits() {
     let highlighted = buffer
         .cell(ratatui::layout::Position {
             x: 5,
-            y: band.0 as u16,
+            y: (app.feed_area.y as usize + app.view_pad + band.0) as u16,
         })
         .is_some_and(|cell| cell.modifier.contains(ratatui::style::Modifier::REVERSED));
     assert!(
@@ -373,6 +373,28 @@ fn a_busy_turn_shows_the_activity_and_the_queue() {
     assert!(screen.contains("Running"), "{screen}");
     assert!(screen.contains("at the next step"), "{screen}");
     assert!(screen.contains("esc to interrupt"), "{screen}");
+}
+
+#[test]
+fn a_running_tool_without_output_has_no_empty_rows_under_it() {
+    let mut app = App::new("m".into(), None, 128_000, String::new());
+    app.begin_turn("go");
+    app.phase = Phase::Running {
+        command: "wait job 1".into(),
+        started: Instant::now(),
+    };
+    app.feed.start_tool(1, "wait job 1".into(), None, false);
+    let mut terminal = Terminal::new(TestBackend::new(70, 20)).unwrap();
+    terminal.draw(|frame| app.render(frame)).unwrap();
+    let rows = screen_text(&terminal);
+    let header = rows
+        .iter()
+        .position(|row| row.contains("Running 1 shell command"))
+        .expect("the running summary");
+    assert!(
+        rows[header + 1].contains('┆'),
+        "the marker follows the running summary with no blank rows: {rows:#?}"
+    );
 }
 
 #[test]
@@ -458,11 +480,12 @@ fn a_selection_is_highlighted_in_the_feed() {
     });
     terminal.draw(|frame| app.render(frame)).unwrap();
     let buffer = terminal.backend().buffer();
+    let y = (app.feed_area.y as usize + app.view_pad) as u16;
     let reversed = buffer
-        .cell(ratatui::layout::Position { x: 2, y: 0 })
+        .cell(ratatui::layout::Position { x: 2, y })
         .is_some_and(|c| c.modifier.contains(Modifier::REVERSED));
     assert!(reversed, "the selected cells must be reversed");
-    let plain = buffer.cell(ratatui::layout::Position { x: 12, y: 0 });
+    let plain = buffer.cell(ratatui::layout::Position { x: 12, y });
     assert!(plain.is_some_and(|c| !c.modifier.contains(Modifier::REVERSED)));
 }
 

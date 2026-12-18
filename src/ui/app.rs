@@ -180,6 +180,8 @@ pub struct App {
     ctrl_c: Option<Instant>,
     feed_area: Rect,
     view_start: usize,
+    /// Blank rows above a feed shorter than the viewport, so it sits at the bottom.
+    view_pad: usize,
     /// The directory of the session the agent is in, so the picker can skip it.
     current_session: PathBuf,
     /// Where the agent works: `@files` and the picker's folder filter use it.
@@ -241,6 +243,7 @@ impl App {
             ctrl_c: None,
             feed_area: Rect::default(),
             view_start: 0,
+            view_pad: 0,
             current_session: PathBuf::new(),
             cwd: PathBuf::new(),
             overlay: Overlay::None,
@@ -1741,17 +1744,18 @@ impl App {
         let start = total.saturating_sub(height + self.scroll);
         self.view_start = start;
         let end = (start + height).min(total);
-        let mut out: Vec<TextLine<'static>> = lines[start..end]
-            .iter()
-            .enumerate()
-            .map(|(offset, line)| {
-                let index = start + offset;
-                let focused = band.is_some_and(|(first, last)| index >= first && index < last);
-                to_text_line(
-                    line, selection, index, &matches, query_len, current, focused,
-                )
-            })
+        let pad = height.saturating_sub(end - start);
+        self.view_pad = pad;
+        let mut out: Vec<TextLine<'static>> = std::iter::repeat_with(TextLine::default)
+            .take(pad)
             .collect();
+        out.extend(lines[start..end].iter().enumerate().map(|(offset, line)| {
+            let index = start + offset;
+            let focused = band.is_some_and(|(first, last)| index >= first && index < last);
+            to_text_line(
+                line, selection, index, &matches, query_len, current, focused,
+            )
+        }));
         if self.scroll > 0 && !out.is_empty() {
             let hint = format!("  ↓ {} newer lines · PgDn or Ctrl-End", self.scroll);
             *out.last_mut().expect("a visible line") =

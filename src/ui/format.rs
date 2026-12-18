@@ -6,7 +6,10 @@ use std::time::Duration;
 
 use crate::events::ToolResult;
 
-/// `5s`, `1m 02s`, `1h 02m`.
+/// A span of time the way freehand writes it: `5s`, `1m 02s`, `1h 02m`.
+///
+/// Whole seconds only; minutes and seconds are zero-padded once a larger unit
+/// leads the string.
 pub(super) fn duration(d: Duration) -> String {
     let s = d.as_secs();
     if s < 60 {
@@ -242,8 +245,16 @@ pub(super) fn code_blocks(text: &str) -> Vec<(String, String)> {
 
 #[cfg(test)]
 mod tests {
-    use super::short_path;
+    use super::{duration, short_path};
     use std::path::Path;
+    use std::time::Duration;
+
+    #[test]
+    fn writes_durations_like_freehand() {
+        assert_eq!(duration(Duration::from_secs(5)), "5s");
+        assert_eq!(duration(Duration::from_secs(62)), "1m 02s");
+        assert_eq!(duration(Duration::from_secs(3720)), "1h 02m");
+    }
 
     #[test]
     fn suggests_the_nearest_command() {

@@ -7,6 +7,7 @@ use std::time::Duration;
 use ratatui::style::Style;
 
 use crate::events::ToolResult;
+use crate::ui::format::duration;
 use crate::ui::line::{self, LogLine, Span};
 use crate::ui::help;
 use crate::ui::markdown;
@@ -913,17 +914,6 @@ fn summary_text(calls: &[Call], active: bool) -> Vec<Span> {
         spans.push(Span::new("…", line::dim()));
     }
     spans
-}
-
-fn duration(d: Duration) -> String {
-    let s = d.as_secs();
-    if s < 60 {
-        format!("{s}s")
-    } else if s < 3600 {
-        format!("{}m {:02}s", s / 60, s % 60)
-    } else {
-        format!("{}h {:02}m", s / 3600, (s % 3600) / 60)
-    }
 }
 
 #[cfg(test)]

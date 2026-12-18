@@ -260,28 +260,31 @@ async fn real_main() -> Result<()> {
         // A pipe or a file: the line-based REPL, one history across tasks.
         return ui::repl::run(agent, std::io::stdout().is_terminal()).await;
     }
-    let answer = agent.run(task).await?;
-    print_answer(&answer);
-    loop {
-        agent.poll_jobs();
-        if !agent.has_running_jobs() && !agent.has_pending_events() {
-            break;
-        }
-        if !agent.has_pending_events()
-            && !agent.wait_for_job_event(agent.background_timeout()).await
-        {
-            agent.shutdown_jobs();
-            break;
-        }
-        let Some(turn) = agent.take_harness_turn(None) else {
-            break;
-        };
-        let answer = agent.run_harness(turn).await?;
+    let headless: Result<()> = async {
+        let answer = agent.run(task).await?;
         print_answer(&answer);
+        loop {
+            agent.poll_jobs();
+            if !agent.has_running_jobs() && !agent.has_pending_events() {
+                break;
+            }
+            if !agent.has_pending_events()
+                && !agent.wait_for_job_event(agent.background_timeout()).await
+            {
+                break;
+            }
+            let Some(turn) = agent.take_harness_turn(None) else {
+                break;
+            };
+            let answer = agent.run_harness(turn).await?;
+            print_answer(&answer);
+        }
+        Ok(())
     }
+    .await;
     agent.report_jobs();
     agent.shutdown_jobs();
-    Ok(())
+    headless
 }
 
 /// Prints the final answer to stdout, keeping streamed-log line formatting intact.

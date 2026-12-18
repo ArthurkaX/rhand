@@ -1857,6 +1857,11 @@ impl Agent {
         self.detect_job_finishes(None);
     }
 
+    #[cfg(test)]
+    pub(crate) fn queue_test_notice(&mut self, note: &str) {
+        self.job_notices.push(note.to_string());
+    }
+
     /// Whether a background job event is waiting for the model.
     pub fn has_pending_events(&self) -> bool {
         !self.job_notices.is_empty()

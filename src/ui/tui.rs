@@ -52,6 +52,15 @@ fn pending_turn(agent: &mut Agent, user: Option<String>) -> Option<PendingTurn> 
     }
 }
 
+/// An idle tick with pending events starts a harness turn from the notes and
+/// an already submitted queued message; the input draft is never touched.
+fn idle_wake(agent: &mut Agent, app: &mut App) -> Option<PendingTurn> {
+    if !agent.has_pending_events() {
+        return None;
+    }
+    pending_turn(agent, app.next_queued())
+}
+
 pub async fn run(
     mut agent: Agent,
     mut rx: UnboundedReceiver<Event>,
@@ -206,11 +215,8 @@ async fn event_loop(
             }
             _ = tick.tick() => {
                 agent.poll_jobs();
-                if agent.has_pending_events() {
-                    let user = app.take_draft();
-                    next = agent
-                        .take_harness_turn(user)
-                        .map(PendingTurn::Harness);
+                if let Some(turn) = idle_wake(agent, app) {
+                    next = Some(turn);
                 }
                 dirty = app.animating();
             }
@@ -636,4 +642,50 @@ fn restore() {
         cursor::Show
     );
     let _ = terminal::disable_raw_mode();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::events::Null;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    fn test_agent(name: &str) -> (Agent, std::path::PathBuf) {
+        static COUNTER: AtomicU32 = AtomicU32::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let root =
+            std::env::temp_dir().join(format!("rh-tui-test-{}-{n}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let work = root.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let (session, _) =
+            crate::session::Session::create_in(&root.join("state"), &work, "test-model").unwrap();
+        let agent = Agent::new(
+            crate::config::test_config(),
+            reqwest::Client::new(),
+            session,
+            work,
+            Box::new(Null),
+        )
+        .unwrap();
+        (agent, root)
+    }
+
+    #[test]
+    fn idle_event_keeps_the_draft_and_starts_a_turn() {
+        let mut app = App::new("m".into(), None, 1000, String::new());
+        app.set_input("half typed message");
+        let (mut agent, root) = test_agent("draft-wake");
+        agent.queue_test_notice("[harness] job 1 output:\nhello");
+        let turn = idle_wake(&mut agent, &mut app).expect("a harness turn");
+        match turn {
+            PendingTurn::Harness(harness) => {
+                assert_eq!(harness.notes, "[harness] job 1 output:\nhello");
+                assert!(harness.user.is_none());
+            }
+            PendingTurn::User(_) => panic!("expected a harness turn"),
+        }
+        assert_eq!(app.input_text(), "half typed message");
+        let _ = std::fs::remove_dir_all(root);
+    }
 }

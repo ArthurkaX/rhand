@@ -759,15 +759,9 @@ impl App {
         self.set_status(State::Working);
     }
 
-    /// Takes the text being typed in the input, if any, for a harness turn.
-    pub(super) fn take_draft(&mut self) -> Option<String> {
-        if self.input.is_blank() {
-            return None;
-        }
-        let text = self.expand_pastes(&self.input.text());
-        self.input.clear();
-        self.menu = None;
-        Some(text)
+    #[cfg(test)]
+    pub(super) fn input_text(&self) -> String {
+        self.input.text()
     }
 
     pub(super) fn end_turn(&mut self, outcome: &TurnOutcome) {

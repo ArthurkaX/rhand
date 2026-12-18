@@ -217,6 +217,10 @@ pub struct File {
     output_limit: Option<usize>,
     /// Seconds a bash command or job wait runs before returning control.
     check_interval: Option<u64>,
+    /// Whether a long command is watched by a thin side request instead of waking the model.
+    watch: Option<bool>,
+    /// Seconds of silent waiting before watch wakes the model anyway.
+    watch_max: Option<u64>,
     /// Deprecated: parsed for compatibility with old configs and ignored.
     #[allow(dead_code)]
     default_timeout: Option<u64>,
@@ -247,6 +251,8 @@ impl File {
             max_turns,
             output_limit,
             check_interval,
+            watch,
+            watch_max,
             default_timeout,
             price
         );
@@ -305,6 +311,10 @@ pub struct Config {
     pub output_limit: usize,
     /// Seconds a bash command or job wait runs before returning control.
     pub check_interval: u64,
+    /// Watch long commands with a thin side request instead of waking the model.
+    pub watch: bool,
+    /// Maximum silent wait before watch wakes the model anyway.
+    pub watch_max: u64,
     #[allow(dead_code)] // used by the meter in step 3
     pub price: Option<Price>,
     /// Extra headers sent with every provider request (`[headers]`).
@@ -434,6 +444,8 @@ fn load_layers(
         max_turns: file.max_turns.unwrap_or(300),
         output_limit: file.output_limit.unwrap_or(40_000),
         check_interval: file.check_interval.filter(|&s| s > 0).unwrap_or(60),
+        watch: file.watch.unwrap_or(true),
+        watch_max: file.watch_max.filter(|&s| s > 0).unwrap_or(1800),
         price,
         headers,
     })
@@ -503,6 +515,8 @@ pub fn test_config() -> Config {
         max_turns: 300,
         output_limit: 40_000,
         check_interval: 60,
+        watch: true,
+        watch_max: 1800,
         price: None,
         headers: HeaderMap::new(),
     }
@@ -542,6 +556,32 @@ mod tests {
             "provider = \"openai\"\nmodel = \"gpt-5\"\napi_key = \"k\"\ncheck_interval = 0\n",
         );
         assert_eq!(load_file(&zero).unwrap().check_interval, 60);
+        let _ = std::fs::remove_file(zero);
+    }
+
+    #[test]
+    fn reads_watch_settings() {
+        let default = temp(
+            "watch-default.toml",
+            "provider = \"openai\"\nmodel = \"gpt-5\"\napi_key = \"k\"\n",
+        );
+        let loaded = load_file(&default).unwrap();
+        assert!(loaded.watch);
+        assert_eq!(loaded.watch_max, 1800);
+        let _ = std::fs::remove_file(default);
+        let cfg = temp(
+            "watch.toml",
+            "provider = \"openai\"\nmodel = \"gpt-5\"\napi_key = \"k\"\nwatch = false\nwatch_max = 90\n",
+        );
+        let loaded = load_file(&cfg).unwrap();
+        assert!(!loaded.watch);
+        assert_eq!(loaded.watch_max, 90);
+        let _ = std::fs::remove_file(cfg);
+        let zero = temp(
+            "watch-zero.toml",
+            "provider = \"openai\"\nmodel = \"gpt-5\"\napi_key = \"k\"\nwatch_max = 0\n",
+        );
+        assert_eq!(load_file(&zero).unwrap().watch_max, 1800);
         let _ = std::fs::remove_file(zero);
     }
 

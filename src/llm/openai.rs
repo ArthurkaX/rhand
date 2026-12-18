@@ -298,7 +298,7 @@ pub fn build_body(
         };
         body[key] = json!(max_tokens);
     }
-    if let Some(effort) = &cfg.effort
+    if let Some(effort) = options.effort.or(cfg.effort.as_deref())
         && !effort.is_empty()
         && let Value::Object(fields) = effort_fields(&cfg.base_url, &cfg.model, effort)
     {

@@ -93,6 +93,8 @@ pub struct RequestOptions {
     pub tools: ToolChoice,
     pub include_tools: bool,
     pub max_tokens: Option<u32>,
+    /// Per-request effort override; `None` uses the configured effort.
+    pub effort: Option<&'static str>,
 }
 
 impl RequestOptions {
@@ -101,6 +103,7 @@ impl RequestOptions {
             tools,
             include_tools: true,
             max_tokens: None,
+            effort: None,
         }
     }
 
@@ -109,6 +112,16 @@ impl RequestOptions {
             tools: ToolChoice::None,
             include_tools: false,
             max_tokens: Some(max_tokens),
+            effort: None,
+        }
+    }
+
+    pub fn watch() -> Self {
+        Self {
+            tools: ToolChoice::None,
+            include_tools: false,
+            max_tokens: Some(1024),
+            effort: Some("low"),
         }
     }
 }

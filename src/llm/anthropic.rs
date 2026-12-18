@@ -177,7 +177,7 @@ pub fn build_body(
         "stream": true,
         "thinking": {"type": "adaptive"},
     });
-    if let Some(effort) = &cfg.effort {
+    if let Some(effort) = options.effort.or(cfg.effort.as_deref()) {
         body["output_config"] = json!({"effort": effort});
     }
     if is_official(&cfg.base_url) {

@@ -57,7 +57,11 @@ pub enum Event {
     /// The model's reasoning, shown dim.
     Thinking(String),
     ToolStart { n: u32, command: String, detach: bool },
+    /// The tail of a running command's output, for the activity line.
+    ToolOutput { n: u32, output: String },
     ToolDone(ToolResult),
+    /// Waiting before a provider retry (`seconds` left, the reason in `text`).
+    Retry { seconds: u64, text: String },
     /// A detached job was started.
     Detached { n: u32, job: u32, pid: u32, log: PathBuf },
     /// A prune-only call: nothing ran.
@@ -125,6 +129,8 @@ impl Sink for Headless {
             Event::ToolStart { n, command, detach } => {
                 eprintln!("#{n} $ {command}{}", if detach { " [detach]" } else { "" });
             }
+            Event::ToolOutput { .. } => {}
+            Event::Retry { text, .. } => eprintln!("[rh] {text}"),
             Event::ToolDone(t) => {
                 eprintln!("{}", t.head);
                 if t.error.is_none() {

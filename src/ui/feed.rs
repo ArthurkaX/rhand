@@ -50,6 +50,8 @@ pub enum Item {
     Notice { text: String, kind: NoticeKind },
     /// The turn's last branch: how it ended.
     Receipt { receipt: Receipt, elapsed: Duration },
+    /// Your own `!` command: run here, not by the model.
+    Shell { command: String, output: String, exit: Option<i32> },
     /// A command's answer, rendered as Markdown outside a turn.
     Local(String),
 }
@@ -106,6 +108,14 @@ impl Feed {
             self.items.push(Item::ToolRun(vec![call]));
         }
         self.cache = None;
+    }
+
+    pub fn finish_shell(&mut self, output: String, exit: Option<i32>) {
+        if let Some(Item::Shell { output: body, exit: code, .. }) = self.items.last_mut() {
+            *body = output;
+            *code = exit;
+            self.cache = None;
+        }
     }
 
     /// Attaches an outcome to its running call; false when there was no such call.
@@ -326,6 +336,25 @@ fn outside_lines(lines: &mut Vec<LogLine>, item: &Item, width: usize, expanded: 
                     out.push(span.text, span.style);
                 }
                 lines.push(out);
+            }
+        }
+        Item::Shell { command, output, exit } => {
+            lines.push(pieces(&[
+                (" ! ", line::shell().add_modifier(ratatui::style::Modifier::BOLD)),
+                (command, line::shell()),
+            ]));
+            let body: Vec<&str> = output.lines().collect();
+            let start = body.len().saturating_sub(20);
+            for text in &body[start..] {
+                lines.push(LogLine::new(
+                    format!(" │    {}", line::cut(&line::clean(text, 0), width.saturating_sub(6))),
+                    line::dim(),
+                ));
+            }
+            if let Some(code) = exit
+                && *code != 0
+            {
+                lines.push(LogLine::new(format!(" │    exit {code}"), line::error()));
             }
         }
         Item::ToolRun(calls) => tool_run(lines, calls, width, expanded),

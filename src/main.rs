@@ -148,6 +148,10 @@ async fn real_main() -> Result<()> {
 
     let cwd = std::env::current_dir().context("current directory")?;
     let info = (cfg.model.clone(), cfg.effort.clone(), cfg.context_window, cfg.theme.clone());
+    let host = reqwest::Url::parse(&cfg.base_url)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_string))
+        .unwrap_or_default();
     let client = reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(30))
         .build()
@@ -204,6 +208,7 @@ async fn real_main() -> Result<()> {
             effort,
             window,
             picker,
+            host,
         )
         .await;
     }

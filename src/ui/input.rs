@@ -17,6 +17,13 @@ pub const COMMANDS: [(&str, &str); 8] = [
 const HISTORY_LIMIT: usize = 200;
 const FILES_LIMIT: usize = 800;
 
+/// One soft-wrapped row of the input.
+pub struct Visual {
+    pub text: String,
+    /// Display column of the cursor, when it is on this row.
+    pub cursor: Option<usize>,
+}
+
 pub struct Editor {
     pub lines: Vec<String>,
     pub row: usize,
@@ -180,6 +187,41 @@ impl Editor {
         let end = byte_index(self.line(), self.col);
         self.lines[self.row].replace_range(..end, "");
         self.col = 0;
+    }
+
+    /// Soft-wrapped rows for an input `width` cells wide, with the cursor's
+    /// column marked on the row it falls on.
+    pub fn visual_rows(&self, width: usize) -> Vec<Visual> {
+        let width = width.max(1);
+        let mut rows = Vec::new();
+        for (index, line) in self.lines.iter().enumerate() {
+            let mut text = String::new();
+            let mut used = 0usize;
+            let mut cursor = None;
+            let mut at = 0usize;
+            for ch in line.chars() {
+                let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+                if used + w > width && used > 0 {
+                    rows.push(Visual { text: std::mem::take(&mut text), cursor });
+                    cursor = None;
+                    used = 0;
+                }
+                if index == self.row && at == self.col {
+                    cursor = Some(used);
+                }
+                text.push(ch);
+                used += w;
+                at += 1;
+            }
+            if index == self.row && at == self.col {
+                cursor = Some(used);
+            }
+            rows.push(Visual { text, cursor });
+        }
+        if rows.is_empty() {
+            rows.push(Visual { text: String::new(), cursor: Some(0) });
+        }
+        rows
     }
 
     /// Replaces the characters `start..end` of the current line and puts the
@@ -413,6 +455,31 @@ mod tests {
         e.end();
         e.delete();
         assert_eq!(e.text(), "abcdef");
+    }
+
+    #[test]
+    fn wraps_the_input_and_places_the_cursor() {
+        let mut e = editor("abcdef");
+        e.col = 4;
+        let rows = e.visual_rows(3);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].text, "abc");
+        assert_eq!(rows[0].cursor, None);
+        assert_eq!(rows[1].text, "def");
+        assert_eq!(rows[1].cursor, Some(1));
+
+        let mut e = editor("ab");
+        e.col = 2;
+        let rows = e.visual_rows(3);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].cursor, Some(2));
+
+        let mut e = editor("ab\ncd");
+        e.row = 1;
+        e.col = 1;
+        let rows = e.visual_rows(8);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].cursor, Some(1));
     }
 
     #[test]

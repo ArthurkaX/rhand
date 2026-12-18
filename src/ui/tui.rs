@@ -3,8 +3,11 @@
 
 use std::time::Duration;
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use anyhow::{Context, Result};
-use crossterm::event::EventStream;
+use crossterm::event::{Event as TermEvent, EventStream, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::{cursor, execute, terminal};
 use futures_util::StreamExt;
 use ratatui::Terminal;
@@ -26,8 +29,9 @@ pub async fn run(
     effort: Option<String>,
     window: u64,
     picker: bool,
+    host: String,
 ) -> Result<()> {
-    let mut app = App::new(model, effort, window);
+    let mut app = App::new(model, effort, window, host);
     app.announce_idle();
     // The banner and the resume notice were queued before the app existed.
     let mut early = Vec::new();
@@ -97,7 +101,14 @@ async fn event_loop(
                 match event {
                     Some(Ok(event)) => match app.on_term(event) {
                         Action::Task(task) => next = Some(task),
+                        Action::Shell(command) => {
+                            run_shell(app, terminal, events, tick, &command).await?;
+                            next = app.next_queued();
+                        }
                         Action::Quit => return Ok(()),
+                        Action::Clear => {
+                            terminal.clear()?;
+                        }
                         Action::Interrupt | Action::None => {}
                     },
                     Some(Err(e)) => return Err(e).context("reading terminal events"),
@@ -192,6 +203,9 @@ async fn run_turn(
                                 break TurnOutcome::Interrupted;
                             }
                             Action::Interrupt => break TurnOutcome::Interrupted,
+                            Action::Clear => {
+                                terminal.clear()?;
+                            }
                             _ => {}
                         },
                         Some(Err(e)) => return Err(e).context("reading terminal events"),
@@ -210,6 +224,58 @@ async fn run_turn(
 }
 
 /// Applies every queued event; true when there was at least one.
+/// Your own `!` command: a local bash, its output in the feed, the model never
+/// sees it. Esc or Ctrl-C kills it.
+async fn run_shell(
+    app: &mut App,
+    terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
+    events: &mut EventStream,
+    tick: &mut tokio::time::Interval,
+    command: &str,
+) -> Result<()> {
+    app.begin_shell(command);
+    draw(terminal, app)?;
+    let cwd = app.cwd().to_path_buf();
+    let command = command.to_string();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&cancel);
+    let handle = tokio::task::spawn_blocking(move || {
+        let cancelled = || flag.load(Ordering::SeqCst);
+        crate::bash::run_in_pty(
+            &command,
+            &cwd,
+            Duration::from_secs(600),
+            30_000,
+            &cancelled,
+            &|_| {},
+        )
+    });
+    tokio::pin!(handle);
+    let outcome = loop {
+        tokio::select! {
+            result = &mut handle => break result,
+            event = events.next() => {
+                if let Some(Ok(TermEvent::Key(key))) = event
+                    && key.kind == KeyEventKind::Press
+                    && (key.code == KeyCode::Esc
+                        || (key.modifiers.contains(KeyModifiers::CONTROL)
+                            && key.code == KeyCode::Char('c')))
+                {
+                    cancel.store(true, Ordering::SeqCst);
+                }
+                draw(terminal, app)?;
+            }
+            _ = tick.tick() => draw(terminal, app)?,
+        }
+    };
+    match outcome {
+        Ok(Ok(run)) => app.finish_shell(run.output, run.exit_code),
+        Ok(Err(e)) => app.finish_shell(format!("failed to run: {e:#}"), None),
+        Err(e) => app.finish_shell(format!("join error: {e}"), None),
+    }
+    Ok(())
+}
+
 fn drain(rx: &mut UnboundedReceiver<Event>, app: &mut App) -> bool {
     let mut any = false;
     while let Ok(event) = rx.try_recv() {

@@ -53,6 +53,7 @@ pub fn run_in_pty(
     timeout: Duration,
     output_limit: usize,
     cancelled: &dyn Fn() -> bool,
+    on_output: &dyn Fn(&str),
 ) -> Result<RunOutcome> {
     let pty = openpty(Some(&WINSIZE), None::<&nix::sys::termios::Termios>).context("openpty")?;
     let master = pty.master;
@@ -91,6 +92,7 @@ pub fn run_in_pty(
     let mut killed = false;
     let mut drain_until: Option<Instant> = None;
     let mut eof = false;
+    let mut last_live = start;
 
     loop {
         if status.is_none()
@@ -143,7 +145,21 @@ pub fn run_in_pty(
                     eof = true;
                     break;
                 }
-                Ok(n) => out.extend_from_slice(&buf[..n]),
+                Ok(n) => {
+                    out.extend_from_slice(&buf[..n]);
+                    if last_live.elapsed() >= Duration::from_millis(120) {
+                        last_live = Instant::now();
+                        // The tail of what has been printed so far, escapes and all.
+                        let tail: String = out
+                            .iter()
+                            .rev()
+                            .take(4096)
+                            .rev()
+                            .map(|b| char::from(*b))
+                            .collect();
+                        on_output(&strip_ansi(&tail));
+                    }
+                }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break,
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                 // EIO: the slave side is gone.
@@ -249,13 +265,15 @@ mod tests {
         false
     }
 
+    fn quiet(_: &str) {}
+
     fn dir() -> &'static Path {
         Path::new("/tmp")
     }
 
     #[test]
     fn runs_command_and_reports_exit() {
-        let out = run_in_pty("echo hello; exit 3", dir(), Duration::from_secs(10), 20_000, &never).unwrap();
+        let out = run_in_pty("echo hello; exit 3", dir(), Duration::from_secs(10), 20_000, &never, &quiet).unwrap();
         assert_eq!(out.exit_code, Some(3));
         assert!(!out.timed_out);
         assert!(out.output.contains("hello"), "{}", out.output);
@@ -264,8 +282,8 @@ mod tests {
 
     #[test]
     fn shell_state_does_not_leak_between_calls() {
-        let _ = run_in_pty("X=1; cd /tmp", dir(), Duration::from_secs(5), 1000, &never).unwrap();
-        let out = run_in_pty("echo \"X=${X-unset}\"; pwd", dir(), Duration::from_secs(5), 1000, &never).unwrap();
+        let _ = run_in_pty("X=1; cd /tmp", dir(), Duration::from_secs(5), 1000, &never, &quiet).unwrap();
+        let out = run_in_pty("echo \"X=${X-unset}\"; pwd", dir(), Duration::from_secs(5), 1000, &never, &quiet).unwrap();
         assert!(out.output.contains("X=unset"));
         assert!(out.output.contains("/tmp"));
     }
@@ -273,7 +291,7 @@ mod tests {
     #[test]
     fn timeout_kills_sleep() {
         let start = Instant::now();
-        let out = run_in_pty("echo before; sleep 30", dir(), Duration::from_millis(400), 10_000, &never).unwrap();
+        let out = run_in_pty("echo before; sleep 30", dir(), Duration::from_millis(400), 10_000, &never, &quiet).unwrap();
         assert!(out.timed_out);
         assert!(start.elapsed() < Duration::from_secs(5));
         assert!(out.output.contains("before"));
@@ -288,9 +306,14 @@ mod tests {
             setter.store(true, std::sync::atomic::Ordering::SeqCst);
         });
         let start = Instant::now();
-        let out = run_in_pty("echo before; sleep 30", dir(), Duration::from_secs(60), 10_000, &|| {
-            flag.load(std::sync::atomic::Ordering::SeqCst)
-        })
+        let out = run_in_pty(
+            "echo before; sleep 30",
+            dir(),
+            Duration::from_secs(60),
+            10_000,
+            &|| flag.load(std::sync::atomic::Ordering::SeqCst),
+            &quiet,
+        )
         .unwrap();
         assert!(out.cancelled);
         assert!(!out.timed_out);
@@ -300,7 +323,7 @@ mod tests {
 
     #[test]
     fn strips_ansi_from_pty_output() {
-        let out = run_in_pty("printf '\\033[31mred\\033[0m\\r\\n'", dir(), Duration::from_secs(5), 1000, &never).unwrap();
+        let out = run_in_pty("printf '\\033[31mred\\033[0m\\r\\n'", dir(), Duration::from_secs(5), 1000, &never, &quiet).unwrap();
         assert_eq!(out.output, "red\n");
     }
 
@@ -325,7 +348,7 @@ mod tests {
 
     #[test]
     fn truncates_long_output() {
-        let out = run_in_pty("seq 1 20000", dir(), Duration::from_secs(10), 200, &never).unwrap();
+        let out = run_in_pty("seq 1 20000", dir(), Duration::from_secs(10), 200, &never, &quiet).unwrap();
         assert!(out.full_chars > 200);
         assert!(out.output.contains("chars cut"));
         assert!(out.output.starts_with("1\n2\n"));

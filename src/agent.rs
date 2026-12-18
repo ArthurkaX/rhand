@@ -4,7 +4,7 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use serde_json::Value;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -62,10 +62,17 @@ pub struct Agent {
     /// Set to stop the command of the current turn (Ctrl-C).
     cancel: Arc<AtomicBool>,
     /// Where turn events go: stderr when headless, the feed in the TUI.
-    sink: Box<dyn Sink>,
+    sink: Arc<Mutex<Box<dyn Sink>>>,
 }
 
 impl Agent {
+    fn emit(&self, event: Event) {
+        match self.sink.lock() {
+            Ok(mut sink) => sink.emit(event),
+            Err(poisoned) => poisoned.into_inner().emit(event),
+        }
+    }
+
     pub fn new(
         cfg: Config,
         client: reqwest::Client,
@@ -142,7 +149,7 @@ impl Agent {
             total: Usage::default(),
             started: Instant::now(),
             cancel: Arc::new(AtomicBool::new(false)),
-            sink,
+            sink: Arc::new(Mutex::new(sink)),
         };
         // Resuming marks the session as the newest and records the model in use.
         agent.persist();
@@ -165,7 +172,7 @@ impl Agent {
                 match self.complete(ToolChoice::Auto).await {
                     Ok(r) => break r,
                     Err(e) if !retried_thinking && is_thinking_error(&e) => {
-                        self.sink.emit(Event::Notice(
+                        self.emit(Event::Notice(
                             "thinking signature rejected: dropping all thinking blocks and retrying"
                                 .into(),
                         ));
@@ -186,7 +193,7 @@ impl Agent {
             self.total.plus(reply.usage);
             self.turns_done += 1;
             if let Some(text) = thinking_text(&reply) {
-                self.sink.emit(Event::Thinking(text));
+                self.emit(Event::Thinking(text));
             }
             let truncated = reply.stop_reason.as_deref() == Some("max_tokens");
             let tool_uses: Vec<(String, Value)> = reply
@@ -220,7 +227,7 @@ impl Agent {
                     ));
                     continue;
                 }
-                self.sink.emit(Event::Meter(meter));
+                self.emit(Event::Meter(meter));
                 let text = reply.text();
                 if text.trim().is_empty() {
                     bail!("model returned an empty reply without calling bash");
@@ -242,7 +249,7 @@ impl Agent {
             results.push(Block::Text(meter_line));
             self.history.push(Msg { role: Role::User, blocks: results });
             self.persist();
-            self.sink.emit(Event::Meter(meter));
+            self.emit(Event::Meter(meter));
         }
 
         bail!("no final answer after {} turns", self.cfg.max_turns)
@@ -251,20 +258,28 @@ impl Agent {
     /// One provider request, streaming the reply's text to the sink.
     async fn complete(&mut self, tools: ToolChoice) -> Result<Reply> {
         let mut printed = false;
-        let sink = &mut self.sink;
+        let sink = Arc::clone(&self.sink);
         let provider: &dyn Provider = &*self.provider;
-        // Disjoint field borrows: provider/system/history immutable beside the sink.
         let result = provider
-            .complete(&self.system, &self.history, tools, &mut |event: Progress<'_>| match event {
-                Progress::Text(text) => {
-                    printed = true;
-                    sink.emit(Event::Text(text.to_string()));
+            .complete(&self.system, &self.history, tools, &mut |event: Progress<'_>| {
+                let mut sink = match sink.lock() {
+                    Ok(sink) => sink,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                match event {
+                    Progress::Text(text) => {
+                        printed = true;
+                        sink.emit(Event::Text(text.to_string()));
+                    }
+                    Progress::Notice(notice) => sink.emit(Event::Notice(notice.to_string())),
+                    Progress::Retry { seconds, text } => {
+                        sink.emit(Event::Retry { seconds, text: text.to_string() })
+                    }
                 }
-                Progress::Notice(notice) => sink.emit(Event::Notice(notice.to_string())),
             })
             .await;
         if printed {
-            sink.emit(Event::TextEnd);
+            self.emit(Event::TextEnd);
         }
         result
     }
@@ -286,7 +301,7 @@ impl Agent {
 
         if prune_only {
             let report = self.forget(&forget, note.as_deref());
-            self.sink.emit(Event::Prune { n, report: report.clone() });
+            self.emit(Event::Prune { n, report: report.clone() });
             return Block::ToolResult {
                 id: id.to_string(),
                 n,
@@ -306,7 +321,7 @@ impl Agent {
             }
         }
         if let Some(tool) = result {
-            self.sink.emit(Event::ToolDone(tool));
+            self.emit(Event::ToolDone(tool));
         }
         block
     }
@@ -314,7 +329,7 @@ impl Agent {
     /// A call that never ran: the model gets the reason, the feed a failed tool line.
     fn failed(&mut self, id: &str, n: u32, message: String) -> Block {
         let head = format!("#{n} {message}");
-        self.sink.emit(Event::ToolDone(ToolResult {
+        self.emit(Event::ToolDone(ToolResult {
             n,
             head: head.clone(),
             exit: None,
@@ -331,7 +346,7 @@ impl Agent {
 
     async fn run_command(&mut self, id: &str, n: u32, parsed: BashInput) -> (Block, Option<ToolResult>) {
         if parsed.detach.unwrap_or(false) {
-            self.sink.emit(Event::ToolStart {
+            self.emit(Event::ToolStart {
                 n,
                 command: parsed.command.clone(),
                 detach: true,
@@ -352,7 +367,7 @@ impl Agent {
                     return (self.failed(id, n, format!("detach failed: {e}")), None);
                 }
             };
-            self.sink.emit(Event::Detached {
+            self.emit(Event::Detached {
                 n,
                 job: job_id,
                 pid: det.pid,
@@ -367,7 +382,7 @@ impl Agent {
             return (Block::ToolResult { id: id.to_string(), n, content, is_error: false }, None);
         }
 
-        self.sink.emit(Event::ToolStart {
+        self.emit(Event::ToolStart {
             n,
             command: parsed.command.clone(),
             detach: false,
@@ -383,9 +398,15 @@ impl Agent {
         // A fresh flag per command: an interrupted turn can only stop its own command.
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel = cancel.clone();
+        let live = Arc::clone(&self.sink);
         let outcome: RunOutcome = match tokio::task::spawn_blocking(move || {
             let cancelled = || cancel.load(Ordering::SeqCst);
-            bash::run_in_pty(&command, &cwd, Duration::from_secs(timeout), limit, &cancelled)
+            let on_output = |text: &str| {
+                if let Ok(mut sink) = live.lock() {
+                    sink.emit(Event::ToolOutput { n, output: text.to_string() });
+                }
+            };
+            bash::run_in_pty(&command, &cwd, Duration::from_secs(timeout), limit, &cancelled, &on_output)
         })
         .await
         {
@@ -410,7 +431,7 @@ impl Agent {
             content.push('\n');
             content.push_str(&format!("full output: {}", full_path.display()));
             if let Err(e) = session::write_full(&full_path, &outcome.full) {
-                self.sink.emit(Event::Notice(format!("warning: {e:#}")));
+                self.emit(Event::Notice(format!("warning: {e:#}")));
             }
             full = Some(full_path);
         } else {
@@ -516,7 +537,7 @@ impl Agent {
         if estimated <= limit {
             return Ok(());
         }
-        self.sink.emit(Event::Compacting {
+        self.emit(Event::Compacting {
             estimated,
             limit,
             percent: (self.cfg.compact_at * 100.0).round() as u8,
@@ -527,13 +548,21 @@ impl Agent {
         loop {
             let mut probe = self.history.clone();
             probe.push(Msg::user_text(COMPACT_PROMPT));
-            let sink = &mut self.sink;
+            let sink = Arc::clone(&self.sink);
             match self
                 .provider
                 .complete(&self.system, &probe, ToolChoice::None, &mut |event: Progress<'_>| {
+                    let mut sink = match sink.lock() {
+                        Ok(sink) => sink,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
                     // Compaction shows no text, but retries must still be reported.
-                    if let Progress::Notice(notice) = event {
-                        sink.emit(Event::Notice(notice.to_string()));
+                    match event {
+                        Progress::Notice(notice) => sink.emit(Event::Notice(notice.to_string())),
+                        Progress::Retry { seconds, text } => {
+                            sink.emit(Event::Retry { seconds, text: text.to_string() })
+                        }
+                        Progress::Text(_) => {}
                     }
                 })
                 .await
@@ -551,7 +580,7 @@ impl Agent {
                     self.measured_at = 0;
                     let after: u64 = self.history.iter().map(est_msg_tokens).sum();
                     self.persist();
-                    self.sink.emit(Event::Compacted {
+                    self.emit(Event::Compacted {
                         before: estimated,
                         after,
                         summary_chars: summary.len(),
@@ -559,11 +588,11 @@ impl Agent {
                     return Ok(());
                 }
                 Err(e) if !retried && is_length_error(&e) => {
-                    self.sink.emit(Event::Notice(
+                    self.emit(Event::Notice(
                         "compaction request is too long: forgetting older outputs".into(),
                     ));
                     let report = self.forget_older_half();
-                    self.sink.emit(Event::Notice(report));
+                    self.emit(Event::Notice(report));
                     retried = true;
                 }
                 Err(e) => return Err(e),
@@ -572,31 +601,39 @@ impl Agent {
     }
 
     fn reap_jobs(&mut self) {
+        let mut notices = Vec::new();
         for job in &mut self.jobs {
             if job.finished.is_some() {
                 continue;
             }
             if let Some(code) = job.det.try_finish() {
                 job.finished = Some(code);
-                self.sink.emit(Event::Notice(format!("job {} finished with exit {code}", job.id)));
+                notices.push(format!("job {} finished with exit {code}", job.id));
             }
+        }
+        for text in notices {
+            self.emit(Event::Notice(text));
         }
     }
 
     /// Tells the user which detached jobs are still alive. They are not killed.
     pub fn report_jobs(&mut self) {
+        let mut notices = Vec::new();
         for job in &mut self.jobs {
             if job.finished.is_some() {
                 continue;
             }
             if job.det.try_finish().is_none() {
-                self.sink.emit(Event::Notice(format!(
+                notices.push(format!(
                     "job {} is still running: pid {} log {}",
                     job.id,
                     job.det.pid,
                     job.det.log.display()
-                )));
+                ));
             }
+        }
+        for text in notices {
+            self.emit(Event::Notice(text));
         }
     }
 
@@ -689,7 +726,7 @@ impl Agent {
         if meta.cwd.is_dir() && meta.cwd != self.cwd {
             self.cwd = meta.cwd.clone();
             self.system = provider::system_prompt(&self.cwd.display().to_string(), std::env::consts::OS);
-            self.sink.emit(Event::Notice(format!("working in {}", self.cwd.display())));
+            self.emit(Event::Notice(format!("working in {}", self.cwd.display())));
         }
         self.session = Session { dir: dir.to_path_buf() };
         self.turns_done = meta.turns;
@@ -726,7 +763,7 @@ impl Agent {
         let saved = session::save_meta(&self.session.dir, &self.meta)
             .and_then(|()| session::save_transcript(&self.session.dir, &self.history));
         if let Err(e) = saved {
-            self.sink.emit(Event::Notice(format!("session not saved: {e:#}")));
+            self.emit(Event::Notice(format!("session not saved: {e:#}")));
         }
     }
 }
@@ -829,7 +866,7 @@ mod tests {
             total: Usage::default(),
             started: Instant::now(),
             cancel: Arc::new(AtomicBool::new(false)),
-            sink: Box::new(crate::events::Null),
+            sink: Arc::new(Mutex::new(Box::new(crate::events::Null))),
         }
     }
 

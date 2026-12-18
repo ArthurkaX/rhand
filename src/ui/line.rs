@@ -1,7 +1,7 @@
 //! Styled lines of the feed: the one type the Markdown renderer and the feed
 //! produce, plus the wrapper they share. Everything here is pure logic.
 
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 
 use crate::ui::theme;
 use unicode_width::UnicodeWidthChar;
@@ -169,6 +169,29 @@ pub fn code() -> Style {
 }
 
 /// The user's band: the background colour alone, text on top of it.
+/// Blends two colours; `t` 0 is `from`, 1 is `to`.
+pub fn blend(from: Color, to: Color, t: f64) -> Color {
+    let (Color::Rgb(r1, g1, b1), Color::Rgb(r2, g2, b2)) = (from, to) else {
+        return to;
+    };
+    let t = t.clamp(0.0, 1.0);
+    let mix = |a: u8, b: u8| (f64::from(a) + (f64::from(b) - f64::from(a)) * t).round() as u8;
+    Color::Rgb(mix(r1, r2), mix(g1, g2), mix(b1, b2))
+}
+
+/// A band of light running along `text`, for the activity line.
+pub fn shimmer(text: &str, base: Style, phase: f64) -> Vec<Span> {
+    let accent = theme::current().accent;
+    let base_color = base.fg.unwrap_or_else(|| theme::current().text);
+    text.chars()
+        .enumerate()
+        .map(|(i, ch)| {
+            let wave = ((i as f64 * 0.35 - phase * 4.0).sin() * 0.5 + 0.5).powi(3);
+            Span::new(ch.to_string(), Style::new().fg(blend(base_color, accent, wave * 0.8)))
+        })
+        .collect()
+}
+
 pub fn band() -> Style {
     Style::new().bg(theme::current().band)
 }
@@ -305,6 +328,17 @@ mod tests {
         assert_eq!(line.slice(1, 4), "b c");
         assert_eq!(line.slice(0, 100), "ab cd");
         assert_eq!(line.width(), 5);
+    }
+
+    #[test]
+    fn blends_and_shimmers() {
+        assert_eq!(
+            blend(Color::Rgb(0, 0, 0), Color::Rgb(255, 255, 255), 0.5),
+            Color::Rgb(128, 128, 128)
+        );
+        let spans = shimmer("Running", Style::new(), 1.0);
+        assert_eq!(spans.len(), 7);
+        assert_eq!(spans.iter().map(|s| s.text.as_str()).collect::<String>(), "Running");
     }
 
     #[test]

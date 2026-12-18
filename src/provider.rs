@@ -72,6 +72,8 @@ impl Usage {
 pub enum Progress<'a> {
     Text(&'a str),
     Notice(&'a str),
+    /// Waiting before a retry: how long and what happened.
+    Retry { seconds: u64, text: &'a str },
 }
 
 /// Whether the model may call tools on this request.
@@ -189,10 +191,8 @@ pub async fn send_with_retries(
         let retryable = status.as_u16() == 429 || status.is_server_error() || status.as_u16() == 529;
         if retryable && attempt < 5 {
             let backoff = Duration::from_secs(retry_after.unwrap_or(2u64.pow(attempt)).min(60));
-            progress(Progress::Notice(&format!(
-                "{label}: {status}, retry {attempt}/5 in {}s",
-                backoff.as_secs()
-            )));
+            let text = format!("{label}: {status}, retry {attempt}/5 in {}s", backoff.as_secs());
+            progress(Progress::Retry { seconds: backoff.as_secs(), text: &text });
             tokio::time::sleep(backoff).await;
             continue;
         }

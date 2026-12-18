@@ -1962,6 +1962,12 @@ impl App {
         }
         let tokens = self.streamed / 4;
         let mut tail = format!("  {}", duration(elapsed));
+        if let Phase::Running { started, .. } = &self.phase {
+            let check_in = self
+                .check_interval
+                .saturating_sub(started.elapsed().as_secs());
+            tail.push_str(&format!(" · check in {check_in}s"));
+        }
         if tokens > 0 {
             tail.push_str(&format!(" · ↓ {} tokens", tokens_text(tokens as u64)));
         }
@@ -1974,16 +1980,12 @@ impl App {
                 Phase::Running { started, .. } => started.elapsed(),
                 _ => Duration::ZERO,
             };
-            let check_in = self.check_interval.saturating_sub(started.as_secs());
             let first = command.lines().next().unwrap_or("");
             let line = TextLine::from(vec![
                 TextSpan::styled(" │  ", line::rule()),
                 TextSpan::styled("$ ", line::shell()),
                 TextSpan::styled(line::cut(first, width.saturating_sub(12)), Style::default()),
-                TextSpan::styled(
-                    format!(" · {} · check in {check_in}s", duration(started)),
-                    line::dim(),
-                ),
+                TextSpan::styled(format!(" · {}", duration(started)), line::dim()),
             ]);
             lines.push(line);
             for text in self.live_lines() {

@@ -830,7 +830,7 @@ fn the_running_command_shows_the_countdown_to_the_next_check() {
         command: "echo hello".into(),
         started: Instant::now() - Duration::from_secs(24),
     };
-    let text: String = app
+    let lines: Vec<String> = app
         .activity(80)
         .iter()
         .map(|line| {
@@ -839,15 +839,21 @@ fn the_running_command_shows_the_countdown_to_the_next_check() {
                 .map(|span| span.content.as_ref())
                 .collect::<String>()
         })
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(text.contains("check in 36s"), "{text}");
+        .collect();
+    assert!(lines[0].contains("Running"), "{}", lines[0]);
+    assert!(
+        lines[0].contains(" · check in 36s · esc to interrupt"),
+        "{}",
+        lines[0]
+    );
+    assert!(lines[1].contains("$ echo hello · 24s"), "{}", lines[1]);
+    assert!(!lines[1].contains("check in"), "{}", lines[1]);
 
     app.phase = Phase::Running {
         command: "echo hello".into(),
         started: Instant::now() - Duration::from_secs(90),
     };
-    let text: String = app
+    let lines: Vec<String> = app
         .activity(80)
         .iter()
         .map(|line| {
@@ -856,7 +862,11 @@ fn the_running_command_shows_the_countdown_to_the_next_check() {
                 .map(|span| span.content.as_ref())
                 .collect::<String>()
         })
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(text.contains("check in 0s"), "{text}");
+        .collect();
+    assert!(
+        lines[0].contains(" · check in 0s · esc to interrupt"),
+        "{}",
+        lines[0]
+    );
+    assert!(!lines[1].contains("check in"), "{}", lines[1]);
 }

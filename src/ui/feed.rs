@@ -999,7 +999,7 @@ fn status_text(result: &ToolResult) -> (String, Style) {
         return ("failed".to_string(), line::error());
     }
     if let Some(job) = result.job {
-        return (format!("{time} · в фоне, job {job}"), line::dim());
+        return (format!("{time} · in background, job {job}"), line::dim());
     }
     if result.cancelled {
         return (format!("{time} · stopped"), line::warn());
@@ -1324,7 +1324,7 @@ mod tests {
         feed.finish_tool(1, bg);
         let lines = plain(&mut feed, 80);
         let header = lines.iter().find(|l| l.contains("$ long task")).unwrap();
-        assert!(header.contains("в фоне, job 3"), "{header}");
+        assert!(header.contains("in background, job 3"), "{header}");
     }
 
     #[test]

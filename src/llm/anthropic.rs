@@ -510,7 +510,11 @@ mod tests {
         assert_eq!(body["output_config"]["effort"], "high");
         assert_eq!(body["max_tokens"], 32_000);
         assert_eq!(body["tools"][0]["name"], "bash");
-        assert_eq!(body["tools"][0]["input_schema"]["required"][0], "command");
+        assert_eq!(
+            body["tools"][0]["input_schema"]["required"][0],
+            "description"
+        );
+        assert!(body["tools"][0]["input_schema"]["properties"]["command"].is_object());
 
         cfg.base_url = "https://proxy.example.com".into();
         let body = build_body(

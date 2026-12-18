@@ -657,8 +657,9 @@ mod tests {
         assert_eq!(body["tools"][0]["function"]["name"], "bash");
         assert_eq!(
             body["tools"][0]["function"]["parameters"]["required"][0],
-            "command"
+            "description"
         );
+        assert!(body["tools"][0]["function"]["parameters"]["properties"]["command"].is_object());
         assert_eq!(body["stream"], true);
         assert_eq!(body["stream_options"]["include_usage"], true);
         assert!(body.get("temperature").is_none());

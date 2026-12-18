@@ -280,11 +280,12 @@ pub fn tool_description(user: &str, cwd: &std::path::Path, default_timeout: u64)
     format!(
         "Run a bash command (bash -lc) as {user} in {}. Returns combined stdout+stderr and the \
          exit code; the process group is killed after timeout_s seconds (default {default_timeout}s, \
-         set by default_timeout in the rh config). For a job that should keep running, start it \
-         detached and log to a file: nohup CMD > LOG 2>&1 &  then read LOG later. To wait for \
-         it, wait on the condition with a cap instead of a fixed sleep, so you resume as soon as \
-         it is done: timeout 600 tail --pid=PID -f /dev/null, or timeout 600 bash -c 'until grep \
-         -q DONE LOG; do sleep 5; done'.",
+         set by default_timeout in the rh config). If the command is still running after check_s \
+         seconds (default 60), it keeps running in the background with output in its job log and \
+         you get the tail plus its job number; call bash with job=N (and check_s) to wait for it \
+         and get the new output and exit code. To wait for it, wait on the condition with a cap \
+         instead of a fixed sleep, so you resume as soon as it is done: timeout 600 tail --pid=PID \
+         -f /dev/null, or timeout 600 bash -c 'until grep -q DONE LOG; do sleep 5; done'.",
         cwd.display()
     )
 }
@@ -307,12 +308,20 @@ pub fn tool_parameters() -> Value {
                 "type": "integer",
                 "description": "seconds before the command is killed"
             },
+            "check_s": {
+                "type": "integer",
+                "description": "seconds to wait before returning control for a still-running command (default 60)"
+            },
+            "job": {
+                "type": "integer",
+                "description": "id of a running background job to wait for instead of starting a command"
+            },
             "description": {
                 "type": "string",
                 "description": "Required: a clear, concise description of what this command does, in active voice and in the person's language. Never use words like 'complex' or 'risk'; just describe what it does. Use plain words, not internal reasoning. Do not echo the command's text, flags or file paths: the person often reads this description without seeing the command. For simple commands (git, npm, standard CLI tools), keep it brief (about 5–10 English words, or similarly concise in the person's language): ls → 'List files in current directory'; git status → 'Show working tree status'; npm install → 'Install package dependencies'. For commands harder to parse at a glance (pipes, obscure flags, etc.), add enough context to clarify what they do: find . -name '*.tmp' -delete → 'Find and delete temporary files recursively'; git reset --hard origin/main → 'Discard all local changes and match remote main'; curl -s url | jq '.data[]' → 'Fetch JSON from URL and extract data array elements'."
             }
         },
-        "required": ["command", "description"],
+        "required": ["description"],
         "additionalProperties": false
     })
 }
@@ -420,10 +429,12 @@ mod tests {
     #[test]
     fn tool_schema_matches_freehand() {
         let p = tool_parameters();
-        assert_eq!(p["required"], json!(["command", "description"]));
+        assert_eq!(p["required"], json!(["description"]));
         assert_eq!(p["additionalProperties"], false);
         assert_eq!(p["properties"]["command"]["type"], "string");
         assert_eq!(p["properties"]["timeout_s"]["type"], "integer");
+        assert_eq!(p["properties"]["check_s"]["type"], "integer");
+        assert_eq!(p["properties"]["job"]["type"], "integer");
         assert_eq!(
             p["properties"]["timeout_s"]["description"],
             "seconds before the command is killed"
@@ -454,10 +465,9 @@ mod tests {
         );
         assert!(d.contains("default 120s"), "{d}");
         assert!(d.contains("default_timeout in the rh config"), "{d}");
-        assert!(
-            d.contains("nohup CMD > LOG 2>&1 &  then read LOG later."),
-            "{d}"
-        );
+        assert!(!d.contains("nohup"), "{d}");
+        assert!(d.contains("after check_s"), "{d}");
+        assert!(d.contains("call bash with job=N"), "{d}");
         assert!(
             d.contains(
                 "To wait for it, wait on the condition with a cap instead of a fixed sleep, so \

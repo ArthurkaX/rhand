@@ -3,9 +3,9 @@
 
 use std::path::{Path, PathBuf};
 
-pub const COMMANDS: [(&str, &str); 16] = [
+pub const COMMANDS: [(&str, &str); 17] = [
     ("/help", "shortcuts and commands"),
-    ("/clear", "clear the feed"),
+    ("/clear", "start a fresh session (also /new)"),
     ("/diff", "file changes since your last message"),
     ("/undo", "put the files back before your last message"),
     ("/copy", "copy the model's last reply"),
@@ -18,6 +18,7 @@ pub const COMMANDS: [(&str, &str); 16] = [
     ("/resume", "pick an earlier session"),
     ("/fork", "copy this session and continue there"),
     ("/rename", "title this session"),
+    ("/mouse", "turn mouse capture off or on"),
     ("/quit", "leave rh"),
     ("/exit", "leave rh"),
 ];
@@ -232,6 +233,34 @@ impl Editor {
         rows
     }
 
+    /// Removes a whole `[Pasted text …]` or `[Image …]` placeholder next to
+    /// the cursor; false when there is none there.
+    pub fn delete_placeholder(&mut self, before: bool) -> bool {
+        let chars: Vec<char> = self.line().chars().collect();
+        for start in 0..chars.len() {
+            if chars[start] != '[' {
+                continue;
+            }
+            let Some(end) = placeholder_end(&chars, start) else {
+                continue;
+            };
+            let hit = if before {
+                start < self.col && self.col <= end
+            } else {
+                start <= self.col && self.col < end
+            };
+            if hit {
+                let line = &mut self.lines[self.row];
+                let a = byte_index(line, start);
+                let b = byte_index(line, end);
+                line.replace_range(a..b, "");
+                self.col = start;
+                return true;
+            }
+        }
+        false
+    }
+
     /// Replaces the characters `start..end` of the current line and puts the
     /// cursor after the inserted text (the completion menu).
     pub fn replace_range(&mut self, start: usize, end: usize, text: &str) {
@@ -247,16 +276,39 @@ impl Editor {
     }
 }
 
+/// The exclusive end of a paste or image placeholder starting at `start`.
+fn placeholder_end(chars: &[char], start: usize) -> Option<usize> {
+    let rest: String = chars[start..].iter().collect();
+    let is_paste = rest.starts_with("[Pasted text #") && rest.contains(" +") && rest.contains(" lines]");
+    let is_image = rest.starts_with("[Image #");
+    if !is_paste && !is_image {
+        return None;
+    }
+    let close = rest.find(']')?;
+    let inside = &rest[1..close];
+    if inside.is_empty() || inside.contains('[') {
+        return None;
+    }
+    Some(start + rest[..=close].chars().count())
+}
+
 fn byte_index(line: &str, chars: usize) -> usize {
     line.char_indices().nth(chars).map(|(i, _)| i).unwrap_or(line.len())
 }
 
 #[derive(Default)]
+struct HistoryEntry {
+    text: String,
+    cwd: String,
+}
+
+#[derive(Default)]
 pub struct History {
-    entries: Vec<String>,
-    /// `Some(i)` while walking the stored entries; `None` while editing the draft.
+    entries: Vec<HistoryEntry>,
+    /// `Some(i)` while walking the ordered entries; `None` while editing the draft.
     at: Option<usize>,
     draft: String,
+    cwd: String,
 }
 
 impl History {
@@ -265,21 +317,49 @@ impl History {
     }
 
     pub fn load(path: &Path) -> Self {
-        let entries = std::fs::read_to_string(path)
-            .ok()
-            .and_then(|text| serde_json::from_str::<Vec<String>>(&text).ok())
-            .unwrap_or_default();
-        Self { entries, at: None, draft: String::new() }
+        let mut entries = Vec::new();
+        if let Ok(text) = std::fs::read_to_string(path)
+            && let Ok(values) = serde_json::from_str::<Vec<serde_json::Value>>(&text)
+        {
+            for value in values {
+                match value {
+                    serde_json::Value::String(text) => {
+                        entries.push(HistoryEntry { text, cwd: String::new() });
+                    }
+                    serde_json::Value::Object(map) => {
+                        if let Some(text) = map.get("text").and_then(|v| v.as_str()) {
+                            let cwd = map
+                                .get("cwd")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            entries.push(HistoryEntry { text: text.to_string(), cwd });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Self { entries, at: None, draft: String::new(), cwd: String::new() }
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let text = serde_json::to_string(&self.entries).unwrap_or_else(|_| "[]".into());
+        let values: Vec<serde_json::Value> = self
+            .entries
+            .iter()
+            .map(|entry| serde_json::json!({"text": entry.text, "cwd": entry.cwd}))
+            .collect();
+        let text = serde_json::to_string(&values).unwrap_or_else(|_| "[]".into());
         let tmp = path.with_extension("tmp");
         std::fs::write(&tmp, text)?;
         std::fs::rename(tmp, path)
+    }
+
+    pub fn set_cwd(&mut self, cwd: &Path) {
+        self.cwd = cwd.to_string_lossy().to_string();
     }
 
     pub fn push(&mut self, text: &str) {
@@ -287,8 +367,11 @@ impl History {
         if text.is_empty() {
             return;
         }
-        if self.entries.last().map(String::as_str) != Some(text) {
-            self.entries.push(text.to_string());
+        if self.entries.last().map(|entry| entry.text.as_str()) != Some(text) {
+            self.entries.push(HistoryEntry {
+                text: text.to_string(),
+                cwd: self.cwd.clone(),
+            });
         }
         while self.entries.len() > HISTORY_LIMIT {
             self.entries.remove(0);
@@ -296,37 +379,58 @@ impl History {
         self.at = None;
     }
 
+    /// Entries newest first: this folder's, then the rest.
+    fn order(&self) -> Vec<usize> {
+        let here: Vec<usize> = (0..self.entries.len())
+            .rev()
+            .filter(|i| self.entries[*i].cwd == self.cwd)
+            .collect();
+        let other: Vec<usize> = (0..self.entries.len())
+            .rev()
+            .filter(|i| self.entries[*i].cwd != self.cwd)
+            .collect();
+        here.into_iter().chain(other).collect()
+    }
+
     /// The stored entries, newest first, for the history search.
     pub fn recent(&self) -> Vec<String> {
-        self.entries.iter().rev().cloned().collect()
+        let mut out: Vec<String> = Vec::new();
+        for index in self.order() {
+            let text = self.entries[index].text.clone();
+            if !out.contains(&text) {
+                out.push(text);
+            }
+        }
+        out
     }
 
     pub fn prev(&mut self, current: &str) -> Option<String> {
         if self.entries.is_empty() {
             return None;
         }
+        let order = self.order();
         let next = match self.at {
             None => {
                 self.draft = current.to_string();
-                self.entries.len() - 1
+                0
             }
-            Some(0) => 0,
-            Some(i) => i - 1,
+            Some(i) => (i + 1).min(order.len().saturating_sub(1)),
         };
         self.at = Some(next);
-        Some(self.entries[next].clone())
+        order.get(next).map(|i| self.entries[*i].text.clone())
     }
 
     pub fn next(&mut self) -> Option<String> {
         match self.at {
             None => None,
-            Some(i) if i + 1 < self.entries.len() => {
-                self.at = Some(i + 1);
-                Some(self.entries[i + 1].clone())
-            }
-            Some(_) => {
+            Some(0) => {
                 self.at = None;
                 Some(std::mem::take(&mut self.draft))
+            }
+            Some(i) => {
+                let order = self.order();
+                self.at = Some(i - 1);
+                Some(self.entries[order[i - 1]].text.clone())
             }
         }
     }
@@ -359,10 +463,25 @@ pub fn complete(line: &str, cursor: usize, files: &[String]) -> Option<Completio
     let before: String = line.chars().take(cursor).collect();
     let trimmed = before.trim_start();
     if trimmed.starts_with('/') && !trimmed.contains(char::is_whitespace) {
-        let items: Vec<Suggest> = COMMANDS
+        let needle = &trimmed[1..];
+        let mut ordered: Vec<&(&str, &str)> = COMMANDS
             .iter()
             .filter(|(name, _)| name.starts_with(trimmed))
-            .map(|(name, desc)| Suggest { label: (*name).into(), insert: format!("{name} "), desc: (*desc).into() })
+            .collect();
+        if !needle.is_empty() {
+            ordered.extend(
+                COMMANDS
+                    .iter()
+                    .filter(|(name, _)| !name.starts_with(trimmed) && name[1..].contains(needle)),
+            );
+        }
+        let items: Vec<Suggest> = ordered
+            .into_iter()
+            .map(|(name, desc)| Suggest {
+                label: (*name).into(),
+                insert: format!("{name} "),
+                desc: (*desc).into(),
+            })
             .collect();
         return (!items.is_empty()).then_some(Completion { start: 0, end: cursor, items });
     }
@@ -380,13 +499,49 @@ pub fn complete(line: &str, cursor: usize, files: &[String]) -> Option<Completio
         return None;
     }
     let query: String = chars[start + 1..cursor].iter().collect();
-    let items: Vec<Suggest> = files
+    let needle = query.to_lowercase();
+    let mut scored: Vec<(u8, usize, &String)> = files
         .iter()
-        .filter(|path| path.starts_with(&query) || path.contains(&query))
-        .take(8)
-        .map(|path| Suggest { label: path.clone(), insert: format!("@{path}"), desc: String::new() })
+        .filter_map(|path| {
+            let lower = path.to_lowercase();
+            let bare = lower.trim_end_matches('/');
+            let base = bare.rsplit('/').next().unwrap_or(bare);
+            let rank = if bare.starts_with(&needle) {
+                0
+            } else if base.starts_with(&needle) {
+                1
+            } else if base.contains(&needle) {
+                2
+            } else if lower.contains(&needle) {
+                3
+            } else if subseq(bare, &needle) {
+                4
+            } else {
+                return None;
+            };
+            Some((rank, bare.len(), path))
+        })
+        .collect();
+    scored.sort_by_key(|(rank, len, path)| (*rank, *len, path.to_string()));
+    let items: Vec<Suggest> = scored
+        .into_iter()
+        .take(30)
+        .map(|(_, _, path)| {
+            let folder = path.ends_with('/');
+            Suggest {
+                label: path.clone(),
+                insert: if folder { format!("@{path}") } else { format!("@{path} ") },
+                desc: if folder { "folder".to_string() } else { String::new() },
+            }
+        })
         .collect();
     (!items.is_empty()).then_some(Completion { start, end, items })
+}
+
+/// Letters of `needle` appear in `haystack` in order.
+fn subseq(haystack: &str, needle: &str) -> bool {
+    let mut chars = haystack.chars();
+    needle.chars().all(|want| chars.any(|have| have == want))
 }
 
 /// Files under `cwd`, relative, for the `@` menu. Skips the usual heavy
@@ -499,6 +654,21 @@ mod tests {
     }
 
     #[test]
+    fn placeholders_are_deleted_whole() {
+        let mut e = editor("see [Pasted text #1 +12 lines] now");
+        e.col = e.line().chars().count() - 4;
+        assert!(e.delete_placeholder(true));
+        assert_eq!(e.text(), "see  now");
+        let mut e = editor("[Image #2]pic");
+        e.col = 0;
+        assert!(e.delete_placeholder(false));
+        assert_eq!(e.text(), "pic");
+        let mut e = editor("plain");
+        e.col = 5;
+        assert!(!e.delete_placeholder(true));
+    }
+
+    #[test]
     fn history_walks_entries_and_restores_the_draft() {
         let mut h = History::default();
         h.push("first");
@@ -514,6 +684,21 @@ mod tests {
     }
 
     #[test]
+    fn history_walks_this_folder_first() {
+        let mut h = History::default();
+        h.set_cwd(Path::new("/a"));
+        h.push("a-one");
+        h.set_cwd(Path::new("/b"));
+        h.push("b-one");
+        h.set_cwd(Path::new("/a"));
+        h.push("a-two");
+        assert_eq!(h.prev("").as_deref(), Some("a-two"));
+        assert_eq!(h.prev("").as_deref(), Some("a-one"));
+        assert_eq!(h.prev("").as_deref(), Some("b-one"));
+        assert_eq!(h.recent(), ["a-two", "a-one", "b-one"]);
+    }
+
+    #[test]
     fn history_survives_a_roundtrip() {
         let dir = std::env::temp_dir().join(format!("rh-history-{}", std::process::id()));
         let path = dir.join("history.json");
@@ -522,7 +707,8 @@ mod tests {
         h.push("multi\nline");
         h.save(&path).unwrap();
         let loaded = History::load(&path);
-        assert_eq!(loaded.entries, ["/help", "multi\nline"]);
+        let texts: Vec<&str> = loaded.entries.iter().map(|entry| entry.text.as_str()).collect();
+        assert_eq!(texts, ["/help", "multi\nline"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -550,12 +736,28 @@ mod tests {
     }
 
     #[test]
+    fn command_menu_finds_inside_names_after_prefixes() {
+        let c = complete("/he", 3, &[]).unwrap();
+        assert_eq!(c.items[0].label, "/help");
+        let c = complete("/ea", 3, &[]).unwrap();
+        assert!(c.items.iter().any(|item| item.label == "/clear"));
+    }
+
+    #[test]
+    fn at_menu_keeps_folders_without_a_space() {
+        let files = vec!["src/".to_string(), "src/main.rs".to_string()];
+        let c = complete("@sr", 3, &files).unwrap();
+        assert_eq!(c.items[0].insert, "@src/");
+        assert_eq!(c.items[0].desc, "folder");
+    }
+
+    #[test]
     fn completes_at_files_in_place() {
         let files = vec!["src/main.rs".to_string(), "README.md".to_string()];
         let line = "look at @src/ma please";
         let cursor = line.chars().count() - " please".chars().count();
         let c = complete(line, cursor, &files).unwrap();
-        assert_eq!(c.items[0].insert, "@src/main.rs");
+        assert_eq!(c.items[0].insert, "@src/main.rs ");
         assert_eq!(line.chars().skip(c.start).take(c.end - c.start).collect::<String>(), "@src/ma");
     }
 }

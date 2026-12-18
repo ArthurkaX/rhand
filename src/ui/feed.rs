@@ -8,6 +8,7 @@ use ratatui::style::Style;
 
 use crate::events::ToolResult;
 use crate::ui::line::{self, LogLine, Span};
+use crate::ui::help;
 use crate::ui::markdown;
 use crate::ui::theme;
 
@@ -59,6 +60,8 @@ pub enum Item {
     Diff { since: String, text: String },
     /// `/status`: a two-column grid of labels and values.
     Info(Vec<(String, String)>),
+    /// `/help`: commands by group, then the keys.
+    Help,
     /// The welcome at the top of a fresh screen.
     Banner { name: String, meta: String, cwd: String },
 }
@@ -69,6 +72,8 @@ pub struct Feed {
     cache: Option<(usize, Vec<LogLine>)>,
     /// Ctrl-O: every command and its whole output.
     expanded: bool,
+    /// The line each of your messages starts on, for Alt-↑/↓.
+    marks: Vec<usize>,
 }
 
 impl Feed {
@@ -80,6 +85,11 @@ impl Feed {
     pub fn clear(&mut self) {
         self.items.clear();
         self.cache = None;
+        self.marks.clear();
+    }
+
+    pub fn user_marks(&self) -> &[usize] {
+        &self.marks
     }
 
     pub fn toggle_expanded(&mut self) -> bool {
@@ -158,6 +168,7 @@ impl Feed {
     fn rebuild(&mut self, width: usize) {
         let width = width.max(20);
         let mut lines = Vec::new();
+        let mut marks = Vec::new();
         let mut in_turn = false;
         let mut printed = false;
         for item in &self.items {
@@ -166,6 +177,7 @@ impl Feed {
                     if !lines.is_empty() {
                         lines.push(LogLine::default());
                     }
+                    marks.push(lines.len());
                     user_band(&mut lines, text, width);
                     in_turn = true;
                     printed = true;
@@ -179,7 +191,11 @@ impl Feed {
                     printed = false;
                 }
                 branch => {
-                    if in_turn {
+                    let outside = matches!(
+                        branch,
+                        Item::Command(_) | Item::Help | Item::Info(_) | Item::Diff { .. } | Item::Shell { .. }
+                    );
+                    if in_turn && !outside {
                         if printed {
                             lines.push(pipe_line());
                         }
@@ -194,6 +210,7 @@ impl Feed {
                 }
             }
         }
+        self.marks = marks;
         self.cache = Some((width, lines));
     }
 }
@@ -328,6 +345,19 @@ fn branch_lines(lines: &mut Vec<LogLine>, item: &Item, width: usize, expanded: b
 
 fn outside_lines(lines: &mut Vec<LogLine>, item: &Item, width: usize, expanded: bool) {
     match item {
+        Item::Help => {
+            for line in help::full(width.saturating_sub(2)) {
+                if line.is_empty() {
+                    lines.push(LogLine::default());
+                } else {
+                    let mut out = LogLine::new("  ", Style::default());
+                    for span in line.spans {
+                        out.push(span.text, span.style);
+                    }
+                    lines.push(out);
+                }
+            }
+        }
         Item::Banner { name, meta, cwd } => {
             let mut line = LogLine::default();
             line.push(" ⌁ ", line::accent());

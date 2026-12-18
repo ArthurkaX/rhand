@@ -15,7 +15,6 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line as TextLine, Span as TextSpan};
 use ratatui::widgets::Paragraph;
-use unicode_width::UnicodeWidthChar;
 
 use crate::config::EFFORTS;
 use crate::events::Event;
@@ -28,12 +27,19 @@ use crate::ui::format::{
     tool_result,
 };
 use crate::ui::input::{self, Completion, Editor, History};
-use crate::ui::line::{self, LogLine};
+use crate::ui::line;
+#[cfg(test)]
+use crate::ui::line::LogLine;
 use crate::ui::format;
 use crate::ui::markdown;
 use crate::ui::overlay::{Outcome, Overlay, Request};
 use crate::ui::theme;
 use crate::ui::repl::{State, Status};
+
+mod text;
+use text::{find_matches, strip_marks, to_text_line};
+#[cfg(test)]
+use text::selected_cell;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Action {
@@ -45,6 +51,7 @@ pub(super) enum Action {
     Clear,
     EditInput(String),
     Suspend,
+    Mouse(bool),
 }
 
 enum Phase {
@@ -168,8 +175,13 @@ pub struct App {
     requests: VecDeque<Request>,
     /// The model's replies, oldest first, for `/copy`.
     replies: Vec<String>,
+    /// Whether the mouse is captured by the interface.
+    mouse: bool,
     /// The reply currently streaming.
     current_reply: String,
+    /// Pasted blocks standing behind `[Pasted text #N +M lines]` placeholders.
+    pastes: HashMap<u32, String>,
+    next_paste: u32,
 }
 
 impl App {
@@ -217,7 +229,10 @@ impl App {
             overlay: Overlay::None,
             requests: VecDeque::new(),
             replies: Vec::new(),
+            mouse: true,
             current_reply: String::new(),
+            pastes: HashMap::new(),
+            next_paste: 0,
         }
     }
 
@@ -250,6 +265,7 @@ impl App {
     pub(super) fn attach(&mut self, dir: &Path, meta: &Meta) {
         self.current_session = dir.to_path_buf();
         self.cwd = meta.cwd.clone();
+        self.history.set_cwd(&self.cwd);
         self.context = meta.context;
         self.turn = meta.turns;
         self.title = meta.title.clone();
@@ -425,6 +441,7 @@ impl App {
     }
 
     pub(super) fn set_cwd(&mut self, cwd: &Path) {
+        self.history.set_cwd(cwd);
         if self.cwd != cwd {
             self.cwd = cwd.to_path_buf();
             self.files = None;
@@ -527,12 +544,32 @@ impl App {
 
     fn paste(&mut self) {
         match crate::clipboard::paste() {
-            Some(text) if !text.is_empty() => {
-                self.input.insert_str(&text);
-                self.refresh_menu();
-            }
+            Some(text) if !text.is_empty() => self.paste_text(&text),
             _ => self.flash("Nothing to paste · rh does not take images yet"),
         }
+    }
+
+    fn paste_text(&mut self, data: &str) {
+        let data = data.replace("\r\n", "\n").replace('\r', "\n");
+        let lines = data.trim_end_matches('\n').matches('\n').count() + 1;
+        if data.len() > 1500 || lines > 20 {
+            self.next_paste += 1;
+            let n = self.next_paste;
+            self.pastes.insert(n, data);
+            self.input.insert_str(&format!("[Pasted text #{n} +{lines} lines] "));
+        } else {
+            self.input.insert_str(&data);
+        }
+        self.refresh_menu();
+    }
+
+    fn expand_pastes(&self, text: &str) -> String {
+        let mut out = text.to_string();
+        for (n, body) in &self.pastes {
+            let lines = body.trim_end_matches('\n').matches('\n').count() + 1;
+            out = out.replace(&format!("[Pasted text #{n} +{lines} lines]"), body);
+        }
+        out
     }
 
     pub(super) fn set_title(&mut self, title: &str) {
@@ -545,6 +582,16 @@ impl App {
     }
 
     pub(super) fn open_picker(&mut self, startup: bool) {
+        if !startup {
+            let base = crate::session::base();
+            let any = crate::session::list_in(&base, None)
+                .iter()
+                .any(|entry| entry.dir != self.current_session);
+            if !any {
+                self.say("No earlier sessions.");
+                return;
+            }
+        }
         self.overlay = Overlay::picker(startup, &self.cwd, &self.current_session);
     }
 
@@ -681,8 +728,7 @@ impl App {
                 Action::None
             }
             TermEvent::Paste(text) => {
-                self.input.insert_str(&text);
-                self.refresh_menu();
+                self.paste_text(&text);
                 Action::None
             }
             _ => Action::None,
@@ -754,7 +800,7 @@ impl App {
             return Action::None;
         }
         if ctrl && key.code == KeyCode::Char('g') {
-            return Action::EditInput(self.input.text());
+            return Action::EditInput(self.expand_pastes(&self.input.text()));
         }
         if ctrl && key.code == KeyCode::Char('v') {
             self.paste();
@@ -764,8 +810,12 @@ impl App {
             return Action::Suspend;
         }
         if alt && key.code == KeyCode::Char('p') {
-            self.flash("Listing the models…");
-            self.requests.push_back(Request::ListModels);
+            if self.busy() {
+                self.flash("Alt-P switches the model once it is done (esc stops it)");
+            } else {
+                self.flash("Listing the models…");
+                self.requests.push_back(Request::ListModels);
+            }
             return Action::None;
         }
         if ctrl && key.code == KeyCode::Char('x') {
@@ -773,11 +823,19 @@ impl App {
             return Action::None;
         }
         if ctrl && key.code == KeyCode::Char('e') && std::mem::take(&mut self.ctrl_x) {
-            return Action::EditInput(self.input.text());
+            return Action::EditInput(self.expand_pastes(&self.input.text()));
         }
         self.ctrl_x = false;
         if ctrl && key.code == KeyCode::End {
             self.scroll = 0;
+            return Action::None;
+        }
+        if (alt || ctrl) && key.code == KeyCode::Up {
+            self.jump_message(-1);
+            return Action::None;
+        }
+        if (alt || ctrl) && key.code == KeyCode::Down {
+            self.jump_message(1);
             return Action::None;
         }
         self.ctrl_c = None;
@@ -880,11 +938,15 @@ impl App {
                 self.refresh_menu();
             }
             KeyCode::Backspace => {
-                self.input.backspace();
+                if !self.input.delete_placeholder(true) {
+                    self.input.backspace();
+                }
                 self.refresh_menu();
             }
             KeyCode::Delete => {
-                self.input.delete();
+                if !self.input.delete_placeholder(false) {
+                    self.input.delete();
+                }
                 self.refresh_menu();
             }
             KeyCode::Left => self.input.left(),
@@ -924,7 +986,7 @@ impl App {
 
     /// Ctrl-C or Esc on a typed input: it goes into the history, not nowhere.
     fn clear_input_to_history(&mut self, label: &str) {
-        let text = self.input.text();
+        let text = self.expand_pastes(&self.input.text());
         if !text.trim().is_empty() {
             self.history.push(&text);
             self.history.reset();
@@ -973,6 +1035,18 @@ impl App {
                 self.search_refresh(&mut search);
                 self.search = Some(search);
             }
+            KeyCode::End => {
+                self.scroll = 0;
+                self.search = Some(search);
+            }
+            KeyCode::PageDown => {
+                self.scroll_down(10);
+                self.search = Some(search);
+            }
+            KeyCode::PageUp => {
+                self.scroll_up(10);
+                self.search = Some(search);
+            }
             _ => self.search = Some(search),
         }
         Action::None
@@ -997,7 +1071,7 @@ impl App {
     }
 
     fn submit(&mut self) -> Action {
-        let text = self.input.text();
+        let text = self.expand_pastes(&self.input.text());
         if text.trim().is_empty() {
             self.input.clear();
             self.menu = None;
@@ -1027,25 +1101,31 @@ impl App {
                 Some((name, arg)) => (name, arg.trim()),
                 None => (rest, ""),
             };
-            let session_command = matches!(name, "new" | "fork" | "branch" | "resume" | "rename");
-            if session_command && self.busy() {
-                self.flash("interrupt the turn before switching sessions");
-                return Action::None;
-            }
-            let edit_command = matches!(name, "undo" | "model" | "effort" | "context");
-            if edit_command && self.busy() {
-                self.flash(format!("interrupt the turn before /{name}"));
+            let waiting = matches!(
+                name,
+                "new"
+                    | "clear"
+                    | "fork"
+                    | "branch"
+                    | "resume"
+                    | "rename"
+                    | "undo"
+                    | "model"
+                    | "effort"
+                    | "context"
+            );
+            if waiting && self.busy() {
+                self.input.set_text(&text);
+                self.flash(format!(
+                    "/{name} runs once the model is done; it is back in the input (esc stops the model)"
+                ));
                 return Action::None;
             }
             self.feed.push(Item::Command(text.trim().to_string()));
             match name {
                 "quit" | "exit" => return Action::Quit,
-                "help" => self.overlay = Overlay::help(),
-                "clear" => {
-                    self.feed.clear();
-                    self.scroll = 0;
-                }
-                "new" => self.requests.push_back(Request::New),
+                "help" => self.feed.push(Item::Help),
+                "clear" | "new" => self.requests.push_back(Request::New),
                 "fork" | "branch" => self.requests.push_back(Request::Fork),
                 "resume" => self.open_picker(false),
                 "rename" if arg.is_empty() => {
@@ -1060,6 +1140,15 @@ impl App {
                 "effort" => self.effort_command(arg),
                 "status" => self.show_status(),
                 "thinking" => self.thinking_command(arg),
+                "mouse" => {
+                    self.mouse = !self.mouse;
+                    self.flash(if self.mouse {
+                        "mouse capture on · the wheel scrolls, drag copies"
+                    } else {
+                        "mouse capture off · the terminal selects"
+                    });
+                    return Action::Mouse(self.mouse);
+                }
                 other => {
                     let names: Vec<&str> = input::COMMANDS.iter().map(|(name, _)| *name).collect();
                     let hint = format::closest(&format!("/{other}"), &names)
@@ -1310,6 +1399,32 @@ impl App {
         }
     }
 
+    /// Alt-↑/↓ or Ctrl-↑/↓: scroll to the start of one of your messages.
+    fn jump_message(&mut self, step: isize) {
+        let width = self.feed_area.width as usize;
+        let height = self.feed_area.height as usize;
+        let total = self.feed.lines(width.max(16)).len();
+        self.scroll = self.scroll.min(total.saturating_sub(height));
+        let top = total.saturating_sub(height + self.scroll);
+        let marks = self.feed.user_marks().to_vec();
+        let target = if step < 0 {
+            marks.iter().rev().find(|mark| **mark < top).copied()
+        } else {
+            marks.iter().find(|mark| **mark > top).copied()
+        };
+        match target {
+            Some(mark) => {
+                self.scroll = total.saturating_sub(height + mark);
+            }
+            None if step > 0 => {
+                if self.scroll > 0 {
+                    self.scroll = 0;
+                }
+            }
+            None => self.flash("No earlier message of yours"),
+        }
+    }
+
     fn scroll_up(&mut self, n: usize) {
         self.scroll = self.scroll.saturating_add(n);
     }
@@ -1470,15 +1585,14 @@ impl App {
     fn visible_feed(&mut self, width: usize) -> Vec<TextLine<'static>> {
         let height = self.feed_area.height as usize;
         let selection = self.selection.map(Selection::ordered);
-        let emphasis = self.search.as_ref().and_then(|search| {
-            search
-                .current()
-                .map(|(line, col)| (line, col, search.query.chars().count()))
-        });
+        let (matches, current, query_len) = match &self.search {
+            Some(search) => (search.matches.clone(), search.current(), search.query.chars().count()),
+            None => (Vec::new(), None, 0),
+        };
         let lines = self.feed.lines(width);
         let total = lines.len();
         self.scroll = self.scroll.min(total.saturating_sub(height));
-        if let Some((line, _, _)) = emphasis {
+        if let Some((line, _)) = current {
             let start = total.saturating_sub(height + self.scroll);
             if line < start || line >= start + height {
                 let desired = line.saturating_sub(height / 2);
@@ -1491,26 +1605,19 @@ impl App {
         lines[start..end]
             .iter()
             .enumerate()
-            .map(|(offset, line)| to_text_line(line, selection, start + offset, emphasis))
+            .map(|(offset, line)| {
+                to_text_line(line, selection, start + offset, &matches, query_len, current)
+            })
             .collect()
     }
 
     fn render_search(&mut self, frame: &mut Frame, area: Rect) {
         let search = self.search.as_ref().expect("the search row is only drawn while searching");
-        let mut line = TextLine::from(vec![
+        let line = TextLine::from(vec![
             TextSpan::styled("⌕ ", line::accent()),
             TextSpan::styled("search: ", line::dim()),
             TextSpan::styled(search.query.clone(), Style::default()),
         ]);
-        let counter = if search.matches.is_empty() {
-            "no match".to_string()
-        } else {
-            format!("{} of {}", search.at + 1, search.matches.len())
-        };
-        let used = 2 + 8 + line::width(&search.query);
-        let room = (area.width as usize).saturating_sub(used + line::width(&counter) + 1);
-        line.push_span(TextSpan::styled(" ".repeat(room), Style::default()));
-        line.push_span(TextSpan::styled(counter, line::dim()));
         frame.render_widget(Paragraph::new(line), area);
         let x = area.x + (2 + 8 + line::width(&search.query)).min(area.width.saturating_sub(1) as usize) as u16;
         frame.set_cursor_position((x, area.y));
@@ -1583,42 +1690,41 @@ impl App {
             return Vec::new();
         };
         let items = &menu.completion.items;
-        let label_w = items
-            .iter()
-            .map(|i| line::width(&i.label))
-            .max()
-            .unwrap_or(0)
-            .min(40);
+        let total = items.len();
+        let count = total.min(8);
+        let start = menu.at.saturating_sub(count / 2).min(total.saturating_sub(count));
+        let label_w = (items.iter().map(|i| line::width(&i.label)).max().unwrap_or(0) + 3)
+            .min(40)
+            .min(width.saturating_sub(4).max(10));
         let mut lines: Vec<TextLine<'static>> = items
             .iter()
-            .take(8)
             .enumerate()
-            .map(|(i, item)| {
-                let selected = i == menu.at;
+            .skip(start)
+            .take(count)
+            .map(|(pos, item)| {
+                let selected = pos == menu.at;
                 let mut line = TextLine::from(TextSpan::styled(
                     if selected { " ❯ " } else { "   " },
                     line::accent_plain(),
                 ));
-                let label = line::cut(&item.label, label_w.max(8));
-                let label_style = if selected { line::accent() } else { Style::default() };
-                line.push_span(TextSpan::styled(label.clone(), label_style));
-                if !item.desc.is_empty() {
-                    let pad = label_w.saturating_sub(line::width(&label)) + 2;
-                    let room = width.saturating_sub(3 + label_w + 4);
-                    if room > 12 {
-                        line.push_span(TextSpan::styled(" ".repeat(pad), Style::default()));
-                        line.push_span(TextSpan::styled(
-                            line::cut(&item.desc, room),
-                            if selected { line::accent_plain() } else { line::dim() },
-                        ));
-                    }
+                let label = line::cut(&item.label, label_w.saturating_sub(1).max(1));
+                let style = if selected { line::accent() } else { Style::default() };
+                line.push_span(TextSpan::styled(
+                    format!("{label:<width$}", width = label_w),
+                    style,
+                ));
+                if !item.desc.is_empty() && width.saturating_sub(label_w + 4) >= 12 {
+                    line.push_span(TextSpan::styled(
+                        line::cut(&item.desc, width.saturating_sub(label_w + 4)),
+                        if selected { line::accent_plain() } else { line::dim() },
+                    ));
                 }
                 line
             })
             .collect();
-        if items.len() > 8 {
+        if total > 8 {
             lines.push(TextLine::from(TextSpan::styled(
-                format!("   {} of {} · ↑↓ for more", menu.at + 1, items.len()),
+                format!("   {} of {} · ↑↓ for more", menu.at + 1, total),
                 line::dim(),
             )));
         }
@@ -1737,14 +1843,20 @@ impl App {
             Some((text, until)) if Instant::now() < *until => Some(text.clone()),
             _ => None,
         };
-        let hint = flash.clone().unwrap_or_else(|| {
-            if let Some(search) = &self.search {
-                return format!(
-                    "⌕ {} match{} · enter/n older · N newer · esc close",
-                    search.matches.len(),
-                    if search.matches.len() == 1 { "" } else { "es" }
-                );
+        let search_hint = self.search.as_ref().map(|search| {
+            if search.query.is_empty() {
+                "type to search".to_string()
+            } else if search.matches.is_empty() {
+                "no match".to_string()
+            } else {
+                format!(
+                    "{} of {} · enter/n older · N newer · esc close",
+                    search.at + 1,
+                    search.matches.len()
+                )
             }
+        });
+        let hint = search_hint.clone().unwrap_or_else(|| {
             if self.busy() {
                 "enter queues a message".to_string()
             } else if self.shell_mode() {
@@ -1780,7 +1892,13 @@ impl App {
             right.push((format!(" · turn {}", self.turn), line::dim()));
         }
 
-        let hint_style = if flash.is_some() { line::warn() } else { line::dim() };
+        let hint_style = if search_hint.is_some() {
+            line::dim()
+        } else if flash.is_some() {
+            line::warn()
+        } else {
+            line::dim()
+        };
         let left_w = line::width(&left);
         let hint_w = line::width(&hint);
         let right_w: usize = right.iter().map(|(text, _)| line::width(text)).sum();
@@ -1820,109 +1938,6 @@ pub(super) enum TurnOutcome {
     Interrupted,
 }
 
-fn to_text_line(
-    line: &LogLine,
-    selection: Option<((usize, usize), (usize, usize))>,
-    index: usize,
-    emphasis: Option<(usize, usize, usize)>,
-) -> TextLine<'static> {
-    let mut spans = Vec::new();
-    let mut run = String::new();
-    let mut run_style = Style::default();
-    let mut run_selected = false;
-    let mut run_emphasis = false;
-    let mut col = 0usize;
-    let mut chars = 0usize;
-    for span in &line.spans {
-        for ch in span.text.chars() {
-            let w = ch.width().unwrap_or(0);
-            let selected = selection.is_some_and(|range| selected_cell(index, col, w, range));
-            let hit = emphasis.is_some_and(|(line, start, len)| {
-                index == line && chars >= start && chars < start + len
-            });
-            if !run.is_empty() && (selected != run_selected || hit != run_emphasis || span.style != run_style) {
-                let mut style = run_style;
-                if run_selected {
-                    style = style.add_modifier(Modifier::REVERSED);
-                }
-                if run_emphasis {
-                    style = style.fg(theme::current().warn).add_modifier(Modifier::REVERSED);
-                }
-                spans.push(TextSpan::styled(std::mem::take(&mut run), style));
-            }
-            run_selected = selected;
-            run_emphasis = hit;
-            run_style = span.style;
-            run.push(ch);
-            col += w;
-            chars += 1;
-        }
-    }
-    if !run.is_empty() {
-        let mut style = run_style;
-        if run_selected {
-            style = style.add_modifier(Modifier::REVERSED);
-        }
-        if run_emphasis {
-            style = style.fg(theme::current().warn).add_modifier(Modifier::REVERSED);
-        }
-        spans.push(TextSpan::styled(run, style));
-    }
-    TextLine::from(spans)
-}
-
-fn find_matches(lines: &[LogLine], query: &str) -> Vec<(usize, usize)> {
-    let query = query.to_lowercase();
-    if query.is_empty() {
-        return Vec::new();
-    }
-    let mut found = Vec::new();
-    for (index, line) in lines.iter().enumerate() {
-        let lower = line.plain().to_lowercase();
-        let mut from = 0;
-        while let Some(at) = lower[from..].find(&query) {
-            let byte = from + at;
-            found.push((index, lower[..byte].chars().count()));
-            from = byte + query.len().max(1);
-            if from >= lower.len() {
-                break;
-            }
-        }
-    }
-    found
-}
-/// Drops the thread and prompt marks from a copied line, so a drag takes
-/// the text and not the interface.
-fn strip_marks(text: &str) -> String {
-    const MARKS: [&str; 9] = [
-        " ╰─ ", " ├─ ", " │      ", " │    ", " │  ", " │", " › ", " ! ", " ⌕ ",
-    ];
-    let mut out = text;
-    for mark in MARKS {
-        if let Some(rest) = out.strip_prefix(mark) {
-            out = rest;
-            break;
-        }
-    }
-    out.trim_end().to_string()
-}
-
-fn selected_cell(index: usize, col: usize, width: usize, range: ((usize, usize), (usize, usize))) -> bool {
-    let ((first, start), (last, end)) = range;
-    if index < first || index > last {
-        return false;
-    }
-    if first == last {
-        return col < end && col + width > start;
-    }
-    if index == first {
-        return col + width > start;
-    }
-    if index == last {
-        return col < end;
-    }
-    true
-}
 
 #[cfg(test)]
 mod tests;

@@ -141,6 +141,85 @@ fn renders_the_feed_the_input_and_the_footer() {
 }
 
 #[test]
+fn a_large_paste_becomes_a_placeholder_and_expands_on_submit() {
+    let mut app = App::new("m".into(), None, 1000, String::new());
+    let body = (1..=25).map(|n| format!("line {n}")).collect::<Vec<_>>().join("\n");
+    app.paste_text(&body);
+    assert!(app.input.text().starts_with("[Pasted text #1 +25 lines]"), "{:?}", app.input.text());
+    assert_eq!(app.submit(), Action::Task(format!("{body} ")));
+}
+
+#[test]
+fn question_mark_opens_only_the_keys_and_pages_them() {
+    let mut app = App::new("m".into(), None, 1000, String::new());
+    assert_eq!(app.on_key(press(KeyCode::Char('?'))), Action::None);
+    assert!(app.overlay.is_open());
+    let mut terminal = Terminal::new(TestBackend::new(80, 10)).unwrap();
+    terminal.draw(|frame| app.render(frame)).unwrap();
+    let screen = screen_text(&terminal).join("\n");
+    assert!(screen.contains("ctrl+r"), "{screen}");
+    assert!(!screen.contains("/diff"), "{screen}");
+    assert!(screen.contains("1/") && screen.contains("↑↓ more · esc close"), "{screen}");
+    app.on_key(press(KeyCode::Esc));
+    assert!(!app.overlay.is_open());
+}
+
+#[test]
+fn the_footer_shows_the_search_match_counter() {
+    let mut app = App::new("m".into(), None, 1000, String::new());
+    app.search = Some(Search {
+        query: "old".into(),
+        matches: vec![(0, 0), (2, 4)],
+        at: 1,
+    });
+    let text: String = app.footer(120).spans.iter().map(|s| s.content.to_string()).collect();
+    assert!(text.contains("2 of 2 · enter/n older · N newer · esc close"), "{text}");
+}
+
+#[test]
+fn mouse_capture_toggles() {
+    let mut app = App::new("m".into(), None, 1000, String::new());
+    app.input.set_text("/mouse");
+    assert_eq!(app.submit(), Action::Mouse(false));
+    app.input.set_text("/mouse");
+    assert_eq!(app.submit(), Action::Mouse(true));
+}
+
+#[test]
+fn a_command_typed_during_a_turn_returns_to_the_input() {
+    let mut app = App::new("m".into(), None, 1000, String::new());
+    app.begin_turn("busy");
+    app.input.set_text("/resume");
+    app.submit();
+    assert!(app.next_request().is_none());
+    assert_eq!(app.input.text(), "/resume");
+    assert!(app.flash.is_some());
+}
+
+#[test]
+fn alt_up_and_down_jump_between_my_messages() {
+    let mut app = App::new("m".into(), None, 1000, String::new());
+    for n in 1..=6 {
+        app.feed.push(Item::User(format!("message {n}")));
+        app.feed.push(Item::Assistant { text: format!("answer {n}"), done: true });
+        app.feed.push(Item::Receipt { receipt: Receipt::Success, elapsed: std::time::Duration::ZERO });
+    }
+    let mut terminal = Terminal::new(TestBackend::new(50, 8)).unwrap();
+    terminal.draw(|frame| app.render(frame)).unwrap();
+    assert_eq!(app.on_key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT)), Action::None);
+    assert!(app.scroll > 0, "it scrolled up to an earlier message");
+    terminal.draw(|frame| app.render(frame)).unwrap();
+    let top = app.view_start;
+    assert!(app.feed.user_marks().contains(&top), "the message is at the top");
+    for _ in 0..10 {
+        app.on_key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
+    }
+    terminal.draw(|frame| app.render(frame)).unwrap();
+    assert!(app.feed.user_marks().contains(&app.view_start));
+    assert_eq!(app.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::ALT)), Action::None);
+}
+
+#[test]
 fn a_busy_turn_shows_the_activity_and_the_queue() {
     let mut app = App::new("m".into(), None, 128_000, String::new());
     app.begin_turn("first");
@@ -161,11 +240,13 @@ fn slash_commands_are_handled_in_place() {
     app.feed.push(Item::User("old".into()));
     app.input.set_text("/clear");
     assert_eq!(app.submit(), Action::None);
-    assert!(app.feed.lines(40).is_empty(), "the feed must be cleared");
+    assert_eq!(app.next_request(), Some(Request::New), "/clear starts a new session");
 
     app.input.set_text("/help");
     assert_eq!(app.submit(), Action::None);
-    assert!(app.overlay.is_open(), "the shortcut sheet opens");
+    let text: String = app.feed.lines(80).iter().map(LogLine::plain).collect::<Vec<_>>().join("\n");
+    assert!(text.contains("Conversation") && text.contains("/diff"), "{text}");
+    assert!(text.contains("Keys") && text.contains("ctrl+r"), "{text}");
 
     app.input.set_text("/nope");
     assert_eq!(app.submit(), Action::None);

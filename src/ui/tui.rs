@@ -133,6 +133,7 @@ async fn event_loop(
                         }
                         Action::EditInput(draft) => edit_input(app, terminal, &draft)?,
                         Action::Suspend => suspend(terminal)?,
+                        Action::Mouse(on) => set_mouse(on)?,
                         Action::Interrupt | Action::None => {}
                     },
                     Some(Err(e)) => return Err(e).context("reading terminal events"),
@@ -175,13 +176,15 @@ async fn apply_requests(
                 app.set_cwd(&snapshot.cwd);
                 app.set_provider(agent.provider_name());
                 app.load(&snapshot.dir, &snapshot.meta, &snapshot.history);
+                app.banner();
                 app.notify("new session");
             }
             Request::Fork => match agent.fork_session() {
                 Ok(dir) => {
                     let snapshot = agent.snapshot();
                     app.set_cwd(&snapshot.cwd);
-                    app.attach(&snapshot.dir, &snapshot.meta);
+                    app.load(&snapshot.dir, &snapshot.meta, &snapshot.history);
+                    app.banner();
                     app.notify(format!("forked to {}", session::id_of(&dir)));
                 }
                 Err(e) => app.show_error(format!("{e:#}")),
@@ -208,6 +211,7 @@ async fn apply_requests(
                     app.set_cwd(&snapshot.cwd);
                     app.set_provider(agent.provider_name());
                     app.load(&snapshot.dir, &snapshot.meta, &snapshot.history);
+                    app.banner();
                 }
                 Err(e) => app.show_error(format!("{e:#}")),
             },
@@ -392,6 +396,7 @@ async fn run_turn(
                             }
                             Action::EditInput(draft) => edit_input(app, terminal, &draft)?,
                             Action::Suspend => suspend(terminal)?,
+                            Action::Mouse(on) => set_mouse(on)?,
                             _ => {}
                         },
                         Some(Err(e)) => return Err(e).context("reading terminal events"),
@@ -507,6 +512,16 @@ impl Drop for Guard {
     fn drop(&mut self) {
         restore();
     }
+}
+
+fn set_mouse(on: bool) -> Result<()> {
+    let mut out = std::io::stdout();
+    if on {
+        execute!(out, crossterm::event::EnableMouseCapture)?;
+    } else {
+        execute!(out, crossterm::event::DisableMouseCapture)?;
+    }
+    Ok(())
 }
 
 fn restore() {

@@ -28,6 +28,10 @@ impl LogLine {
         Self { spans: vec![Span::new(text, style)] }
     }
 
+    pub fn from_spans(spans: Vec<Span>) -> Self {
+        Self { spans }
+    }
+
     pub fn push(&mut self, text: impl Into<String>, style: Style) {
         let text = text.into();
         if !text.is_empty() {

@@ -1,30 +1,28 @@
 //! The shortcut sheet behind `?` and `/help`: keys and commands, paged to fit.
 
-use ratatui::style::Style;
-use ratatui::text::{Line, Span};
-
-use crate::ui::line;
+use crate::ui::line::{self, LogLine, Span};
 
 /// Keys as the interface really binds them.
 pub const SHORTCUTS: &[(&str, &str)] = &[
+    ("/", "commands"),
+    ("@", "mention a file"),
+    ("!", "shell command"),
     ("enter", "send"),
-    ("shift/alt-enter", "a new line"),
-    ("↑ / ↓", "past inputs; on an empty input, the queue"),
-    ("tab", "take the suggestion"),
-    ("esc", "stop the turn · close · twice clears"),
-    ("ctrl-c", "stop; twice quits"),
-    ("ctrl-d", "quit; with text, delete forward"),
-    ("ctrl-r", "search what you sent"),
-    ("ctrl-g", "edit the input in $EDITOR"),
-    ("ctrl-f", "search the screen"),
-    ("alt-p", "pick the model"),
-    ("ctrl-v", "paste from the clipboard"),
-    ("ctrl-o", "every command and its output"),
-    ("ctrl-l", "redraw"),
-    ("ctrl-z", "suspend"),
-    ("pgup/pgdn", "scroll the feed (the wheel too)"),
-    ("drag", "select and copy"),
-    ("?", "this list"),
+    ("shift/alt-enter", "new line"),
+    ("↑ ↓", "history"),
+    ("ctrl+r", "search history"),
+    ("ctrl+g", "edit in $EDITOR"),
+    ("alt+p", "switch model"),
+    ("esc", "stop the model"),
+    ("esc esc", "rewind, or clear"),
+    ("ctrl+o", "command output"),
+    ("ctrl+v", "paste from the clipboard"),
+    ("pgup pgdn", "scroll"),
+    ("ctrl+f", "search"),
+    ("alt+↑ ↓", "your messages"),
+    ("ctrl+l", "redraw"),
+    ("ctrl+d", "quit"),
+    ("?", "these keys"),
 ];
 
 /// Commands by group, with the description shown in the menu.
@@ -32,75 +30,96 @@ pub const GROUPS: &[(&str, &[(&str, &str)])] = &[
     (
         "Conversation",
         &[
-            ("/diff", "file changes since your last message (`/diff all`, `/diff PATH`)"),
+            ("/diff", "file changes since your last message (/diff all, /diff PATH)"),
             ("/undo", "put the files back before your last message"),
-            ("/copy", "copy the reply (`/copy 2`, `/copy code`)"),
+            ("/copy", "copy the reply (/copy 2, /copy code)"),
+            ("/fork", "copy this session and continue there (also /branch)"),
             ("/context", "edit the model's transcript in $EDITOR"),
-            ("/clear", "clear the feed"),
             ("/thinking", "reasoning summaries: titles, full or off"),
         ],
     ),
     (
         "Session",
         &[
+            ("/clear", "start a fresh session (also /new)"),
             ("/new", "start a fresh session"),
-            ("/resume", "pick an earlier session"),
-            ("/fork", "copy this session and continue there (`/branch`)"),
+            ("/resume", "pick an earlier session (ctrl+a every folder; ctrl+r rename; ctrl+d delete)"),
             ("/rename", "title this session"),
             ("/status", "model, context and session"),
-            ("/quit", "leave rh (`/exit`)"),
+            ("/quit", "leave rh (also /exit and Ctrl-D)"),
         ],
     ),
     (
         "Model",
-        &[("/model", "switch the model"), ("/effort", "reasoning effort")],
+        &[
+            ("/model", "switch the model"),
+            ("/effort", "reasoning effort"),
+        ],
     ),
-    ("Setup", &[("/help", "this list")]),
+    (
+        "Setup",
+        &[
+            ("/mouse", "turn mouse capture off (the terminal selects) or on"),
+            ("/help", "commands and keys"),
+        ],
+    ),
 ];
 
-/// The whole sheet, `width` cells wide.
-pub fn lines(width: usize) -> Vec<Line<'static>> {
+/// The whole sheet: commands by group, then the keys, `width` cells wide.
+pub fn full(width: usize) -> Vec<LogLine> {
     let width = width.max(24);
+    let name_w = GROUPS
+        .iter()
+        .flat_map(|(_, commands)| commands.iter())
+        .map(|(name, _)| line::width(name))
+        .max()
+        .unwrap_or(0);
     let mut out = Vec::new();
-    out.push(Line::from(Span::styled(" Keys", line::bold())));
-    let key_w = SHORTCUTS.iter().map(|(key, _)| line::width(key)).max().unwrap_or(0) + 3;
-    let what_w = SHORTCUTS.iter().map(|(_, what)| line::width(what)).max().unwrap_or(0) + 1;
-    let avail = width.saturating_sub(1);
-    let columns = (avail / (key_w + what_w)).clamp(1, 3);
-    let room = if columns == 1 { avail.saturating_sub(key_w) } else { what_w };
+    for (i, (group, commands)) in GROUPS.iter().enumerate() {
+        if i > 0 {
+            out.push(LogLine::default());
+        }
+        out.push(LogLine::new(*group, line::bold()));
+        for (name, what) in *commands {
+            let label = format!("  {name:<name_w$}  ");
+            let room = width.saturating_sub(line::width(&label)).max(4);
+            out.push(LogLine::from_spans(vec![
+                Span::new(label, line::accent_plain()),
+                Span::new(line::cut(what, room), line::dim()),
+            ]));
+        }
+    }
+    out.push(LogLine::default());
+    out.push(LogLine::new("Keys", line::bold()));
+    out.extend(keys(width));
+    out
+}
+
+/// Just the key grid, as `?` shows it.
+pub fn keys(width: usize) -> Vec<LogLine> {
+    let width = width.max(24);
+    let key_w = SHORTCUTS.iter().map(|(key, _)| line::width(key)).max().unwrap_or(0) + 1;
+    let raw_what_w = SHORTCUTS.iter().map(|(_, what)| line::width(what)).max().unwrap_or(0) + 1;
+    let columns = ((width.saturating_sub(1)) / (2 + key_w + raw_what_w)).clamp(1, 3);
+    let what_w = raw_what_w
+        .min((width.saturating_sub(1)) / columns - 2 - key_w)
+        .max(4);
     let rows = SHORTCUTS.len().div_ceil(columns);
+    let mut out = Vec::new();
     for r in 0..rows {
         let mut spans = Vec::new();
         for c in 0..columns {
             let i = c * rows + r;
             if let Some((key, what)) = SHORTCUTS.get(i) {
-                let shown = format!("  {key}");
-                let pad = key_w.saturating_sub(line::width(&shown));
-                spans.push(Span::styled(format!("{shown}{}", " ".repeat(pad)), line::accent_plain()));
-                if room >= 8 {
-                    let text = line::cut(what, room);
-                    let pad = room.saturating_sub(line::width(&text));
-                    spans.push(Span::styled(text, line::dim()));
-                    if c + 1 < columns {
-                        spans.push(Span::styled(" ".repeat(pad), Style::default()));
-                    }
-                }
+                spans.push(Span::new(
+                    format!("  {key:<key_w$}"),
+                    line::accent_plain(),
+                ));
+                let text = format!("{:<what_w$}", line::cut(what, what_w.saturating_sub(1)));
+                spans.push(Span::new(text, line::dim()));
             }
         }
-        out.push(Line::from(spans));
-    }
-    out.push(Line::default());
-    out.push(Line::from(Span::styled(" Commands", line::bold())));
-    for (group, commands) in GROUPS {
-        out.push(Line::from(Span::styled(format!("  {group}"), line::dim())));
-        for (name, what) in *commands {
-            let mut line = Line::from(vec![
-                Span::styled(format!("   {name:<9}"), line::accent_plain()),
-                Span::styled(line::cut(what, width.saturating_sub(13)), line::dim()),
-            ]);
-            line.spans.retain(|span| !span.content.is_empty());
-            out.push(line);
-        }
+        out.push(LogLine::from_spans(spans));
     }
     out
 }
@@ -108,6 +127,10 @@ pub fn lines(width: usize) -> Vec<Line<'static>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn plain(lines: &[LogLine]) -> Vec<String> {
+        lines.iter().map(LogLine::plain).collect()
+    }
 
     #[test]
     fn every_key_and_command_is_described() {
@@ -124,9 +147,22 @@ mod tests {
     #[test]
     fn the_sheet_fits_the_width() {
         for width in [40, 80, 120] {
-            for line in lines(width) {
+            for line in full(width) {
+                assert!(line.width() <= width, "{line:?}");
+            }
+            for line in keys(width) {
                 assert!(line.width() <= width, "{line:?}");
             }
         }
+    }
+
+    #[test]
+    fn keys_are_only_keys_and_full_has_commands() {
+        let sheet = plain(&keys(80)).join("\n");
+        assert!(sheet.contains("ctrl+r"), "{sheet}");
+        assert!(!sheet.contains("/diff"), "{sheet}");
+        let whole = plain(&full(80)).join("\n");
+        assert!(whole.contains("Conversation") && whole.contains("/diff"), "{whole}");
+        assert!(whole.contains("Keys") && whole.contains("ctrl+r"), "{whole}");
     }
 }

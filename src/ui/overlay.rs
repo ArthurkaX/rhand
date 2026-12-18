@@ -154,7 +154,7 @@ impl Overlay {
             .collect::<Vec<_>>();
         Overlay::Select(Select {
             title: "Search what you sent".into(),
-            subtitle: String::new(),
+            subtitle: "Type to filter · Enter puts it in the input".into(),
             rows,
             shown: (0..entries.len()).collect(),
             filter: String::new(),
@@ -195,6 +195,7 @@ impl Overlay {
             question: format!("Restore the files to how they were before “{label}”?"),
             no: "No, keep them".into(),
             yes: "Yes, restore these files".into(),
+            detail: String::new(),
             at: 0,
             action: ConfirmAction::Undo { commit: commit.to_string(), label: label.to_string() },
             back: None,
@@ -211,7 +212,7 @@ impl Overlay {
             Overlay::None => 0,
             Overlay::Picker(picker) => picker.height(),
             Overlay::Select(select) => select.height(),
-            Overlay::Prompt(_) => 5,
+            Overlay::Prompt(_) => 4,
             Overlay::Confirm(_) => 8,
             Overlay::Help(_) => max,
         };
@@ -306,7 +307,10 @@ impl Overlay {
             Overlay::Help(help) => help.view(width, height),
         };
         frame.render_widget(Clear, area);
-        let mut out = vec![TextLine::from(TextSpan::styled(format!(" {title}"), line::bold()))];
+        let mut out = Vec::new();
+        if !title.is_empty() {
+            out.push(TextLine::from(TextSpan::styled(format!(" {title}"), line::bold())));
+        }
         out.extend(lines);
         frame.render_widget(Paragraph::new(out), area);
         if let Some((x, y)) = cursor {
@@ -340,8 +344,9 @@ impl Help {
     }
 
     fn view(&mut self, width: usize, height: usize) -> (String, Vec<TextLine<'static>>, Option<(u16, u16)>) {
-        let all = help::lines(width);
-        let per = height.saturating_sub(4).max(4);
+        let all = help::keys(width);
+        let paged = all.len() > height;
+        let per = if paged { height.saturating_sub(1).max(1) } else { height.max(1) };
         let pages = all.len().div_ceil(per).max(1);
         self.page = self.page.min(pages - 1);
         let start = self.page * per;
@@ -349,21 +354,109 @@ impl Help {
             .into_iter()
             .skip(start)
             .take(per)
-            .map(|line| TextLine::from(line.spans))
+            .map(|line| TextLine::from(
+                line.spans
+                    .into_iter()
+                    .map(|span| TextSpan::styled(span.text, span.style))
+                    .collect::<Vec<_>>(),
+            ))
             .collect();
-        lines.push(TextLine::default());
-        if pages > 1 {
+        if paged {
             lines.push(TextLine::from(TextSpan::styled(
-                format!(" {} of {pages} · ↑↓ more · ? or esc closes", self.page + 1),
-                line::dim(),
-            )));
-        } else {
-            lines.push(TextLine::from(TextSpan::styled(
-                " ? or esc closes",
+                format!(" {}/{} · ↑↓ more · esc close", self.page + 1, pages),
                 line::dim(),
             )));
         }
-        ("Help".to_string(), lines, None)
+        (String::new(), lines, None)
+    }
+}
+
+const PICKER_ROWS: usize = 10;
+const PICKER_SHORT: usize = 6;
+const PICKER_LABEL: usize = 36;
+
+fn banded(style: Style, selected: bool) -> Style {
+    if selected { style.patch(line::band()) } else { style }
+}
+
+fn pad_row(mut line: TextLine<'static>, width: usize, selected: bool) -> TextLine<'static> {
+    if selected {
+        let used = line.width();
+        if used < width {
+            line.push_span(TextSpan::styled(" ".repeat(width - used), line::band()));
+        }
+    }
+    line
+}
+
+fn pad_right(text: &str, width: usize) -> String {
+    let used = line::width(text);
+    format!("{text}{}", " ".repeat(width.saturating_sub(used)))
+}
+
+/// The rows of a picker or a select: the chosen one on a full band, details in
+/// a column aligned to the longest label, and long lists cut to ten rows.
+fn list_lines(rows: &[(String, String)], at: usize, width: usize, short: bool) -> Vec<TextLine<'static>> {
+    if rows.is_empty() {
+        return vec![TextLine::from(TextSpan::styled("   nothing matches", line::dim()))];
+    }
+    let count = rows.len().min(PICKER_ROWS);
+    let start = at.saturating_sub(count / 2).min(rows.len().saturating_sub(count));
+    let room = width.saturating_sub(4).max(12);
+    let label_max = rows.iter().map(|(label, _)| line::width(label)).max().unwrap_or(0);
+    let detail_max = rows.iter().map(|(_, detail)| line::width(detail)).max().unwrap_or(0);
+    let stacked = short && detail_max > 0 && (label_max + 2 + detail_max > room || label_max > PICKER_LABEL);
+    let label_w = if stacked || detail_max == 0 {
+        label_max.min(room)
+    } else {
+        label_max.min(room.saturating_sub(14).max(10))
+    };
+    let detail_w = if stacked {
+        0
+    } else {
+        detail_max.min(room.saturating_sub(label_w + 2))
+    };
+    let mut out = Vec::new();
+    for (pos, (label, detail)) in rows.iter().enumerate().skip(start).take(count) {
+        let selected = pos == at;
+        let label_style = banded(if selected { line::accent() } else { Style::default() }, selected);
+        let detail_style = banded(if selected { line::accent_plain() } else { line::dim() }, selected);
+        let label = line::cut(label, label_w);
+        let mut line = TextLine::from(vec![
+            TextSpan::styled(
+                if selected { " ❯ " } else { "   " },
+                banded(line::accent_plain(), selected),
+            ),
+            TextSpan::styled(pad_right(&label, label_w), label_style),
+        ]);
+        if detail_w > 0 && !detail.is_empty() {
+            let detail = line::cut(detail, detail_w);
+            line.push_span(TextSpan::styled("  ", banded(Style::default(), selected)));
+            line.push_span(TextSpan::styled(pad_right(&detail, detail_w), detail_style));
+        }
+        out.push(pad_row(line, width, selected));
+        if stacked && !detail.is_empty() {
+            let spans = [crate::ui::line::Span::new(detail.clone(), detail_style)];
+            for wrapped in line::wrap(&spans, width.saturating_sub(6).max(8), &[], &[]) {
+                let mut extra = TextLine::from(TextSpan::styled(
+                    "     ",
+                    if selected { line::band() } else { Style::default() },
+                ));
+                for span in wrapped.spans {
+                    extra.push_span(TextSpan::styled(span.text, span.style));
+                }
+                out.push(pad_row(extra, width, selected));
+            }
+        }
+    }
+    out
+}
+
+fn filter_hint(base: &str, filter: &str) -> String {
+    if filter.is_empty() {
+        format!("{base} · type to filter")
+    } else {
+        format!("{base} · filter: {filter}")
     }
 }
 
@@ -391,6 +484,8 @@ pub(super) struct Picker {
     cwd: PathBuf,
     /// The session the agent is in; it is not offered for resume or delete.
     current: PathBuf,
+    /// No session in this folder, but some elsewhere.
+    elsewhere: bool,
 }
 
 impl Picker {
@@ -404,6 +499,7 @@ impl Picker {
             startup,
             cwd: cwd.to_path_buf(),
             current: current.to_path_buf(),
+            elsewhere: false,
         };
         picker.reload();
         picker
@@ -414,6 +510,9 @@ impl Picker {
         self.entries =
             session::list_in(&base, if self.everywhere { None } else { Some(&self.cwd) });
         self.entries.retain(|entry| entry.dir != self.current);
+        self.elsewhere = !self.everywhere
+            && self.entries.is_empty()
+            && session::list_in(&base, None).iter().any(|entry| entry.dir != self.current);
         self.refilter();
     }
 
@@ -493,11 +592,13 @@ impl Picker {
                         entry.meta.title.clone()
                     };
                     let dir = entry.dir.clone();
+                    let trash = crate::ui::format::short_path(&session::base().join(".trash"));
                     return Step::Confirm(Confirm {
-                        title: "Delete a session".into(),
-                        question: format!("Delete \"{title}\"?"),
+                        title: format!("Delete “{title}”?"),
+                        question: String::new(),
                         no: "No, keep it".into(),
-                        yes: "Yes, delete it (moved to .trash)".into(),
+                        yes: "Yes, delete it".into(),
+                        detail: format!("moved to {trash}, from where it can come back"),
                         at: 0,
                         action: ConfirmAction::Delete(dir),
                         back: Some(self.clone()),
@@ -518,81 +619,68 @@ impl Picker {
     }
 
     fn height(&self) -> u16 {
-        let rows = self.shown.len().min(8);
-        (rows + 5 + usize::from(self.shown.len() > 8)) as u16
+        let rows = self.shown.len().clamp(1, PICKER_ROWS);
+        let counter = usize::from(self.shown.len() > PICKER_ROWS);
+        let subtitle = usize::from(self.elsewhere || self.everywhere && self.shown.is_empty());
+        (1 + subtitle + 1 + rows + counter + 1 + 1) as u16
     }
 
     fn view(&self, width: usize, height: usize) -> (String, Vec<TextLine<'static>>, Option<(u16, u16)>) {
-        let counter = usize::from(self.shown.len() > 8);
-        let room = height.saturating_sub(5 + counter).max(1);
+        let _ = height;
         let title = if self.everywhere {
             "Resume a session · every folder"
         } else {
             "Resume a session"
         };
-        let mut lines = Vec::new();
-        let filter = if self.filter.is_empty() {
-            TextSpan::styled(" type to filter", line::dim())
-        } else {
-            TextSpan::styled(line::cut(&format!(" filter: {}", self.filter), width), Style::default())
-        };
-        lines.push(TextLine::from(filter));
-        lines.push(TextLine::default());
-        if self.shown.is_empty() {
-            let hint = if self.everywhere {
-                "   no sessions yet"
-            } else {
-                "   no earlier sessions here · ctrl+a shows every folder"
-            };
-            lines.push(TextLine::from(TextSpan::styled(line::cut(hint, width), line::dim())));
-        } else {
-            let count = self.shown.len().min(room);
-            let start = self
-                .at
-                .saturating_sub(count / 2)
-                .min(self.shown.len().saturating_sub(count));
-            for (pos, index) in self.shown.iter().enumerate().skip(start).take(count) {
+        let mut out = Vec::new();
+        if self.elsewhere {
+            out.push(TextLine::from(TextSpan::styled(
+                " None in this folder: ctrl+a shows every folder's.",
+                line::dim(),
+            )));
+        }
+        out.push(TextLine::default());
+        let full: Vec<(String, String)> = self
+            .shown
+            .iter()
+            .map(|index| {
                 let entry = &self.entries[*index];
-                let selected = pos == self.at;
                 let label = if entry.meta.title.is_empty() {
                     "(untitled)".to_string()
                 } else {
                     entry.meta.title.clone()
                 };
-                let label = line::cut(&label, width.saturating_sub(28).max(12));
-                let mut line = TextLine::from(vec![
-                    TextSpan::styled(if selected { " ❯ " } else { "   " }, line::accent_plain()),
-                    TextSpan::styled(
-                        label.clone(),
-                        if selected { line::accent() } else { Style::default() },
-                    ),
-                ]);
                 let detail = format!(
                     "{} · {} · {} · {}",
-                    entry.meta.cwd.display(),
+                    crate::ui::format::short_path(&entry.meta.cwd),
                     entry.meta.model,
                     session::stamp(entry.meta.updated),
                     turns_text(entry.meta.turns)
                 );
-                let used = 3 + line::width(&label);
-                if width > used + 18 {
-                    let room = width - used - 2;
-                    line.push_span(TextSpan::styled(
-                        format!("  {}", line::cut(&detail, room)),
-                        line::dim(),
-                    ));
-                }
-                lines.push(line);
-            }
+                (label, detail)
+            })
+            .collect();
+        out.extend(list_lines(&full, self.at, width, full.len() <= PICKER_SHORT));
+        if self.shown.len() > PICKER_ROWS {
+            out.push(TextLine::from(TextSpan::styled(
+                format!("   {} of {}", self.at + 1, self.shown.len()),
+                line::dim(),
+            )));
         }
-        lines.push(TextLine::default());
-        let hint = format!(
-            " ↑↓ move · enter resume · ctrl+a {} · ctrl+r rename · ctrl+d delete · esc cancel",
-            if self.everywhere { "this folder" } else { "every folder" }
-        );
-        lines.push(TextLine::from(TextSpan::styled(line::cut(&hint, width), line::dim())));
-        (title.to_string(), lines, None)
+        out.push(TextLine::default());
+        let keys = if self.everywhere {
+            "↑↓ move · enter select · esc cancel · ctrl+a this folder · ctrl+r rename · ctrl+d delete"
+        } else {
+            "↑↓ move · enter select · esc cancel · ctrl+a every folder · ctrl+r rename · ctrl+d delete"
+        };
+        let hint = filter_hint(keys, &self.filter);
+        out.push(TextLine::from(TextSpan::styled(
+            line::cut(&format!(" {hint}"), width),
+            line::dim(),
+        )));
+        (title.to_string(), out, None)
     }
+
 }
 
 enum PromptStep {
@@ -619,6 +707,9 @@ impl Prompt {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             KeyCode::Esc => return PromptStep::Close(self.back.take()),
+            KeyCode::Char('c') | KeyCode::Char('d') if ctrl => {
+                return PromptStep::Close(self.back.take());
+            }
             KeyCode::Enter => {
                 let text = self.editor.text().trim().to_string();
                 if text.is_empty() {
@@ -651,14 +742,17 @@ impl Prompt {
         let scroll = cursor.saturating_sub(width.saturating_sub(3));
         let shown: String = text.chars().skip(scroll).collect();
         let lines = vec![
-            TextLine::from(TextSpan::styled(
-                format!(" {}", line::cut(&shown, width.saturating_sub(1))),
-                Style::default(),
-            )),
+            TextLine::from(vec![
+                TextSpan::styled(" › ", line::accent()),
+                TextSpan::styled(
+                    line::cut(&shown, width.saturating_sub(3)),
+                    line::text(),
+                ),
+            ]),
             TextLine::default(),
-            TextLine::from(TextSpan::styled(" enter save · esc cancel", line::dim())),
+            TextLine::from(TextSpan::styled(" enter done · esc cancel", line::dim())),
         ];
-        let x = 1 + cursor.saturating_sub(scroll) as u16;
+        let x = 3 + cursor.saturating_sub(scroll) as u16;
         (self.title.clone(), lines, Some((x, 0)))
     }
 }
@@ -674,6 +768,7 @@ pub(super) struct Confirm {
     question: String,
     no: String,
     yes: String,
+    detail: String,
     at: usize,
     action: ConfirmAction,
     back: Option<Picker>,
@@ -686,8 +781,12 @@ enum ConfirmAction {
 
 impl Confirm {
     fn key(&mut self, key: KeyEvent) -> ConfirmStep {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             KeyCode::Esc => return ConfirmStep::Close(self.back.take()),
+            KeyCode::Char('c') | KeyCode::Char('d') if ctrl => {
+                return ConfirmStep::Close(self.back.take());
+            }
             KeyCode::Up | KeyCode::Down | KeyCode::Tab | KeyCode::BackTab => self.at = 1 - self.at,
             KeyCode::Enter => {
                 if self.at == 1 {
@@ -707,26 +806,22 @@ impl Confirm {
     }
 
     fn view(&self, width: usize) -> (String, Vec<TextLine<'static>>, Option<(u16, u16)>) {
-        let mut lines = vec![
-            TextLine::from(TextSpan::styled(
+        let mut lines = Vec::new();
+        if !self.question.is_empty() {
+            lines.push(TextLine::from(TextSpan::styled(
                 format!(" {}", line::cut(&self.question, width.saturating_sub(1))),
-                Style::default(),
-            )),
-            TextLine::default(),
-        ];
-        for (i, label) in [&self.no, &self.yes].iter().enumerate() {
-            let selected = self.at == i;
-            lines.push(TextLine::from(vec![
-                TextSpan::styled(if selected { " ❯ " } else { "   " }, line::accent_plain()),
-                TextSpan::styled(
-                    line::cut(label, width.saturating_sub(3)),
-                    if selected { line::accent() } else { Style::default() },
-                ),
-            ]));
+                line::dim(),
+            )));
         }
         lines.push(TextLine::default());
+        let rows = [
+            (self.no.clone(), String::new()),
+            (self.yes.clone(), self.detail.clone()),
+        ];
+        lines.extend(list_lines(&rows, self.at, width, true));
+        lines.push(TextLine::default());
         lines.push(TextLine::from(TextSpan::styled(
-            " ↑↓ choose · enter confirm · esc cancel",
+            " ↑↓ move · enter select · esc cancel",
             line::dim(),
         )));
         (self.title.clone(), lines, None)
@@ -766,17 +861,6 @@ pub(super) struct Select {
 }
 
 impl Select {
-    fn height(&self) -> u16 {
-        let mut height = 3; // title, blank line, hint
-        if !self.subtitle.is_empty() {
-            height += 2;
-        }
-        if self.filterable {
-            height += 2;
-        }
-        height + self.total().min(8) as u16
-    }
-
     fn refilter(&mut self) {
         let query = self.filter.trim().to_lowercase();
         self.shown = self
@@ -825,6 +909,7 @@ impl Select {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             KeyCode::Esc => return SelectStep::Close,
+            KeyCode::Char('c') | KeyCode::Char('d') if ctrl => return SelectStep::Close,
             KeyCode::Enter => {
                 let Some(value) = self.chosen().map(str::to_string) else {
                     return SelectStep::Keep;
@@ -868,75 +953,56 @@ impl Select {
         SelectStep::Keep
     }
 
+    fn height(&self) -> u16 {
+        let total = self.total();
+        let rows = total.clamp(1, PICKER_ROWS);
+        let counter = usize::from(total > PICKER_ROWS);
+        let subtitle = usize::from(!self.subtitle.is_empty());
+        (1 + subtitle + 1 + rows + counter + 1 + 1) as u16
+    }
+
     fn view(&self, width: usize, height: usize) -> (String, Vec<TextLine<'static>>, Option<(u16, u16)>) {
-        let mut fixed = 3; // the title, the blank before the hint, the hint
+        let _ = height;
+        let mut out = Vec::new();
         if !self.subtitle.is_empty() {
-            fixed += 2;
-        }
-        if self.filterable {
-            fixed += 2;
-        }
-        let room = height.saturating_sub(fixed).max(1);
-        let mut lines = Vec::new();
-        if !self.subtitle.is_empty() {
-            lines.push(TextLine::from(TextSpan::styled(
+            out.push(TextLine::from(TextSpan::styled(
                 line::cut(&self.subtitle, width),
                 line::dim(),
             )));
-            lines.push(TextLine::default());
         }
-        if self.filterable {
-            let filter = if self.filter.is_empty() {
-                TextSpan::styled(" type to filter or type a name", line::dim())
-            } else {
-                TextSpan::styled(line::cut(&format!(" filter: {}", self.filter), width), Style::default())
-            };
-            lines.push(TextLine::from(filter));
-            lines.push(TextLine::default());
+        out.push(TextLine::default());
+        let mut rows: Vec<(String, String)> = self
+            .shown
+            .iter()
+            .map(|index| {
+                let row = &self.rows[*index];
+                (row.label.clone(), row.detail.clone())
+            })
+            .collect();
+        if self.has_typed_row() {
+            rows.push((
+                format!("Use “{}”", self.filter.trim()),
+                "a name the service did not list".to_string(),
+            ));
         }
-        let total = self.total();
-        if total == 0 {
-            lines.push(TextLine::from(TextSpan::styled("   no choices", line::dim())));
-        } else {
-            let count = total.min(room);
-            let start = self.at.saturating_sub(count / 2).min(total.saturating_sub(count));
-            for pos in start..start + count {
-                let selected = pos == self.at;
-                let (label, detail) = if let Some(index) = self.shown.get(pos) {
-                    let row = &self.rows[*index];
-                    (row.label.clone(), row.detail.clone())
-                } else {
-                    (
-                        format!("Use “{}”", self.filter.trim()),
-                        "a name the service did not list".to_string(),
-                    )
-                };
-                let label = line::cut(&label, width.saturating_sub(24).max(12));
-                let mut line = TextLine::from(vec![
-                    TextSpan::styled(if selected { " ❯ " } else { "   " }, line::accent_plain()),
-                    TextSpan::styled(
-                        label.clone(),
-                        if selected { line::accent() } else { Style::default() },
-                    ),
-                ]);
-                let used = 3 + line::width(&label);
-                if !detail.is_empty() && width > used + 12 {
-                    line.push_span(TextSpan::styled(
-                        format!("  {}", line::cut(&detail, width - used - 2)),
-                        line::dim(),
-                    ));
-                }
-                lines.push(line);
-            }
+        out.extend(list_lines(&rows, self.at, width, self.rows.len() <= PICKER_SHORT));
+        if rows.len() > PICKER_ROWS {
+            out.push(TextLine::from(TextSpan::styled(
+                format!("   {} of {}", self.at.saturating_add(1).min(rows.len()), rows.len()),
+                line::dim(),
+            )));
         }
-        lines.push(TextLine::default());
+        out.push(TextLine::default());
         let hint = if self.filterable {
-            " ↑↓ move · enter choose · esc cancel · typing filters"
+            filter_hint("↑↓ move · enter select · esc cancel", &self.filter)
         } else {
-            " ↑↓ move · enter choose · esc cancel"
+            "↑↓ move · enter select · esc cancel".to_string()
         };
-        lines.push(TextLine::from(TextSpan::styled(line::cut(hint, width), line::dim())));
-        (self.title.clone(), lines, None)
+        out.push(TextLine::from(TextSpan::styled(
+            line::cut(&format!(" {hint}"), width),
+            line::dim(),
+        )));
+        (self.title.clone(), out, None)
     }
 }
 
@@ -986,6 +1052,7 @@ mod tests {
             startup: false,
             cwd: PathBuf::from("/work"),
             current: PathBuf::from("/sessions/current"),
+            elsewhere: false,
         };
         picker.refilter();
         Overlay::Picker(picker)
@@ -1072,6 +1139,7 @@ mod tests {
             startup: true,
             cwd: PathBuf::from("/work"),
             current: PathBuf::from("/sessions/current"),
+            elsewhere: false,
         };
         picker.refilter();
         let mut overlay = Overlay::Picker(picker);
@@ -1080,6 +1148,64 @@ mod tests {
         let mut overlay = self::picker(vec![entry("a", "alpha")]);
         assert!(matches!(overlay.key(key(KeyCode::Esc)), Outcome::None));
         assert!(!overlay.is_open());
+    }
+
+    fn text_of(line: &TextLine<'_>) -> String {
+        line.spans.iter().map(|span| span.content.as_ref()).collect()
+    }
+
+    #[test]
+    fn modals_draw_the_selection_on_a_band_and_put_filter_in_the_hint() {
+        let mut overlay = picker(vec![entry("a", "alpha"), entry("b", "beta")]);
+        let Overlay::Picker(picker) = &mut overlay else { panic!() };
+        picker.filter = "be".into();
+        picker.refilter();
+        let (title, lines, _) = picker.view(120, 20);
+        assert!(title.contains("Resume a session"));
+        let text: String = lines.iter().map(text_of).collect::<Vec<_>>().join("\n");
+        assert!(text.contains("filter: be"), "{text}");
+        assert!(text.contains("enter select"), "{text}");
+        assert!(!text.contains("type to filter"), "{text}");
+        let chosen = lines.iter().find(|line| text_of(line).contains("beta")).unwrap();
+        assert_eq!(chosen.width(), 120, "the selected row fills the width");
+        assert!(chosen.spans.iter().all(|span| span.style.bg.is_some()));
+    }
+
+    #[test]
+    fn rename_and_delete_match_the_shortcut_sheet() {
+        let overlay = Overlay::prompt_rename_current("old");
+        let Overlay::Prompt(prompt) = &overlay else { panic!() };
+        let (_, lines, cursor) = prompt.view(40);
+        assert!(text_of(&lines[0]).starts_with(" › old"), "{:?}", text_of(&lines[0]));
+        assert!(text_of(&lines[2]).contains("enter done"), "{:?}", text_of(&lines[2]));
+        assert_eq!(cursor, Some((6, 0)));
+
+        let mut overlay = picker(vec![entry("a", "alpha")]);
+        overlay.key(key_with(KeyCode::Char('d'), KeyModifiers::CONTROL));
+        let Overlay::Confirm(confirm) = &overlay else { panic!("a delete confirmation") };
+        let (title, lines, _) = confirm.view(60);
+        assert_eq!(title, "Delete “alpha”?");
+        let text: String = lines.iter().map(text_of).collect::<Vec<_>>().join("\n");
+        assert!(text.contains("No, keep it"), "{text}");
+        assert!(text.contains("Yes, delete it"), "{text}");
+        assert!(text.contains("moved to"), "{text}");
+        assert!(text.contains("enter select"), "{text}");
+    }
+
+    #[test]
+    fn ctrl_c_and_ctrl_d_close_every_modal() {
+        let mut select = Overlay::select_models(&["a".into(), "b".into()], "a");
+        assert!(matches!(select.key(key_with(KeyCode::Char('c'), KeyModifiers::CONTROL)), Outcome::None));
+        assert!(!select.is_open());
+        let mut select = Overlay::select_models(&["a".into(), "b".into()], "a");
+        select.key(key_with(KeyCode::Char('d'), KeyModifiers::CONTROL));
+        assert!(!select.is_open());
+        let mut prompt = Overlay::prompt_rename_current("x");
+        prompt.key(key_with(KeyCode::Char('d'), KeyModifiers::CONTROL));
+        assert!(!prompt.is_open());
+        let mut confirm = Overlay::confirm_undo("x", "abc");
+        confirm.key(key_with(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(!confirm.is_open());
     }
 
     #[test]

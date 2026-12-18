@@ -278,15 +278,16 @@ pub trait Provider: Send + Sync {
 /// The description shown to the model for the bash tool.
 pub fn tool_description(user: &str, cwd: &std::path::Path, check_interval: u64) -> String {
     format!(
-        "Run a bash command (bash -lc) as {user} in {}. Returns combined stdout+stderr and the \
-         exit code. Returns control no later than {check_interval} seconds: if the command is \
-         still running, you get the tail of its output, the elapsed time and job N with its \
-         pgid; the command keeps running in the background with output in its job log. Call \
-         bash with job=N to wait up to another {check_interval} seconds for it and get the new \
-         output and exit code; decide for yourself whether to wait, do something else, or stop \
-         it with kill -- -PGID. For something that does not end with a command of yours (a VM, a \
-         remote service), wait on the condition with a cap instead of a fixed sleep: timeout 600 \
-         bash -c 'until CHECK; do sleep 5; done'.",
+        "Run a bash command (bash -lc) as {user} in {}. The command has NO time limit: it can \
+         run for minutes or hours. Returns combined stdout+stderr and the exit code. Every \
+         {check_interval} seconds the harness only performs an intermediate check: you get the \
+         tail of its output, the elapsed time, and job N with its pgid; the command keeps \
+         running in the background with output in its job log. Call bash with job=N to wait up \
+         to another {check_interval} seconds and get new output or the exit code; decide for \
+         yourself whether to wait, do something else, or kill -- -PGID. To wait for something, \
+         start ONE command that waits for the condition itself (e.g. timeout 600 bash -c \
+         'until CHECK; do sleep 5; done'), then wait for it with job=N. Do not split waiting \
+         into repeated \"sleep N; check\" calls — it saves nothing.",
         cwd.display()
     )
 }
@@ -453,8 +454,11 @@ mod tests {
             d.contains("Run a bash command (bash -lc) as artur in /work/repo."),
             "{d}"
         );
-        assert!(d.contains("no later than 45 seconds"), "{d}");
+        assert!(d.contains("NO time limit"), "{d}");
+        assert!(d.contains("Every 45 seconds"), "{d}");
         assert!(d.contains("another 45 seconds"), "{d}");
+        assert!(d.contains("Do not split waiting"), "{d}");
+        assert!(d.contains("saves nothing"), "{d}");
         assert!(d.contains("job N with its pgid"), "{d}");
         assert!(d.contains("job=N"), "{d}");
         assert!(d.contains("kill -- -PGID"), "{d}");
@@ -465,9 +469,8 @@ mod tests {
         assert!(d.contains("elapsed time"), "{d}");
         assert!(
             d.contains(
-                "For something that does not end with a command of yours (a VM, a remote \
-                 service), wait on the condition with a cap instead of a fixed sleep: timeout \
-                 600 bash -c 'until CHECK; do sleep 5; done'."
+                "start ONE command that waits for the condition itself (e.g. timeout 600 bash -c \
+                 'until CHECK; do sleep 5; done'), then wait for it with job=N."
             ),
             "{d}"
         );

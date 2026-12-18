@@ -9,10 +9,11 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line as TextLine, Span as TextSpan};
-use ratatui::widgets::{Block, Clear, Paragraph};
+use ratatui::widgets::{Clear, Paragraph};
 
 use crate::session::{self, Entry};
 use crate::ui::input::Editor;
+use crate::ui::help;
 use crate::ui::line;
 
 /// Something the event loop must do to the agent, which the app does not own.
@@ -48,6 +49,7 @@ pub(super) enum Overlay {
     Prompt(Prompt),
     Confirm(Confirm),
     Select(Select),
+    Help(Help),
 }
 
 impl Overlay {
@@ -145,6 +147,23 @@ impl Overlay {
         })
     }
 
+    pub(super) fn help() -> Self {
+        Overlay::Help(Help { page: 0 })
+    }
+
+    /// Rows the modal wants; the help fills what it is given.
+    pub(super) fn height(&self, max: u16) -> u16 {
+        let wanted = match self {
+            Overlay::None => 0,
+            Overlay::Picker(picker) => picker.height(),
+            Overlay::Select(select) => select.height(),
+            Overlay::Prompt(_) => 5,
+            Overlay::Confirm(_) => 8,
+            Overlay::Help(_) => max,
+        };
+        wanted.min(max)
+    }
+
     pub(super) fn prompt_rename_current(title: &str) -> Self {
         let mut editor = Editor::default();
         editor.set_text(title);
@@ -209,38 +228,88 @@ impl Overlay {
                 SelectStep::Close => Outcome::None,
                 SelectStep::Request(request) => Outcome::Request(request),
             },
+            Overlay::Help(mut help) => match help.key(key) {
+                HelpStep::Keep => {
+                    *self = Overlay::Help(help);
+                    Outcome::None
+                }
+                HelpStep::Close => Outcome::None,
+            },
         }
     }
 
-    pub(super) fn render(&self, frame: &mut Frame, area: Rect) {
-        let width = area.width.saturating_sub(8).clamp(30, 78).min(area.width);
-        let content_width = width.saturating_sub(2) as usize;
-        let room = area.height.saturating_sub(8).max(3) as usize;
+    /// Draws in the bottom part of the screen, under the log: a title, the
+    /// body, and no frame (the input and footer are hidden meanwhile).
+    pub(super) fn render(&mut self, frame: &mut Frame, area: Rect) {
+        let width = (area.width as usize).saturating_sub(1);
+        let height = area.height as usize;
         let (title, lines, cursor) = match self {
             Overlay::None => return,
-            Overlay::Picker(picker) => picker.view(content_width, room),
-            Overlay::Prompt(prompt) => prompt.view(content_width),
-            Overlay::Confirm(confirm) => confirm.view(content_width),
-            Overlay::Select(select) => select.view(content_width, room),
+            Overlay::Picker(picker) => picker.view(width, height),
+            Overlay::Prompt(prompt) => prompt.view(width),
+            Overlay::Confirm(confirm) => confirm.view(width),
+            Overlay::Select(select) => select.view(width, height),
+            Overlay::Help(help) => help.view(width, height),
         };
-        let height = (lines.len() as u16 + 2).min(area.height).max(4);
-        let rect = Rect {
-            x: area.x + (area.width.saturating_sub(width)) / 2,
-            y: area.y + (area.height.saturating_sub(height)) / 2,
-            width,
-            height,
-        };
-        frame.render_widget(Clear, rect);
-        let block = Block::bordered()
-            .title(TextLine::from(TextSpan::styled(format!(" {title} "), line::accent())))
-            .border_style(line::dim());
-        frame.render_widget(Paragraph::new(lines).block(block), rect);
+        frame.render_widget(Clear, area);
+        let mut out = vec![TextLine::from(TextSpan::styled(format!(" {title}"), line::bold()))];
+        out.extend(lines);
+        frame.render_widget(Paragraph::new(out), area);
         if let Some((x, y)) = cursor {
             frame.set_cursor_position((
-                rect.x + 1 + x.min(width.saturating_sub(2)),
-                rect.y + 1 + y,
+                area.x + x.min(area.width.saturating_sub(1)),
+                area.y + 1 + y,
             ));
         }
+    }
+}
+
+enum HelpStep {
+    Keep,
+    Close,
+}
+
+pub(super) struct Help {
+    page: usize,
+}
+
+impl Help {
+    fn key(&mut self, key: KeyEvent) -> HelpStep {
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') => return HelpStep::Close,
+            KeyCode::Up | KeyCode::PageUp => self.page = self.page.saturating_sub(1),
+            KeyCode::Down | KeyCode::PageDown => self.page += 1,
+            KeyCode::Home => self.page = 0,
+            _ => {}
+        }
+        HelpStep::Keep
+    }
+
+    fn view(&mut self, width: usize, height: usize) -> (String, Vec<TextLine<'static>>, Option<(u16, u16)>) {
+        let all = help::lines(width);
+        let per = height.saturating_sub(4).max(4);
+        let pages = all.len().div_ceil(per).max(1);
+        self.page = self.page.min(pages - 1);
+        let start = self.page * per;
+        let mut lines: Vec<TextLine<'static>> = all
+            .into_iter()
+            .skip(start)
+            .take(per)
+            .map(|line| TextLine::from(line.spans))
+            .collect();
+        lines.push(TextLine::default());
+        if pages > 1 {
+            lines.push(TextLine::from(TextSpan::styled(
+                format!(" {} of {pages} · ↑↓ more · ? or esc closes", self.page + 1),
+                line::dim(),
+            )));
+        } else {
+            lines.push(TextLine::from(TextSpan::styled(
+                " ? or esc closes",
+                line::dim(),
+            )));
+        }
+        ("Help".to_string(), lines, None)
     }
 }
 
@@ -394,7 +463,14 @@ impl Picker {
         Step::Keep
     }
 
-    fn view(&self, width: usize, room: usize) -> (String, Vec<TextLine<'static>>, Option<(u16, u16)>) {
+    fn height(&self) -> u16 {
+        let rows = self.shown.len().min(8);
+        (rows + 5 + usize::from(self.shown.len() > 8)) as u16
+    }
+
+    fn view(&self, width: usize, height: usize) -> (String, Vec<TextLine<'static>>, Option<(u16, u16)>) {
+        let counter = usize::from(self.shown.len() > 8);
+        let room = height.saturating_sub(5 + counter).max(1);
         let title = if self.everywhere {
             "Resume a session · every folder"
         } else {
@@ -634,6 +710,17 @@ pub(super) struct Select {
 }
 
 impl Select {
+    fn height(&self) -> u16 {
+        let mut height = 3; // title, blank line, hint
+        if !self.subtitle.is_empty() {
+            height += 2;
+        }
+        if self.filterable {
+            height += 2;
+        }
+        height + self.total().min(8) as u16
+    }
+
     fn refilter(&mut self) {
         let query = self.filter.trim().to_lowercase();
         self.shown = self
@@ -720,7 +807,15 @@ impl Select {
         SelectStep::Keep
     }
 
-    fn view(&self, width: usize, room: usize) -> (String, Vec<TextLine<'static>>, Option<(u16, u16)>) {
+    fn view(&self, width: usize, height: usize) -> (String, Vec<TextLine<'static>>, Option<(u16, u16)>) {
+        let mut fixed = 3; // the title, the blank before the hint, the hint
+        if !self.subtitle.is_empty() {
+            fixed += 2;
+        }
+        if self.filterable {
+            fixed += 2;
+        }
+        let room = height.saturating_sub(fixed).max(1);
         let mut lines = Vec::new();
         if !self.subtitle.is_empty() {
             lines.push(TextLine::from(TextSpan::styled(
@@ -742,7 +837,7 @@ impl Select {
         if total == 0 {
             lines.push(TextLine::from(TextSpan::styled("   no choices", line::dim())));
         } else {
-            let count = total.min(room.saturating_sub(4).max(1));
+            let count = total.min(room);
             let start = self.at.saturating_sub(count / 2).min(total.saturating_sub(count));
             for pos in start..start + count {
                 let selected = pos == self.at;

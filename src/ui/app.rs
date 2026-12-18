@@ -34,23 +34,6 @@ use crate::ui::overlay::{Outcome, Overlay, Request};
 use crate::ui::theme;
 use crate::ui::repl::{State, Status};
 
-const HELP: &str = "\
-**keys**
-enter sends · shift-enter or alt-enter adds a line
-↑/↓ walks the input history · tab completes `/commands` and `@files`
-pgup/pgdn or the wheel scrolls the feed · drag to select and copy
-ctrl-c interrupts the turn; twice on an empty input leaves rh · ctrl-d leaves rh
-
-**commands**
-`/diff` file changes since your last message (`/diff all` for the whole session, `/diff PATH` for one file)
-`/undo` put the files back as they were before your last message
-`/copy` copy the model's last reply (`/copy 2` for the one before it, `/copy code` for a code block)
-`/context` open the model's editable transcript in `$EDITOR`
-`/model` switch the model · `/effort` reasoning effort · `/status` this session's model and context
-`/help` this list · `/clear` clears the feed (the history stays)
-`/new` a fresh session · `/resume` picks an earlier one · `/fork` (or `/branch`) copies this one
-`/rename <title>` titles this session · `/quit` or `/exit` leaves rh";
-
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Action {
     None,
@@ -644,6 +627,11 @@ impl App {
         }
         self.esc_at = None;
 
+        if key.code == KeyCode::Char('?') && !ctrl && !alt && self.input.is_blank() {
+            self.menu = None;
+            self.overlay = Overlay::help();
+            return Action::None;
+        }
         if key.code == KeyCode::Tab {
             if self.menu.is_some() {
                 self.accept_menu();
@@ -821,7 +809,7 @@ impl App {
             self.feed.push(Item::Command(text.trim().to_string()));
             match name {
                 "quit" | "exit" => return Action::Quit,
-                "help" => self.feed.push(Item::Local(HELP.into())),
+                "help" => self.overlay = Overlay::help(),
                 "clear" => {
                     self.feed.clear();
                     self.scroll = 0;
@@ -1168,6 +1156,22 @@ impl App {
             return;
         }
 
+        if self.overlay.is_open() {
+            let max = area.height.saturating_sub(2).max(4);
+            let height = self.overlay.height(max).max(4);
+            let rows = Layout::vertical([
+                Constraint::Min(1),
+                Constraint::Length(1),
+                Constraint::Length(height),
+            ])
+            .split(area);
+            self.feed_area = rows[0];
+            let text = self.visible_feed(width);
+            frame.render_widget(Paragraph::new(text), rows[0]);
+            self.overlay.render(frame, rows[2]);
+            return;
+        }
+
         let input_rows = self.input.visual_rows(width.saturating_sub(2));
         let cursor_row = input_rows
             .iter()
@@ -1213,10 +1217,6 @@ impl App {
         } else {
             let footer = self.footer(width);
             frame.render_widget(Paragraph::new(footer), rows[6]);
-        }
-
-        if self.overlay.is_open() {
-            self.overlay.render(frame, area);
         }
     }
 
@@ -1463,7 +1463,7 @@ impl App {
             } else if self.shell_mode() {
                 "! shell · runs here, the model does not see it".to_string()
             } else {
-                "/help for shortcuts".to_string()
+                "? for shortcuts".to_string()
             }
         });
         let percent = if self.window > 0 {
@@ -1667,8 +1667,7 @@ mod tests {
 
         app.input.set_text("/help");
         assert_eq!(app.submit(), Action::None);
-        let text: String = app.feed.lines(60).iter().map(LogLine::plain).collect::<Vec<_>>().join("\n");
-        assert!(text.contains("ctrl-c interrupts"), "{text}");
+        assert!(app.overlay.is_open(), "the shortcut sheet opens");
 
         app.input.set_text("/nope");
         assert_eq!(app.submit(), Action::None);
@@ -1842,12 +1841,6 @@ mod tests {
         assert!(!text.contains("old"), "{text}");
     }
 
-    #[test]
-    fn help_lists_every_command() {
-        for (name, _) in input::COMMANDS {
-            assert!(HELP.contains(name), "HELP misses {name}");
-        }
-    }
     #[test]
     fn step_c_commands_queue_requests_and_warn_on_bad_effort() {
         let mut app = App::new("m".into(), Some("high".into()), 1000, String::new());

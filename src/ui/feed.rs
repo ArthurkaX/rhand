@@ -53,8 +53,6 @@ pub enum Item {
     Receipt { receipt: Receipt, elapsed: Duration },
     /// Your own `!` command: run here, not by the model.
     Shell { command: String, output: String, exit: Option<i32> },
-    /// A command's answer, rendered as Markdown outside a turn.
-    Local(String),
     /// `/diff`: the file list and the unified diff since a checkpoint.
     Diff { since: String, text: String },
     /// `/status`: a two-column grid of labels and values.
@@ -158,7 +156,6 @@ impl Feed {
         let mut lines = Vec::new();
         let mut in_turn = false;
         let mut printed = false;
-        let mut previous: Option<&Item> = None;
         for item in &self.items {
             match item {
                 Item::User(text) => {
@@ -184,11 +181,7 @@ impl Feed {
                         }
                         branch_lines(&mut lines, branch, width, self.expanded);
                     } else {
-                        let follows_command = matches!(
-                            (previous, branch),
-                            (Some(Item::Command(_)), Item::Local(_))
-                        );
-                        if !lines.is_empty() && !follows_command {
+                        if !lines.is_empty() {
                             lines.push(LogLine::default());
                         }
                         outside_lines(&mut lines, branch, width, self.expanded);
@@ -196,7 +189,6 @@ impl Feed {
                     printed = true;
                 }
             }
-            previous = Some(item);
         }
         self.cache = Some((width, lines));
     }
@@ -256,7 +248,6 @@ fn branch_lines(lines: &mut Vec<LogLine>, item: &Item, width: usize, expanded: b
         Item::Assistant { text, done } => {
             markdown::render_streaming(text, width.saturating_sub(4), *done)
         }
-        Item::Local(text) => markdown::render(text, width.saturating_sub(4)),
         Item::Thinking(title) => {
             let mut line = LogLine::new(" ◇ ", line::text());
             line.push(line::cut(title, width.saturating_sub(4)), line::text());
@@ -322,15 +313,6 @@ fn outside_lines(lines: &mut Vec<LogLine>, item: &Item, width: usize, expanded: 
             line.push(" › ", line::accent());
             line.push(text.clone(), line::text());
             lines.push(line);
-        }
-        Item::Local(text) => {
-            for line in markdown::render(text, width.saturating_sub(3)) {
-                let mut out = LogLine::new("   ", line::rule());
-                for span in line.spans {
-                    out.push(span.text, span.style);
-                }
-                lines.push(out);
-            }
         }
         Item::Notice { text, kind } => {
             let style = match kind {
@@ -955,11 +937,10 @@ mod tests {
     fn commands_and_notices_stay_outside_the_thread() {
         let mut feed = Feed::default();
         feed.push(Item::Command("/help".into()));
-        feed.push(Item::Local("- a".into()));
         feed.push(Item::Notice { text: "note".into(), kind: NoticeKind::Note });
         let lines = plain(&mut feed, 40);
         assert_eq!(lines[0], " › /help");
-        assert!(lines.iter().any(|l| l.trim_start().contains("a")), "{lines:?}");
+
         assert!(lines.iter().any(|l| l == "  note"), "{lines:?}");
     }
 

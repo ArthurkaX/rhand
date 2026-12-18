@@ -283,9 +283,9 @@ pub fn tool_description(user: &str, cwd: &std::path::Path, default_timeout: u64)
          set by default_timeout in the rh config). If the command is still running after check_s \
          seconds (default 60), it keeps running in the background with output in its job log and \
          you get the tail plus its job number; call bash with job=N (and check_s) to wait for it \
-         and get the new output and exit code. To wait for it, wait on the condition with a cap \
-         instead of a fixed sleep, so you resume as soon as it is done: timeout 600 tail --pid=PID \
-         -f /dev/null, or timeout 600 bash -c 'until grep -q DONE LOG; do sleep 5; done'.",
+         and get the new output and exit code. For something that does not end with a command of \
+         yours (a VM, a remote service), wait on the condition with a cap instead of a fixed \
+         sleep: timeout 600 bash -c 'until CHECK; do sleep 5; done'.",
         cwd.display()
     )
 }
@@ -470,12 +470,13 @@ mod tests {
         assert!(d.contains("call bash with job=N"), "{d}");
         assert!(
             d.contains(
-                "To wait for it, wait on the condition with a cap instead of a fixed sleep, so \
-                 you resume as soon as it is done: timeout 600 tail --pid=PID -f /dev/null, or \
-                 timeout 600 bash -c 'until grep -q DONE LOG; do sleep 5; done'."
+                "For something that does not end with a command of yours (a VM, a remote \
+                 service), wait on the condition with a cap instead of a fixed sleep: timeout \
+                 600 bash -c 'until CHECK; do sleep 5; done'."
             ),
             "{d}"
         );
+        assert!(!d.contains("tail --pid"), "{d}");
     }
 
     #[test]

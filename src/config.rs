@@ -228,9 +228,22 @@ impl File {
             ($($f:ident),*) => { $( if top.$f.is_some() { self.$f = top.$f; } )* };
         }
         take!(
-            provider, model, base_url, api_key, api_key_file, api_key_env, max_tokens, effort,
-            theme, context_window, autocompact, compact_at, max_turns, output_limit,
-            default_timeout, price
+            provider,
+            model,
+            base_url,
+            api_key,
+            api_key_file,
+            api_key_env,
+            max_tokens,
+            effort,
+            theme,
+            context_window,
+            autocompact,
+            compact_at,
+            max_turns,
+            output_limit,
+            default_timeout,
+            price
         );
         self.headers.extend(top.headers);
         self
@@ -311,7 +324,14 @@ pub fn load(
     provider: Option<ProviderKind>,
     model: Option<String>,
 ) -> Result<Config> {
-    load_layers(path, None, &Choices::default(), &Choices::default(), provider, model)
+    load_layers(
+        path,
+        None,
+        &Choices::default(),
+        &Choices::default(),
+        provider,
+        model,
+    )
 }
 
 fn load_layers(
@@ -655,7 +675,12 @@ mod tests {
         let _ = std::fs::remove_file(bad);
     }
 
-    fn layered(global: &str, folder: Option<&str>, remembered: Choices, session: Choices) -> Config {
+    fn layered(
+        global: &str,
+        folder: Option<&str>,
+        remembered: Choices,
+        session: Choices,
+    ) -> Config {
         let dir = std::env::temp_dir().join(format!(
             "rh-layers-{}-{}",
             std::process::id(),

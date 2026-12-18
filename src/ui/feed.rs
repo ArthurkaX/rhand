@@ -19,11 +19,19 @@ const TAIL_LINES: usize = 3;
 const EXPANDED_LINES: usize = 500;
 const USER_LINES: usize = 12;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EditCall {
+    pub old: String,
+    pub new: String,
+}
+
 pub struct Call {
     pub n: u32,
     pub command: String,
     pub description: Option<String>,
     pub detach: bool,
+    /// Set for an `edit` call; `command` then holds the path.
+    pub edit: Option<EditCall>,
     pub result: Option<ToolResult>,
 }
 
@@ -193,6 +201,24 @@ impl Feed {
             command,
             description,
             detach,
+            edit: None,
+            result: None,
+        };
+        if let Some(Item::ToolRun(calls)) = self.items.last_mut() {
+            calls.push(call);
+        } else {
+            self.items.push(Item::ToolRun(vec![call]));
+        }
+        self.cache = None;
+    }
+
+    pub fn start_edit(&mut self, n: u32, path: String, old: String, new: String) {
+        let call = Call {
+            n,
+            command: path,
+            description: None,
+            detach: false,
+            edit: Some(EditCall { old, new }),
             result: None,
         };
         if let Some(Item::ToolRun(calls)) = self.items.last_mut() {
@@ -770,14 +796,24 @@ fn tool_run(lines: &mut Vec<LogLine>, calls: &[Call], width: usize, expanded: bo
     if single && (calls[0].result.is_some() || !active) {
         call_header(lines, &calls[0], width);
         if let Some(result) = &calls[0].result {
-            call_output(
-                lines,
-                result,
-                width,
-                if ok(result) { TAIL_LINES } else { FAILED_LINES },
-                false,
-                !ok(result),
-            );
+            if calls[0].edit.is_some() {
+                if ok(result) {
+                    call_edit_diff(lines, &calls[0], width);
+                } else {
+                    call_output(lines, result, width, FAILED_LINES, false, true);
+                }
+            } else {
+                call_output(
+                    lines,
+                    result,
+                    width,
+                    if ok(result) { TAIL_LINES } else { FAILED_LINES },
+                    false,
+                    !ok(result),
+                );
+            }
+        } else if let Some(edit) = &calls[0].edit {
+            edit_diff(lines, edit, width);
         }
         return;
     }
@@ -788,7 +824,17 @@ fn tool_run(lines: &mut Vec<LogLine>, calls: &[Call], width: usize, expanded: bo
             }
             call_header(lines, call, width);
             if let Some(result) = &call.result {
-                call_output(lines, result, width, EXPANDED_LINES, true, false);
+                if call.edit.is_some() {
+                    if ok(result) {
+                        call_edit_diff(lines, call, width);
+                    } else {
+                        call_output(lines, result, width, FAILED_LINES, false, true);
+                    }
+                } else {
+                    call_output(lines, result, width, EXPANDED_LINES, true, false);
+                }
+            } else if let Some(edit) = &call.edit {
+                edit_diff(lines, edit, width);
             }
         }
         return;
@@ -832,6 +878,47 @@ fn tool_run(lines: &mut Vec<LogLine>, calls: &[Call], width: usize, expanded: bo
             line::dim(),
         ));
     }
+    // An edit always shows its path and diff, even among several calls.
+    for call in calls
+        .iter()
+        .filter(|call| call.edit.is_some())
+        .filter(|call| call.result.as_ref().is_none_or(ok))
+    {
+        call_header(lines, call, width);
+        if let Some(result) = &call.result {
+            if result.error.is_none() {
+                call_edit_diff(lines, call, width);
+            }
+        } else if let Some(edit) = &call.edit {
+            edit_diff(lines, edit, width);
+        }
+    }
+}
+
+fn edit_header(
+    lines: &mut Vec<LogLine>,
+    call: &Call,
+    width: usize,
+    status: &(String, Style),
+    prefix: &'static str,
+) {
+    let edge = width.min(110);
+    let room = edge.saturating_sub(8 + line::width(&status.0) + 2);
+    let mut head = LogLine::new(prefix, line::rule());
+    head.push("✎ ", line::shell());
+    head.push("edit ", line::shell());
+    head.push(
+        line::cut(&line::clean(&one_line(&call.command), 0), room.max(8)),
+        Style::default(),
+    );
+    let used = head.width() + status.0.len();
+    if used < edge {
+        head.push(" ".repeat(edge - used), Style::default());
+    } else {
+        head.push(" ", Style::default());
+    }
+    head.push(status.0.clone(), status.1);
+    lines.push(head);
 }
 
 fn call_header(lines: &mut Vec<LogLine>, call: &Call, width: usize) {
@@ -840,6 +927,10 @@ fn call_header(lines: &mut Vec<LogLine>, call: &Call, width: usize) {
         Some(result) if call.detach => ("detached".to_string(), line::dim()),
         Some(result) => status_text(result),
     };
+    if call.edit.is_some() {
+        edit_header(lines, call, width, &status, " ├─ ");
+        return;
+    }
     let marker = if call.detach { " · detached" } else { "" };
     let edge = width.min(110);
     if let Some(description) = call
@@ -913,6 +1004,11 @@ fn call_failure(lines: &mut Vec<LogLine>, call: &Call, width: usize) {
     };
     let status = status_text(result);
     let edge = width.min(110);
+    if call.edit.is_some() {
+        edit_header(lines, call, width, &status, " │    ");
+        call_output(lines, result, width, FAILED_LINES, false, true);
+        return;
+    }
     if let Some(description) = call
         .description
         .as_deref()
@@ -962,6 +1058,38 @@ fn call_failure(lines: &mut Vec<LogLine>, call: &Call, width: usize) {
         lines.push(head);
     }
     call_output(lines, result, width, FAILED_LINES, false, true);
+}
+
+const EDIT_DIFF_LINES: usize = 12;
+
+fn call_edit_diff(lines: &mut Vec<LogLine>, call: &Call, width: usize) {
+    if let Some(edit) = &call.edit {
+        edit_diff(lines, edit, width);
+    }
+}
+
+fn edit_diff(lines: &mut Vec<LogLine>, edit: &EditCall, width: usize) {
+    let diff = crate::edit::diff_lines(&edit.old, &edit.new);
+    let width = width.max(20);
+    for (sign, text) in diff.iter().take(EDIT_DIFF_LINES) {
+        let style = match sign {
+            '-' => line::error(),
+            _ => line::ok(),
+        };
+        lines.push(LogLine::new(
+            format!(
+                " │    {sign}{}",
+                line::cut(&line::clean(text, 0), width.saturating_sub(9))
+            ),
+            style,
+        ));
+    }
+    if diff.len() > EDIT_DIFF_LINES {
+        lines.push(LogLine::new(
+            format!(" │    … +{} lines", diff.len() - EDIT_DIFF_LINES),
+            line::dim(),
+        ));
+    }
 }
 
 fn call_output(
@@ -1059,9 +1187,10 @@ enum Kind {
     Read,
     List,
     Run,
+    Edit,
 }
 
-const KINDS: [Kind; 4] = [Kind::Search, Kind::Read, Kind::List, Kind::Run];
+const KINDS: [Kind; 5] = [Kind::Search, Kind::Read, Kind::List, Kind::Run, Kind::Edit];
 
 fn command_kind(command: &str) -> Kind {
     if writes(command) {
@@ -1128,7 +1257,11 @@ fn writes(command: &str) -> bool {
 fn summary_text(calls: &[Call], active: bool) -> Vec<Span> {
     let mut counts: Vec<(Kind, usize)> = Vec::new();
     for call in calls {
-        let kind = command_kind(&call.command);
+        let kind = if call.edit.is_some() {
+            Kind::Edit
+        } else {
+            command_kind(&call.command)
+        };
         match counts.iter_mut().find(|(k, _)| *k == kind) {
             Some((_, n)) => *n += 1,
             None => counts.push((kind, 1)),
@@ -1145,6 +1278,7 @@ fn summary_text(calls: &[Call], active: bool) -> Vec<Span> {
             Kind::Read => ("Reading", "Read", "file", "files"),
             Kind::List => ("Listing", "Listed", "directory", "directories"),
             Kind::Run => ("Running", "Ran", "shell command", "shell commands"),
+            Kind::Edit => ("Editing", "Edited", "file", "files"),
         };
         let verb = if active { doing } else { did };
         let verb = if i == 0 {
@@ -1199,6 +1333,7 @@ mod tests {
             command: command.into(),
             description: None,
             detach: false,
+            edit: None,
             result: None,
         }
     }
@@ -1403,6 +1538,56 @@ mod tests {
             "{lines:?}"
         );
     }
+    #[test]
+    fn edit_calls_show_path_and_a_compact_diff() {
+        let mut feed = Feed::default();
+        feed.push(Item::User("go".into()));
+        let old = (1..=10)
+            .map(|i| format!("old {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let new = (1..=10)
+            .map(|i| format!("new {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        feed.start_edit(1, "src/a.rs".into(), old, new);
+        feed.finish_tool(1, result("", Some(0)));
+        let lines = plain(&mut feed, 80);
+        let header = lines
+            .iter()
+            .find(|l| l.contains("✎ edit src/a.rs"))
+            .expect("the edit line");
+        assert!(header.contains("1.2s"), "{header}");
+        assert!(!lines.iter().any(|l| l.contains('$')), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("-old 1")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("+new 1")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("… +8 lines")), "{lines:?}");
+    }
+
+    #[test]
+    fn failed_edit_shows_the_error_in_red() {
+        let mut feed = Feed::default();
+        feed.push(Item::User("go".into()));
+        feed.start_edit(1, "a.txt".into(), "old".into(), "new".into());
+        let mut failed = result("", None);
+        failed.exit = None;
+        failed.error = Some("old not found in a.txt".into());
+        feed.finish_tool(1, failed);
+        let lines = feed.lines(80);
+        let text: Vec<String> = lines.iter().map(LogLine::plain).collect();
+        let header = text
+            .iter()
+            .find(|l| l.contains("✎ edit a.txt"))
+            .expect("the edit line");
+        assert!(header.contains("failed"), "{header}");
+        let error = lines
+            .iter()
+            .find(|l| l.plain().contains("old not found in a.txt"))
+            .expect("the error line");
+        assert_eq!(error.spans[0].style, line::error());
+        assert!(!text.iter().any(|l| l.contains("-old")), "{text:?}");
+    }
+
     #[test]
     fn diff_summary_counts_files_and_lines() {
         let diff = "diff --git a/a.txt b/a.txt\nindex 1..2 100644\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1,2 @@\n-old\n+new\n+more\ndiff --git a/b.txt b/b.txt\nnew file mode 100644\n--- /dev/null\n+++ b/b.txt\n@@ -0,0 +1 @@\n+hello\n";

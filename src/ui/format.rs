@@ -88,6 +88,41 @@ pub(super) fn bar_width(columns: usize) -> usize {
     }
 }
 
+/// Rebuilds what the feed needs from a stored `edit` result: errors carry the
+/// message, successes are just an `edited`/`created` line.
+pub(super) fn edit_tool_result(content: &str, n: u32, is_error: bool) -> ToolResult {
+    let message = content.trim().to_string();
+    if is_error {
+        return ToolResult {
+            n,
+            head: message.clone(),
+            exit: None,
+            timed_out: false,
+            cancelled: false,
+            elapsed: Duration::ZERO,
+            output: String::new(),
+            full: None,
+            error: Some(message),
+            forget: None,
+            job: None,
+        };
+    }
+    let head = content.lines().next().unwrap_or("").trim().to_string();
+    ToolResult {
+        n,
+        head,
+        exit: Some(0),
+        timed_out: false,
+        cancelled: false,
+        elapsed: Duration::ZERO,
+        output: String::new(),
+        full: None,
+        error: None,
+        forget: None,
+        job: None,
+    }
+}
+
 /// Rebuilds what the feed needs from a stored tool result. Understands the
 /// current `output\n[exit N, X.Xs]` format and the older `#N exit=…` one.
 pub(super) fn tool_result(content: &str, n: u32, is_error: bool) -> ToolResult {

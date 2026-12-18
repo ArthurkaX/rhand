@@ -1165,6 +1165,8 @@ mod tests {
                 turns: 3,
                 context: 500,
                 usage: Default::default(),
+                transcript_sha: String::new(),
+                transcript_edit_pending: false,
             },
             dir: PathBuf::from(format!("/sessions/{id}")),
         }

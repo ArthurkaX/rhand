@@ -95,8 +95,9 @@ answer to stdout. On a pipe without a task it keeps the old line-based REPL
 
 Every run works in a session directory `$XDG_STATE_HOME/rhand/sessions/<id>/`
 with `session.json` (folder, title, model, times, turns, context) and
-`transcript.json` (the provider history, so a resumed run continues where it
-stopped). The title is the first task; `/rename` changes it and `/fork` copies
+`transcript.json` (`{"items": [...]}`, the provider history, so a resumed run continues where it
+stopped; edits made from bash are adopted before the next request with the turn's tail, and a
+rejected edit falls back to `transcript.last_good.json`). The title is the first task; `/rename` changes it and `/fork` copies
 the conversation into a new session (`… (branch)`), leaving the old one as it
 was. `rh -c` resumes the latest session in the current folder, `rh -r <id>`
 resumes one by id (or opens the picker without an id), and a resumed session

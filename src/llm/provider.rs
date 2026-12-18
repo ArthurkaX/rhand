@@ -1,7 +1,7 @@
 //! Provider-neutral pieces: the `Provider` trait, reply types, the tool schema
 //! and shared HTTP retry handling.
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use reqwest::header::HeaderMap;
 use serde_json::{Value, json};
 use std::future::Future;
@@ -111,6 +111,138 @@ impl RequestOptions {
             max_tokens: Some(max_tokens),
         }
     }
+}
+
+/// An API failure that preserves the HTTP status, response body and error code
+/// so the agent can recognise a rejected transcript edit.
+#[derive(Debug)]
+pub struct ApiError {
+    pub status: u16,
+    pub body: String,
+    pub code: String,
+    message: String,
+}
+
+impl ApiError {
+    pub fn stream(label: &str, code: String, message: &str) -> Self {
+        Self {
+            status: 200,
+            body: message.to_string(),
+            code,
+            message: format!("{label} stream error: {message}"),
+        }
+    }
+}
+
+impl std::fmt::Display for ApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ApiError {}
+
+fn api_parts(error: &anyhow::Error) -> (u16, String, String) {
+    for cause in error.chain() {
+        if let Some(api) = cause.downcast_ref::<ApiError>() {
+            return (api.status, api.body.clone(), api.code.clone());
+        }
+    }
+    let text = format!("{error:#}");
+    let lower = text.to_lowercase();
+    let status = text_status(&lower).unwrap_or_else(|| {
+        if lower.contains("stream error")
+            || lower.contains("invalid_request_error")
+            || lower.contains("validation_error")
+        {
+            200
+        } else {
+            0
+        }
+    });
+    let code = if lower.contains("validation_error") {
+        "validation_error".to_string()
+    } else if lower.contains("invalid_request_error") {
+        "invalid_request_error".to_string()
+    } else if status == 200 {
+        "stream".to_string()
+    } else {
+        String::new()
+    };
+    (status, text, code)
+}
+
+fn text_status(lower: &str) -> Option<u16> {
+    for needle in [" returned ", "http ", "status "] {
+        if let Some(pos) = lower.find(needle) {
+            let rest = &lower[pos + needle.len()..];
+            let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+            if let Ok(status) = digits.parse::<u16>() {
+                return Some(status);
+            }
+        }
+    }
+    None
+}
+
+fn content_schema_rejection(body: &str) -> bool {
+    let lower = body.to_lowercase();
+    let mentions_content = (lower.contains("messages[")
+        || lower.contains("messages.")
+        || lower.contains("input[")
+        || lower.contains("input."))
+        && lower.contains(".content");
+    let schema = lower.contains("missing field")
+        || lower.contains("invalid type")
+        || lower.contains("unknown variant")
+        || lower.contains("unknown field");
+    mentions_content && schema
+}
+
+fn tool_history_rejection(body: &str) -> bool {
+    let lower = body.to_lowercase();
+    lower.contains("no tool call found for function call output")
+        || lower.contains("`tool_use` ids were found without `tool_result` blocks")
+        || lower.contains("no tool output found for function call")
+        || lower.contains("must be followed by tool messages responding to each")
+        || lower.contains("number of function response parts")
+        || lower.contains("not the same number of function calls and responses")
+}
+
+/// Why the API rejected an edited transcript, with the error text for the note.
+pub fn transcript_rejection(error: &anyhow::Error) -> Option<(String, String)> {
+    let (status, body, code) = api_parts(error);
+    let rejected = if status == 400 {
+        true
+    } else if status == 422 {
+        content_schema_rejection(&body)
+    } else if status == 200 {
+        let code_ok = code.is_empty()
+            || code == "validation_error"
+            || code == "invalid_request_error"
+            || code == "stream";
+        code_ok && tool_history_rejection(&body)
+    } else {
+        false
+    };
+    if !rejected {
+        return None;
+    }
+    let reason = if status == 400 || status == 422 {
+        format!("HTTP {status}")
+    } else {
+        "stream validation".to_string()
+    };
+    let detail = if body.trim().is_empty() {
+        format!("{error:#}")
+    } else {
+        body
+    };
+    Some((reason, detail))
+}
+
+pub fn rejects_transcript_edit(error: &anyhow::Error) -> bool {
+    transcript_rejection(error).is_some()
 }
 
 pub struct Reply {
@@ -248,7 +380,13 @@ pub async fn send_with_retries(
             continue;
         }
         let short: String = text.chars().take(800).collect();
-        bail!("{label} returned {status}: {short}");
+        return Err(ApiError {
+            status: status.as_u16(),
+            body: text,
+            code: String::new(),
+            message: format!("{label} returned {status}: {short}"),
+        }
+        .into());
     }
 }
 

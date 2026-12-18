@@ -1,13 +1,13 @@
 //! Anthropic Messages API over raw HTTP with SSE streaming.
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use futures_util::StreamExt;
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 use serde_json::{Value, json};
 
 use crate::config::Config;
 use crate::history::{Block, Msg};
-use crate::llm::provider::{self, Provider, Reply, RequestOptions, ToolChoice, Usage};
+use crate::llm::provider::{self, ApiError, Provider, Reply, RequestOptions, ToolChoice, Usage};
 use crate::llm::sse::SseParser;
 
 pub struct Anthropic {
@@ -394,11 +394,18 @@ fn handle_event(
             }
         }
         "error" => {
-            let msg = v
-                .pointer("/error/message")
+            let err = &v["error"];
+            let msg = err
+                .get("message")
                 .and_then(Value::as_str)
                 .unwrap_or("unknown streaming error");
-            bail!("Anthropic stream error: {msg}");
+            let code = err
+                .get("type")
+                .or_else(|| err.get("code"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            return Err(ApiError::stream("Anthropic", code, msg).into());
         }
         _ => {}
     }

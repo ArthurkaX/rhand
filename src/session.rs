@@ -15,6 +15,7 @@ use crate::llm::provider::Usage;
 
 pub const META_FILE: &str = "session.json";
 pub const TRANSCRIPT_FILE: &str = "transcript.json";
+pub const LAST_GOOD_FILE: &str = "transcript.last_good.json";
 pub const PREFERENCES_FILE: &str = "preferences.json";
 
 /// User choices made in the interface that outlive a single run.
@@ -56,6 +57,10 @@ pub struct Meta {
     pub context: u64,
     /// Token usage of the whole session, carried across resumes.
     pub usage: Usage,
+    /// sha256 of the raw bytes last written to or observed in `transcript.json`.
+    pub transcript_sha: String,
+    /// Whether an edited transcript has not yet been accepted by the API.
+    pub transcript_edit_pending: bool,
 }
 
 impl Meta {
@@ -71,6 +76,8 @@ impl Meta {
             turns: 0,
             context: 0,
             usage: Usage::default(),
+            transcript_sha: String::new(),
+            transcript_edit_pending: false,
         }
     }
 }
@@ -199,27 +206,88 @@ pub fn load_meta(dir: &Path) -> Result<Meta> {
     read_json(&dir.join(META_FILE))
 }
 
-pub fn save_transcript(dir: &Path, history: &[Msg]) -> Result<()> {
-    write_json(&dir.join(TRANSCRIPT_FILE), &history)
+pub fn last_good_path(dir: &Path) -> PathBuf {
+    dir.join(LAST_GOOD_FILE)
+}
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+/// Parses `{"items": [...]}` (current format) or a bare array (older sessions).
+pub fn parse_transcript(bytes: &[u8]) -> Result<Vec<Msg>> {
+    let value: serde_json::Value =
+        serde_json::from_slice(bytes).context("parsing transcript.json")?;
+    let items = match value {
+        serde_json::Value::Object(mut object) => match object.remove("items") {
+            Some(items) => items,
+            None => bail!("expected {{\"items\": [ ... ]}}"),
+        },
+        serde_json::Value::Array(items) => serde_json::Value::Array(items),
+        _ => bail!("expected {{\"items\": [ ... ]}}"),
+    };
+    if !items.is_array() {
+        bail!("expected {{\"items\": [ ... ]}}");
+    }
+    serde_json::from_value(items).context("parsing transcript.json items")
+}
+
+pub fn save_transcript(dir: &Path, history: &[Msg]) -> Result<String> {
+    let path = dir.join(TRANSCRIPT_FILE);
+    let bytes = serde_json::to_vec(&serde_json::json!({"items": history}))
+        .context("serializing the transcript")?;
+    write_bytes_atomic(&path, &bytes)?;
+    Ok(sha256_hex(&bytes))
+}
+
+pub fn copy_last_good(dir: &Path) -> Result<()> {
+    let bytes = std::fs::read(dir.join(TRANSCRIPT_FILE))
+        .with_context(|| format!("reading {}", dir.join(TRANSCRIPT_FILE).display()))?;
+    write_bytes_atomic(&last_good_path(dir), &bytes)
 }
 
 pub fn load_transcript(dir: &Path) -> Result<Vec<Msg>> {
     let path = dir.join(TRANSCRIPT_FILE);
-    if !path.exists() {
-        return Ok(Vec::new());
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    match parse_transcript(&bytes) {
+        Ok(history) => Ok(history),
+        Err(first) => {
+            let good = last_good_path(dir);
+            if good.is_file() {
+                let bytes =
+                    std::fs::read(&good).with_context(|| format!("reading {}", good.display()))?;
+                parse_transcript(&bytes).with_context(|| format!("parsing {}", good.display()))
+            } else {
+                Err(first)
+            }
+        }
     }
-    read_json(&path)
 }
 
-fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating {}", parent.display()))?;
     }
-    let bytes = serde_json::to_vec(value).context("serializing the session")?;
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, bytes).with_context(|| format!("writing {}", tmp.display()))?;
     std::fs::rename(&tmp, path).with_context(|| format!("renaming {}", tmp.display()))
+}
+
+fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    let bytes = serde_json::to_vec(value).context("serializing the session")?;
+    write_bytes_atomic(path, &bytes)
 }
 
 fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {

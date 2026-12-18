@@ -70,6 +70,12 @@ pub struct Agent {
     notes: Vec<String>,
     /// Whether the snapshots-off notice has already been shown.
     snap_warned: bool,
+    /// sha256 of the raw `transcript.json` bytes we last wrote or observed.
+    transcript_sha: String,
+    /// Length of the history at that write; later items form the current turn's tail.
+    saved_len: usize,
+    /// Whether an edited transcript has not yet been accepted by the API.
+    edited_pending: bool,
 }
 
 impl Agent {
@@ -142,6 +148,16 @@ impl Agent {
         let measured_at = history.len();
         let turns_done = meta.turns;
         let total = meta.usage;
+        let transcript_sha = if !meta.transcript_sha.is_empty() {
+            meta.transcript_sha.clone()
+        } else {
+            std::fs::read(session.transcript_path())
+                .ok()
+                .map(|bytes| session::sha256_hex(&bytes))
+                .unwrap_or_default()
+        };
+        let saved_len = history.len();
+        let edited_pending = meta.transcript_edit_pending;
         let mut agent = Self {
             cfg,
             client,
@@ -163,6 +179,9 @@ impl Agent {
             sink: Arc::new(Mutex::new(sink)),
             notes: Vec::new(),
             snap_warned: false,
+            transcript_sha,
+            saved_len,
+            edited_pending,
         };
         // Resuming marks the session as the newest and records the model in use.
         agent.persist();
@@ -170,6 +189,7 @@ impl Agent {
     }
 
     pub async fn run(&mut self, task: String) -> Result<String> {
+        self.load_transcript_if_edited("between turns");
         self.checkpoint_turn(&task);
         self.task = task.clone();
         if self.meta.title.is_empty() {
@@ -177,8 +197,7 @@ impl Agent {
         }
         let first_message = self.history.is_empty();
         if !self.notes.is_empty() {
-            let notes = std::mem::take(&mut self.notes).join("\n");
-            self.history.push(Msg::user_text(notes));
+            self.flush_notes();
         }
         if first_message {
             self.history.push(Msg {
@@ -196,16 +215,28 @@ impl Agent {
         let mut overflow_compacted = false;
         for _ in 1..=self.cfg.max_turns {
             if !overflow_compacted {
+                self.prepare_request();
                 self.compact_context(false).await?;
             }
 
             let mut retried_thinking = false;
             let reply = loop {
+                self.prepare_request();
                 match self
                     .complete(RequestOptions::normal(ToolChoice::Auto))
                     .await
                 {
-                    Ok(r) => break r,
+                    Ok(r) => {
+                        self.edited_pending = false;
+                        break r;
+                    }
+                    Err(e)
+                        if self.edited_pending
+                            && provider::rejects_transcript_edit(&e)
+                            && self.restore_last_good(&e) =>
+                    {
+                        continue;
+                    }
                     Err(e) if !retried_thinking && is_thinking_error(&e) => {
                         self.emit(Event::Notice(
                             "thinking signature rejected: dropping all thinking blocks and retrying"
@@ -213,6 +244,7 @@ impl Agent {
                         ));
                         self.drop_thinking();
                         retried_thinking = true;
+                        self.persist();
                     }
                     Err(e) if compaction::overflow(&e) => {
                         if !overflow_compacted && self.compact_context(true).await? {
@@ -259,16 +291,16 @@ impl Agent {
                 })
                 .collect();
 
+            let reply_context = reply.usage.context();
             self.history.push(Msg {
                 role: Role::Assistant,
                 blocks: reply.blocks.clone(),
             });
-            self.last_context = reply.usage.context();
+            self.last_context = reply_context;
             self.measured_at = self.history.len();
-            self.persist();
 
             let meter = Meter {
-                context: self.last_context,
+                context: reply_context,
                 prompt: reply.usage.prompt(),
                 window: self.cfg.context_window,
                 total: self.total,
@@ -281,6 +313,8 @@ impl Agent {
             if tool_uses.is_empty() {
                 // Like freehand, every reply is followed by the meter, the final one too,
                 // so the next task starts after it.
+                self.load_transcript_if_edited("mid-turn");
+                self.flush_notes();
                 let mut blocks = Vec::new();
                 if truncated {
                     blocks.push(Block::Text(
@@ -315,17 +349,34 @@ impl Agent {
                         .into(),
                 ));
             }
-            // Append-only: the meter is added to the same message, never rewritten.
-            results.push(Block::Text(meter_line));
+            // Keep the tool results in the current turn's tail before adopting an edit
+            // made through bash, then append the meter line after the edit.
             self.history.push(Msg {
                 role: Role::User,
                 blocks: results,
             });
+            self.load_transcript_if_edited("mid-turn");
+            self.flush_notes();
+            if let Some(last) = self.history.last_mut()
+                && last.role == Role::User
+            {
+                last.blocks.push(Block::Text(meter_line));
+            } else {
+                self.history.push(Msg::user_text(meter_line));
+            }
             self.persist();
             self.emit(Event::Meter(meter));
         }
 
         bail!("no final answer after {} turns", self.cfg.max_turns)
+    }
+
+    /// Adopts an edited transcript, moves queued notes into the history, and
+    /// writes exactly the history the next request will send.
+    fn prepare_request(&mut self) {
+        self.load_transcript_if_edited("before the call");
+        self.flush_notes();
+        self.persist();
     }
 
     /// One provider request, streaming the reply's text to the sink.
@@ -712,6 +763,7 @@ impl Agent {
         let Some(prepared) = compaction::prepare(&self.history, settings.keep_recent_tokens) else {
             return Ok(false);
         };
+        let original_sha = self.transcript_sha.clone();
         let percent = limit
             .filter(|_| self.cfg.context_window > 0)
             .map(|limit| (limit.saturating_mul(100) / self.cfg.context_window).min(255) as u8)
@@ -787,7 +839,7 @@ impl Agent {
                         Some("max_tokens" | "refusal" | "model_context_window_exceeded")
                     );
                     if summary.is_empty() || calls || incomplete {
-                        self.persist();
+                        self.save_meta_only();
                         self.compaction_failed(
                             "the summary was empty, incomplete, refused, or contained tool calls",
                         );
@@ -801,7 +853,7 @@ impl Agent {
                     parts.push(part);
                 }
                 Err(e) => {
-                    self.persist();
+                    self.save_meta_only();
                     self.compaction_failed(format!("{e:#}"));
                     return Ok(false);
                 }
@@ -809,6 +861,12 @@ impl Agent {
         }
 
         let summary = parts.join("\n\n");
+        // A transcript edit made while the summary was being generated wins over it.
+        self.load_transcript_if_edited("while compacting");
+        if self.transcript_sha != original_sha {
+            self.compaction_failed("the transcript changed while summarizing; kept the edit");
+            return Ok(false);
+        }
         let replacement: Vec<Msg> = std::iter::once(Msg::user_text(format!(
             "{}{}{}",
             compaction::PREFIX,
@@ -831,6 +889,7 @@ impl Agent {
         self.history = replacement;
         self.last_context = 0;
         self.measured_at = 0;
+        self.edited_pending = true;
         let after = self.context_tokens();
         self.persist();
         self.emit(Event::Compacted { before, after });
@@ -998,22 +1057,123 @@ impl Agent {
         self.persist();
     }
 
-    /// Adopts an edited `transcript.json`; thinking blocks are always reset.
-    /// Returns `(messages before, messages after, thinking blocks dropped)`.
-    pub fn apply_transcript(&mut self, history: Vec<Msg>) -> (usize, usize, usize) {
-        let before = self.history.len();
-        let (cleaned, dropped) = strip_thinking(history);
-        let after = cleaned.len();
-        self.history = cleaned;
+    /// Queues a note for the model; it is moved into the history before the next request.
+    fn flush_notes(&mut self) {
+        if self.notes.is_empty() {
+            return;
+        }
+        let notes = std::mem::take(&mut self.notes).join("\n");
+        self.history.push(Msg::user_text(notes));
+    }
+
+    /// Adopts an edited `transcript.json`; its reasoning is left exactly as written.
+    pub fn load_transcript_if_edited(&mut self, when: &str) -> TranscriptLoad {
+        self.load_transcript_impl(when, false)
+    }
+
+    /// `/context`: the same mechanism, but signed thinking blocks are reset as before.
+    pub fn reload_context(&mut self) -> TranscriptLoad {
+        let out = self.load_transcript_impl("in /context", true);
+        if !matches!(out, TranscriptLoad::Unchanged) {
+            self.flush_notes();
+            self.persist();
+        }
+        out
+    }
+
+    fn load_transcript_impl(&mut self, _when: &str, strip_signed: bool) -> TranscriptLoad {
+        let path = self.session.transcript_path();
+        let raw = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return TranscriptLoad::Unchanged;
+            }
+            Err(e) => {
+                let error = format!("{e}");
+                self.notes.push(format!(
+                    "[harness] transcript.json was edited but could not be loaded ({error}); the previous transcript is used."
+                ));
+                return TranscriptLoad::Invalid(error);
+            }
+        };
+        let sha = session::sha256_hex(&raw);
+        if sha == self.transcript_sha {
+            return TranscriptLoad::Unchanged;
+        }
+        let tail = self
+            .history
+            .get(self.saved_len..)
+            .map(<[Msg]>::to_vec)
+            .unwrap_or_default();
+        let mut edited = match session::parse_transcript(&raw) {
+            Ok(items) => items,
+            Err(e) => {
+                let error = format!("{e:#}");
+                self.notes.push(format!(
+                    "[harness] transcript.json was edited but could not be loaded ({error}); the previous transcript is used."
+                ));
+                self.transcript_sha = sha;
+                return TranscriptLoad::Invalid(error);
+            }
+        };
+        let mut thinking_dropped = 0;
+        if strip_signed {
+            let (cleaned, dropped) = strip_thinking(edited);
+            edited = cleaned;
+            thinking_dropped = dropped;
+        }
+        let before = self.saved_len;
+        let after = edited.len();
+        let tail_len = tail.len();
+        let kept = if tail_len > 0 {
+            format!("; the {tail_len} items of the current turn were appended after them")
+        } else {
+            String::new()
+        };
+        self.history = edited;
+        self.history.extend(tail);
+        self.transcript_sha = sha;
+        self.edited_pending = true;
+        self.last_context = 0;
+        self.measured_at = 0;
         self.calls = max_call(&self.history);
         self.task = first_task(&self.history);
-        self.measured_at = 0;
-        self.last_context = 0;
         self.notes.push(format!(
-            "[harness] loaded your edited transcript.json ({before} -> {after} messages)."
+            "[harness] loaded your edited transcript.json ({before} -> {after} items{kept})."
         ));
+        TranscriptLoad::Loaded {
+            before,
+            after,
+            tail: tail_len,
+            thinking_dropped,
+        }
+    }
+
+    /// Restores `transcript.last_good.json` after the API rejects a pending edit.
+    fn restore_last_good(&mut self, error: &anyhow::Error) -> bool {
+        let path = session::last_good_path(&self.session.dir);
+        let Ok(raw) = std::fs::read(&path) else {
+            return false;
+        };
+        let Ok(history) = session::parse_transcript(&raw) else {
+            return false;
+        };
+        let Some((reason, detail)) = provider::transcript_rejection(error) else {
+            return false;
+        };
+        let detail: String = detail.chars().take(1500).collect();
+        self.history = history;
+        self.edited_pending = false;
+        self.last_context = 0;
+        self.measured_at = 0;
+        self.calls = max_call(&self.history);
+        self.task = first_task(&self.history);
+        self.notes.push(format!(
+            "[harness] the API rejected your edited transcript ({reason}); the last accepted transcript was restored. Error: {detail}"
+        ));
+        self.flush_notes();
         self.persist();
-        (before, after, dropped)
+        true
     }
 
     /// Records the folder before a turn for `/diff` and `/undo`; failures are notices, not turn errors.
@@ -1048,6 +1208,9 @@ impl Agent {
         self.jobs.clear();
         self.notes.clear();
         self.snap_warned = false;
+        self.transcript_sha.clear();
+        self.saved_len = 0;
+        self.edited_pending = false;
         self.system = system_prompt(&self.session);
         self.persist();
         Ok(())
@@ -1064,10 +1227,17 @@ impl Agent {
         meta.turns = self.turns_done;
         meta.context = self.last_context;
         meta.usage = self.total;
+        meta.transcript_edit_pending = self.edited_pending;
+        let sha = session::save_transcript(&session.dir, &self.history)?;
+        meta.transcript_sha = sha.clone();
         session::save_meta(&session.dir, &meta)?;
-        session::save_transcript(&session.dir, &self.history)?;
+        if !self.edited_pending {
+            session::copy_last_good(&session.dir)?;
+        }
         self.session = session;
         self.meta = meta;
+        self.transcript_sha = sha;
+        self.saved_len = self.history.len();
         self.jobs.clear();
         self.notes.clear();
         self.system = system_prompt(&self.session);
@@ -1145,6 +1315,16 @@ impl Agent {
         self.measured_at = history.len();
         self.calls = max_call(&history);
         self.task = first_task(&history);
+        self.transcript_sha = if !meta.transcript_sha.is_empty() {
+            meta.transcript_sha.clone()
+        } else {
+            std::fs::read(self.session.transcript_path())
+                .ok()
+                .map(|bytes| session::sha256_hex(&bytes))
+                .unwrap_or_default()
+        };
+        self.saved_len = history.len();
+        self.edited_pending = meta.transcript_edit_pending;
         self.history = history;
         meta.updated = session::now();
         self.total = meta.usage;
@@ -1168,18 +1348,55 @@ impl Agent {
         self.persist();
     }
 
+    /// Saves the session; like freehand, every save without a pending edit also
+    /// refreshes `transcript.last_good.json`, so a revert keeps the current task.
     fn persist(&mut self) {
+        self.load_transcript_if_edited("before saving");
         self.meta.context = self.last_context;
         self.meta.turns = self.turns_done;
         self.meta.usage = self.total;
         self.meta.model = self.cfg.model.clone();
         self.meta.updated = session::now();
-        let saved = session::save_meta(&self.session.dir, &self.meta)
-            .and_then(|()| session::save_transcript(&self.session.dir, &self.history));
+        self.meta.transcript_edit_pending = self.edited_pending;
+        let saved = session::save_transcript(&self.session.dir, &self.history).and_then(|sha| {
+            self.transcript_sha = sha.clone();
+            self.saved_len = self.history.len();
+            self.meta.transcript_sha = sha;
+            if !self.edited_pending {
+                session::copy_last_good(&self.session.dir)?;
+            }
+            session::save_meta(&self.session.dir, &self.meta)
+        });
         if let Err(e) = saved {
             self.emit(Event::Notice(format!("session not saved: {e:#}")));
         }
     }
+
+    fn save_meta_only(&mut self) {
+        self.meta.context = self.last_context;
+        self.meta.turns = self.turns_done;
+        self.meta.usage = self.total;
+        self.meta.model = self.cfg.model.clone();
+        self.meta.updated = session::now();
+        self.meta.transcript_sha = self.transcript_sha.clone();
+        self.meta.transcript_edit_pending = self.edited_pending;
+        if let Err(e) = session::save_meta(&self.session.dir, &self.meta) {
+            self.emit(Event::Notice(format!("session not saved: {e:#}")));
+        }
+    }
+}
+
+/// What happened when checking `transcript.json` for an edit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TranscriptLoad {
+    Unchanged,
+    Loaded {
+        before: usize,
+        after: usize,
+        tail: usize,
+        thinking_dropped: usize,
+    },
+    Invalid(String),
 }
 
 /// A session as the interface sees it.
@@ -1340,6 +1557,9 @@ mod tests {
             sink: Arc::new(Mutex::new(Box::new(crate::events::Null))),
             notes: Vec::new(),
             snap_warned: false,
+            transcript_sha: String::new(),
+            saved_len: 0,
+            edited_pending: false,
         }
     }
 
@@ -1835,7 +2055,7 @@ mod tests {
     }
 
     #[test]
-    fn edited_transcript_is_applied_without_thinking_blocks() {
+    fn edited_transcript_is_loaded_from_the_file_and_keeps_reasoning() {
         let (mut a, root) = temp_agent("transcript");
         a.history = vec![Msg::user_text("old")];
         a.save_now();
@@ -1849,23 +2069,70 @@ mod tests {
                 ],
             },
         ];
-        let (before, after, dropped) = a.apply_transcript(edited);
-        assert_eq!((before, after, dropped), (1, 2, 1));
+        std::fs::write(
+            a.session.transcript_path(),
+            serde_json::to_vec(&serde_json::json!({"items": edited})).unwrap(),
+        )
+        .unwrap();
+        let outcome = a.load_transcript_if_edited("between turns");
+        assert!(matches!(
+            outcome,
+            TranscriptLoad::Loaded {
+                before: 1,
+                after: 2,
+                tail: 0,
+                thinking_dropped: 0,
+            }
+        ));
         assert_eq!(a.history.len(), 2);
         assert!(
             a.history
                 .iter()
-                .all(|m| m.blocks.iter().all(|b| !matches!(b, Block::Thinking(_))))
+                .any(|m| m.blocks.iter().any(|b| matches!(b, Block::Thinking(_))))
         );
         assert!(
             a.notes
                 .iter()
-                .any(|note| note.contains("edited transcript.json"))
+                .any(|note| note.contains("edited transcript.json (1 -> 2 items)"))
         );
-        let saved = session::load_transcript(&a.session.dir).unwrap();
-        assert_eq!(saved.len(), 2);
+        a.flush_notes();
+        a.persist();
+        assert_eq!(session::load_transcript(&a.session.dir).unwrap().len(), 3);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn context_edit_resets_signed_thinking() {
+        let (mut a, root) = temp_agent("context-thinking");
+        a.history = vec![Msg::user_text("old")];
+        a.save_now();
+        let edited = vec![
+            Msg::user_text("new"),
+            Msg {
+                role: Role::Assistant,
+                blocks: vec![
+                    Block::Thinking(serde_json::json!({"type": "thinking", "thinking": "hm"})),
+                    Block::Text("kept".into()),
+                ],
+            },
+        ];
+        std::fs::write(
+            a.session.transcript_path(),
+            serde_json::to_vec(&serde_json::json!({"items": edited})).unwrap(),
+        )
+        .unwrap();
+        let outcome = a.reload_context();
+        assert!(matches!(
+            outcome,
+            TranscriptLoad::Loaded {
+                before: 1,
+                after: 2,
+                tail: 0,
+                thinking_dropped: 1,
+            }
+        ));
         assert!(
-            saved
+            a.history
                 .iter()
                 .all(|m| m.blocks.iter().all(|b| !matches!(b, Block::Thinking(_))))
         );
@@ -1950,6 +2217,436 @@ mod tests {
         assert!(!compaction::is_summary_message(&compaction::text(
             &a.history[0]
         )));
+        let _ = std::fs::remove_dir_all(root);
+    }
+    fn write_items(path: &std::path::Path, items: &[Msg]) {
+        std::fs::write(
+            path,
+            serde_json::to_vec(&serde_json::json!({"items": items})).unwrap(),
+        )
+        .unwrap();
+    }
+
+    type ReplyStep = Result<Reply, String>;
+    type CallHook = Box<dyn FnMut(usize) + Send>;
+
+    struct ScriptedProvider {
+        steps: Mutex<std::collections::VecDeque<ReplyStep>>,
+        calls: Arc<Mutex<Vec<Vec<Msg>>>>,
+        hook: Mutex<Option<CallHook>>,
+    }
+
+    impl ScriptedProvider {
+        fn new(steps: Vec<ReplyStep>) -> (Self, Arc<Mutex<Vec<Vec<Msg>>>>) {
+            Self::with_hook(steps, None)
+        }
+
+        fn with_hook(
+            steps: Vec<ReplyStep>,
+            hook: Option<CallHook>,
+        ) -> (Self, Arc<Mutex<Vec<Vec<Msg>>>>) {
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            (
+                Self {
+                    steps: Mutex::new(steps.into_iter().collect()),
+                    calls: Arc::clone(&calls),
+                    hook: Mutex::new(hook),
+                },
+                calls,
+            )
+        }
+    }
+
+    impl Provider for ScriptedProvider {
+        fn complete<'a>(
+            &'a self,
+            _system: &'a str,
+            _tool_description: &'a str,
+            history: &'a [Msg],
+            _options: RequestOptions,
+            _progress: &'a mut dyn FnMut(Progress<'_>),
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Reply>> + 'a>> {
+            let index = {
+                let mut calls = self.calls.lock().unwrap();
+                calls.push(history.to_vec());
+                calls.len() - 1
+            };
+            if let Some(hook) = self.hook.lock().unwrap().as_mut() {
+                hook(index);
+            }
+            let step = self
+                .steps
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("scripted provider ran out of replies");
+            Box::pin(async move {
+                match step {
+                    Ok(reply) => Ok(reply),
+                    Err(message) => Err(anyhow::anyhow!(message)),
+                }
+            })
+        }
+    }
+
+    fn reply(blocks: Vec<Block>, stop_reason: &str) -> ReplyStep {
+        Ok(Reply {
+            blocks,
+            stop_reason: Some(stop_reason.into()),
+            usage: Usage {
+                input: 10,
+                output: 20,
+                ..Usage::default()
+            },
+        })
+    }
+
+    fn text_reply(text: &str) -> ReplyStep {
+        reply(vec![Block::Text(text.into())], "end_turn")
+    }
+
+    fn all_text(history: &[Msg]) -> String {
+        let mut out = String::new();
+        for msg in history {
+            for block in &msg.blocks {
+                if let Block::Text(text) = block {
+                    out.push_str(text);
+                    out.push('\n');
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn sha_in_meta_survives_restart_without_a_false_edit() {
+        let (mut a, root) = temp_agent("sha-resume");
+        a.history = vec![Msg::user_text("hello")];
+        a.persist();
+        let file = std::fs::read(a.session.transcript_path()).unwrap();
+        let sha = session::sha256_hex(&file);
+        let meta = session::load_meta(&a.session.dir).unwrap();
+        assert_eq!(meta.transcript_sha, sha);
+        assert!(!meta.transcript_sha.is_empty());
+
+        let loaded = session::load_transcript(&a.session.dir).unwrap();
+        let cfg = a.cfg.clone();
+        let session = Session {
+            dir: a.session.dir.clone(),
+        };
+        let cwd = a.cwd.clone();
+        let mut b = Agent::resume(
+            cfg,
+            reqwest::Client::new(),
+            session,
+            cwd,
+            session::load_meta(&a.session.dir).unwrap(),
+            loaded,
+            Box::new(crate::events::Null),
+        )
+        .unwrap();
+        assert_eq!(
+            b.load_transcript_if_edited("between turns"),
+            TranscriptLoad::Unchanged
+        );
+        assert!(b.notes.is_empty(), "{:?}", b.notes);
+        assert_eq!(b.transcript_sha, sha);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn old_bare_array_transcript_is_accepted_and_rewritten_as_items() {
+        let (mut a, root) = temp_agent("old-array");
+        let legacy = vec![Msg::user_text("legacy")];
+        std::fs::write(
+            a.session.transcript_path(),
+            serde_json::to_vec(&legacy).unwrap(),
+        )
+        .unwrap();
+        let out = a.load_transcript_if_edited("between turns");
+        assert_eq!(
+            out,
+            TranscriptLoad::Loaded {
+                before: 0,
+                after: 1,
+                tail: 0,
+                thinking_dropped: 0,
+            }
+        );
+        assert_eq!(a.history.len(), 1);
+        assert_eq!(compaction::text(&a.history[0]), "legacy");
+        a.flush_notes();
+        a.persist();
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(a.session.transcript_path()).unwrap()).unwrap();
+        let items = raw["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2, "legacy item plus the harness note");
+        assert_eq!(items[0]["role"], "user");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn broken_transcript_keeps_previous_history_and_remembers_its_sha() {
+        let (mut a, root) = temp_agent("broken-json");
+        a.history = vec![Msg::user_text("old")];
+        a.persist();
+        std::fs::write(a.session.transcript_path(), b"{not json").unwrap();
+        let broken_sha = session::sha256_hex(b"{not json");
+        let first = a.load_transcript_if_edited("between turns");
+        assert!(matches!(first, TranscriptLoad::Invalid(_)), "{first:?}");
+        assert_eq!(a.history.len(), 1);
+        assert_eq!(compaction::text(&a.history[0]), "old");
+        assert_eq!(a.transcript_sha, broken_sha);
+        assert!(
+            a.notes.iter().any(|n| n
+                .contains("transcript.json was edited but could not be loaded")
+                && n.contains("previous transcript is used")),
+            "{:?}",
+            a.notes
+        );
+        let notes = a.notes.len();
+        assert_eq!(
+            a.load_transcript_if_edited("between turns"),
+            TranscriptLoad::Unchanged
+        );
+        assert_eq!(a.notes.len(), notes);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn session_load_falls_back_to_last_good_when_transcript_is_broken() {
+        let (mut a, root) = temp_agent("last-good-load");
+        a.history = vec![Msg::user_text("accepted")];
+        a.persist();
+        assert!(session::last_good_path(&a.session.dir).is_file());
+        std::fs::write(a.session.transcript_path(), b"]broken[").unwrap();
+        let loaded = session::load_transcript(&a.session.dir).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(compaction::text(&loaded[0]), "accepted");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn edit_between_turns_is_adopted_before_the_request() {
+        let (mut a, root) = temp_agent("between-turns");
+        a.history = vec![Msg::user_text("old"), Msg::assistant_text("old answer")];
+        a.persist();
+        write_items(&a.session.transcript_path(), &[Msg::user_text("edited")]);
+        let (provider, calls) = ScriptedProvider::new(vec![text_reply("done")]);
+        a.provider = Box::new(provider);
+
+        assert_eq!(a.run("next task".into()).await.unwrap(), "done");
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        let text = all_text(&calls[0]);
+        assert!(text.contains("edited"), "{text}");
+        assert!(text.contains("next task"), "{text}");
+        assert!(!text.contains("old answer"), "{text}");
+        assert!(
+            text.contains("loaded your edited transcript.json"),
+            "{text}"
+        );
+        assert!(session::last_good_path(&a.session.dir).is_file());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn mid_turn_edit_keeps_the_assistant_and_tool_result_tail() {
+        let (mut a, root) = temp_agent("mid-turn-tail");
+        a.history = vec![Msg::user_text("old"), Msg::assistant_text("old answer")];
+        a.persist();
+        let replacement = root.join("edited.json");
+        write_items(&replacement, &[Msg::user_text("kept by edit")]);
+        let command = format!("cp -- {:?} {:?}", replacement, a.session.transcript_path());
+        let (provider, calls) = ScriptedProvider::new(vec![
+            reply(
+                vec![Block::ToolUse {
+                    id: "tu_1".into(),
+                    name: "bash".into(),
+                    input: serde_json::json!({
+                        "command": command,
+                        "description": "replace transcript"
+                    }),
+                }],
+                "tool_use",
+            ),
+            text_reply("done"),
+        ]);
+        a.provider = Box::new(provider);
+
+        assert_eq!(a.run("next task".into()).await.unwrap(), "done");
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        let second = &calls[1];
+        assert!(all_text(second).contains("kept by edit"));
+        assert!(!all_text(second).contains("old answer"));
+        assert!(
+            second.iter().any(|m| m
+                .blocks
+                .iter()
+                .any(|b| matches!(b, Block::ToolResult { id, .. } if id == "tu_1"))),
+            "the tool result of this turn must be appended after the edit"
+        );
+        assert!(
+            all_text(second).contains("1 items of the current turn were appended")
+                || all_text(second).contains("2 items of the current turn were appended"),
+            "{}",
+            all_text(second)
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn api_400_with_pending_edit_restores_last_good_and_retries() {
+        let (mut a, root) = temp_agent("rollback-400");
+        a.history = vec![
+            Msg::user_text("accepted one"),
+            Msg::assistant_text("accepted two"),
+        ];
+        a.persist();
+        write_items(
+            &a.session.transcript_path(),
+            &[Msg::user_text("edited but rejected")],
+        );
+        let (provider, calls) = ScriptedProvider::new(vec![
+            Err("OpenAI returned 400 Bad Request: invalid transcript".into()),
+            text_reply("done after rollback"),
+        ]);
+        a.provider = Box::new(provider);
+
+        assert_eq!(a.run("task".into()).await.unwrap(), "done after rollback");
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        let second = all_text(&calls[1]);
+        assert!(second.contains("accepted one"), "{second}");
+        assert!(second.contains("accepted two"), "{second}");
+        assert!(!second.contains("edited but rejected"), "{second}");
+        assert!(
+            second.contains("the API rejected your edited transcript (HTTP 400); the last accepted transcript was restored. Error:"),
+            "{second}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn rejected_mid_turn_edit_restores_a_transcript_with_the_current_task() {
+        let (mut a, root) = temp_agent("rollback-mid-turn");
+        a.history = vec![Msg::user_text("old"), Msg::assistant_text("old answer")];
+        a.persist();
+        let replacement = root.join("edited.json");
+        write_items(&replacement, &[Msg::user_text("edited but rejected")]);
+        let command = format!("cp -- {:?} {:?}", replacement, a.session.transcript_path());
+        let (provider, calls) = ScriptedProvider::new(vec![
+            reply(
+                vec![Block::ToolUse {
+                    id: "tu_1".into(),
+                    name: "bash".into(),
+                    input: serde_json::json!({
+                        "command": command,
+                        "description": "replace transcript"
+                    }),
+                }],
+                "tool_use",
+            ),
+            Err("OpenAI returned 400 Bad Request: invalid transcript".into()),
+            text_reply("done after rollback"),
+        ]);
+        a.provider = Box::new(provider);
+
+        assert_eq!(
+            a.run("current task".into()).await.unwrap(),
+            "done after rollback"
+        );
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 3);
+        let third = all_text(&calls[2]);
+        assert!(third.contains("current task"), "{third}");
+        assert!(third.contains("old answer"), "{third}");
+        assert!(!third.contains("edited but rejected"), "{third}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn thinking_signature_retry_drops_thinking_after_a_file_edit() {
+        let (mut a, root) = temp_agent("thinking-file-edit");
+        let thinking = Block::Thinking(serde_json::json!({
+            "type": "thinking",
+            "thinking": "hm",
+            "signature": "sig"
+        }));
+        a.history = vec![
+            Msg::user_text("old"),
+            Msg {
+                role: Role::Assistant,
+                blocks: vec![thinking.clone(), Block::Text("old answer".into())],
+            },
+        ];
+        a.save_now();
+        // Without last_good the 400 follows the thinking retry path, not the revert.
+        std::fs::remove_file(session::last_good_path(&a.session.dir)).unwrap();
+        write_items(
+            &a.session.transcript_path(),
+            &[
+                Msg::user_text("edited"),
+                Msg {
+                    role: Role::Assistant,
+                    blocks: vec![thinking, Block::Text("kept".into())],
+                },
+            ],
+        );
+        let (provider, calls) = ScriptedProvider::new(vec![
+            Err(
+                "Anthropic returned 400 Bad Request: invalid `signature` in `thinking` block"
+                    .into(),
+            ),
+            text_reply("done without thinking"),
+        ]);
+        a.provider = Box::new(provider);
+
+        assert_eq!(a.run("task".into()).await.unwrap(), "done without thinking");
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert!(
+            all_text(&calls[1]).contains("edited"),
+            "{}",
+            all_text(&calls[1])
+        );
+        assert!(
+            all_text(&calls[1]).contains("kept"),
+            "{}",
+            all_text(&calls[1])
+        );
+        assert!(
+            calls[1]
+                .iter()
+                .all(|m| m.blocks.iter().all(|b| !b.is_signed_thinking())),
+            "the retried request must drop signed thinking"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn compaction_discards_summary_when_transcript_changed_while_summarizing() {
+        let (mut a, root) = temp_agent("compact-edit");
+        a.history = compaction_history();
+        a.persist();
+        a.cfg.autocompact = Some(1);
+        let transcript = a.session.transcript_path();
+        let (provider, _calls) = ScriptedProvider::with_hook(
+            vec![
+                text_reply("summary one"),
+                text_reply("summary two"),
+                text_reply("summary three"),
+            ],
+            Some(Box::new(move |_| {
+                write_items(&transcript, &[Msg::user_text("user edit wins")]);
+            })),
+        );
+        a.provider = Box::new(provider);
+
+        assert!(!a.compact_context(false).await.unwrap());
+        assert_eq!(a.history.len(), 1);
+        assert_eq!(compaction::text(&a.history[0]), "user edit wins");
         let _ = std::fs::remove_dir_all(root);
     }
 }

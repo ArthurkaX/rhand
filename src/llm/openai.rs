@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 use crate::config::Config;
 use crate::history::{self, Block, Msg, Role};
-use crate::llm::provider::{self, Provider, Reply, RequestOptions, ToolChoice, Usage};
+use crate::llm::provider::{self, ApiError, Provider, Reply, RequestOptions, ToolChoice, Usage};
 use crate::llm::sse::SseParser;
 
 pub struct OpenAi {
@@ -430,8 +430,18 @@ fn handle_chunk(
         Ok(v) => v,
         Err(_) => return Ok(()),
     };
-    if let Some(msg) = v.pointer("/error/message").and_then(Value::as_str) {
-        bail!("OpenAI stream error: {msg}");
+    if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
+        let msg = err
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown streaming error");
+        let code = err
+            .get("code")
+            .or_else(|| err.get("type"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        return Err(ApiError::stream("OpenAI", code, msg).into());
     }
     if let Some(u) = v.get("usage").filter(|u| !u.is_null()) {
         usage.add(openai_usage(u));

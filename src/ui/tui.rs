@@ -17,7 +17,7 @@ use ratatui::backend::CrosstermBackend;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::MissedTickBehavior;
 
-use crate::agent::Agent;
+use crate::agent::{Agent, TranscriptLoad};
 use crate::events::Event;
 use crate::session;
 use crate::ui::app::{Action, App, TurnOutcome};
@@ -337,20 +337,24 @@ fn edit_context(
         app.say("The context is unchanged.");
         return Ok(());
     }
-    match session::load_transcript(&dir) {
-        Ok(history) => {
-            let (before_n, after_n, dropped) = agent.apply_transcript(history);
-            let snapshot = agent.snapshot();
-            app.set_cwd(&snapshot.cwd);
-            app.load(&snapshot.dir, &snapshot.meta, &snapshot.history);
-            app.say(format!(
-                "Context updated: {before_n} → {after_n} messages; {dropped} thinking block{} reset. Your edits are sent with the next message.",
-                if dropped == 1 { "" } else { "s" }
-            ));
-        }
-        Err(e) => app.show_error(format!(
-            "transcript.json was edited but could not be loaded ({e:#}); the previous transcript is used."
+    let outcome = agent.reload_context();
+    let snapshot = agent.snapshot();
+    app.set_cwd(&snapshot.cwd);
+    app.load(&snapshot.dir, &snapshot.meta, &snapshot.history);
+    match outcome {
+        TranscriptLoad::Loaded {
+            before,
+            after,
+            thinking_dropped,
+            ..
+        } => app.say(format!(
+            "Context updated: {before} → {after} messages; {thinking_dropped} thinking block{} reset. Your edits are sent with the next message.",
+            if thinking_dropped == 1 { "" } else { "s" }
         )),
+        TranscriptLoad::Invalid(e) => app.show_error(format!(
+            "transcript.json was edited but could not be loaded ({e}); the previous transcript is used."
+        )),
+        TranscriptLoad::Unchanged => app.say("The context is unchanged."),
     }
     Ok(())
 }

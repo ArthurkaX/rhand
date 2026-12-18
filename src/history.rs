@@ -58,6 +58,14 @@ impl Msg {
             blocks: vec![Block::Text(s.into())],
         }
     }
+
+    #[cfg(test)]
+    pub fn assistant_text(s: impl Into<String>) -> Self {
+        Msg {
+            role: Role::Assistant,
+            blocks: vec![Block::Text(s.into())],
+        }
+    }
 }
 
 /// Rough token estimate (≈4 chars per token) for text not yet measured by the provider.

@@ -253,6 +253,7 @@ async fn real_main() -> Result<()> {
     }
     let result = agent.run(task).await;
     agent.report_jobs();
+    agent.shutdown_jobs();
     print_answer(&result?);
     Ok(())
 }

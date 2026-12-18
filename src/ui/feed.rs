@@ -998,6 +998,9 @@ fn status_text(result: &ToolResult) -> (String, Style) {
     if let Some(_error) = &result.error {
         return ("failed".to_string(), line::error());
     }
+    if let Some(job) = result.job {
+        return (format!("в фоне, job {job}"), line::dim());
+    }
     if result.cancelled {
         return (format!("{time} · stopped"), line::warn());
     }
@@ -1147,6 +1150,7 @@ mod tests {
             full: None,
             error: None,
             forget: None,
+            job: None,
         }
     }
 
@@ -1307,6 +1311,20 @@ mod tests {
             lines.iter().any(|l| l.contains("$ git status --short")),
             "the command is not lost: {lines:?}"
         );
+    }
+
+    #[test]
+    fn a_background_tool_call_shows_its_job_number() {
+        let mut feed = Feed::default();
+        feed.push(Item::User("go".into()));
+        feed.start_tool(1, "long task".into(), None, false);
+        let mut bg = result("started", None);
+        bg.job = Some(3);
+        bg.exit = None;
+        feed.finish_tool(1, bg);
+        let lines = plain(&mut feed, 80);
+        let header = lines.iter().find(|l| l.contains("$ long task")).unwrap();
+        assert!(header.contains("в фоне, job 3"), "{header}");
     }
 
     #[test]

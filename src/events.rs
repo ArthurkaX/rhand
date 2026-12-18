@@ -54,6 +54,8 @@ pub struct ToolResult {
     pub error: Option<String>,
     /// The prune report appended to this result.
     pub forget: Option<String>,
+    /// Background job id when this result reports a still-running job.
+    pub job: Option<u32>,
 }
 
 #[derive(Clone, Debug)]

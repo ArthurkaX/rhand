@@ -122,6 +122,7 @@ pub(super) fn tool_result(content: &str, n: u32, is_error: bool) -> ToolResult {
             full: None,
             error: Some(message),
             forget,
+            job: None,
         };
     }
     let mut exit = None;
@@ -129,6 +130,7 @@ pub(super) fn tool_result(content: &str, n: u32, is_error: bool) -> ToolResult {
     let mut cancelled = false;
     let mut elapsed = Duration::ZERO;
     let mut has_tail = false;
+    let mut job = None;
     if let Some(last) = lines.last().copied() {
         if let Some((code, dur)) = parse_exit_line(last) {
             exit = code;
@@ -142,6 +144,10 @@ pub(super) fn tool_result(content: &str, n: u32, is_error: bool) -> ToolResult {
             lines.pop();
         } else if last == "[killed by the user]" {
             cancelled = true;
+            has_tail = true;
+            lines.pop();
+        } else if let Some(id) = parse_running_line(last) {
+            job = Some(id);
             has_tail = true;
             lines.pop();
         }
@@ -158,7 +164,9 @@ pub(super) fn tool_result(content: &str, n: u32, is_error: bool) -> ToolResult {
         }
     }
     let output = kept.join("\n");
-    let status = if cancelled {
+    let status = if let Some(job) = job {
+        format!("running job {job}")
+    } else if cancelled {
         "cancelled".to_string()
     } else if timed_out {
         format!("timeout {:.1}s", elapsed.as_secs_f64())
@@ -185,7 +193,17 @@ pub(super) fn tool_result(content: &str, n: u32, is_error: bool) -> ToolResult {
         full: if error.is_some() { None } else { full },
         error,
         forget,
+        job,
     }
+}
+
+fn parse_running_line(line: &str) -> Option<u32> {
+    let rest = line.strip_prefix("[running ")?;
+    if !rest.contains("; still running") {
+        return None;
+    }
+    let (_, after) = rest.split_once(", job ")?;
+    after.split(',').next()?.trim().parse().ok()
 }
 
 fn is_forget_line(line: &str) -> bool {
@@ -228,6 +246,7 @@ fn old_tool_result(lines: &[&str], n: u32, is_error: bool) -> ToolResult {
             full: None,
             error: Some(head),
             forget: None,
+            job: None,
         };
     }
     let mut full = None;
@@ -293,6 +312,7 @@ fn old_tool_result(lines: &[&str], n: u32, is_error: bool) -> ToolResult {
         full,
         error,
         forget,
+        job: None,
     }
 }
 

@@ -81,6 +81,8 @@ pub async fn run(
         &mut tick,
     )
     .await;
+    agent.shutdown_jobs();
+    drain(&mut rx, &mut app);
     let width = terminal
         .size()
         .map(|size| size.width as usize)
@@ -171,7 +173,10 @@ async fn event_loop(
                     dirty = true;
                 }
             }
-            _ = tick.tick() => dirty = app.animating(),
+            _ = tick.tick() => {
+                agent.poll_jobs();
+                dirty = app.animating();
+            }
         }
         apply_requests(agent, app, terminal).await?;
         if drain(rx, app) {

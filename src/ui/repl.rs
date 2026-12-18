@@ -85,11 +85,13 @@ pub async fn run(mut agent: Agent, tty: bool) -> Result<()> {
             == 0
         {
             eprintln!();
+            agent.shutdown_jobs();
             agent.discard_if_empty();
             return Ok(());
         }
         match parse(&line) {
             Action::Exit => {
+                agent.shutdown_jobs();
                 agent.discard_if_empty();
                 return Ok(());
             }

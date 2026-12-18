@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::bash::{self, Detached, RunOutcome};
+use crate::bash::{self, Detached};
 use crate::compaction::{self, Prepared, Settings};
 use crate::config::{self, Autocompact, Config, EFFORTS, ProviderKind};
 use crate::events::{Event, Meter, Sink, ToolResult};
@@ -27,6 +27,10 @@ struct BashInput {
     /// Legacy sessions used `timeout`; keep understanding it.
     timeout: Option<u64>,
     description: Option<String>,
+    /// Seconds to wait for a new command before letting it run in the background.
+    check_s: Option<u64>,
+    /// Wait on an already running background job instead of starting a command.
+    job: Option<u32>,
     detach: Option<bool>,
     /// Call ids whose results should be forgotten (legacy sessions).
     #[serde(default)]
@@ -35,11 +39,73 @@ struct BashInput {
     note: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct JobFinish {
+    exit: Option<i32>,
+    timed_out: bool,
+    elapsed: Duration,
+}
+
+struct ToolOutput {
+    text: String,
+    tail: String,
+    exit: Option<i32>,
+    timed_out: bool,
+    cancelled: bool,
+    elapsed: Duration,
+    job: Option<u32>,
+}
+
+enum JobKind {
+    Legacy(Detached),
+    Pty(bash::PtyRun),
+}
+
 struct Job {
     id: u32,
-    det: Detached,
-    /// Exit code once it has been reported.
-    finished: Option<i32>,
+    kind: JobKind,
+    log: PathBuf,
+    started: Instant,
+    timeout_s: u64,
+    /// Output bytes already returned to the model (for `job=N` waits).
+    offset: usize,
+    finished: Option<JobFinish>,
+    /// Completion already reported to the model, either by a wait result or
+    /// by a `[harness] job ...` note.
+    model_reported: bool,
+    /// Completion already emitted as a user-facing Notice.
+    ui_noticed: bool,
+}
+
+impl Job {
+    fn poll_finish(&mut self) -> Option<JobFinish> {
+        if self.finished.is_some() {
+            return self.finished;
+        }
+        let finish = match &mut self.kind {
+            JobKind::Legacy(det) => det.try_finish().map(|code| JobFinish {
+                exit: Some(code),
+                timed_out: false,
+                elapsed: self.started.elapsed(),
+            }),
+            JobKind::Pty(pty) => pty.finish_info().map(|info| JobFinish {
+                exit: info.exit_code,
+                timed_out: pty.timed_out(),
+                elapsed: info.elapsed,
+            }),
+        };
+        if finish.is_some() {
+            self.finished = finish;
+        }
+        finish
+    }
+
+    fn kill(&self) {
+        match &self.kind {
+            JobKind::Legacy(det) => bash::kill_group(det.pid),
+            JobKind::Pty(pty) => pty.kill(),
+        }
+    }
 }
 
 pub struct Agent {
@@ -58,6 +124,8 @@ pub struct Agent {
     history: Vec<Msg>,
     calls: u32,
     jobs: Vec<Job>,
+    /// Finished-job notes waiting for the next bash result.
+    job_notices: Vec<String>,
     /// Context size measured at the last reply.
     last_context: u64,
     /// `history.len()` at the moment of that measurement.
@@ -174,6 +242,7 @@ impl Agent {
             history,
             calls,
             jobs: Vec::new(),
+            job_notices: Vec::new(),
             last_context,
             measured_at,
             total,
@@ -430,16 +499,31 @@ impl Agent {
         };
         let forget = parsed.forget.clone();
         let note = parsed.note.clone();
-        let prune_only = parsed.command.trim().is_empty() && (!forget.is_empty() || note.is_some());
-        if parsed.command.trim().is_empty() && !prune_only {
-            return self.failed(id, self.calls + 1, "command is empty".into());
+        let has_command = !parsed.command.trim().is_empty();
+        let has_job = parsed.job.is_some();
+        if has_command && has_job {
+            return self.failed(
+                id,
+                self.calls + 1,
+                "give either command or job, not both".into(),
+            );
+        }
+        let prune_only = !has_command && !has_job && (!forget.is_empty() || note.is_some());
+        if !has_command && !has_job && !prune_only {
+            return self.failed(id, self.calls + 1, "give either command or job".into());
+        }
+        if parsed.job == Some(0) {
+            return self.failed(id, self.calls + 1, "job must be positive".into());
         }
         self.calls += 1;
         let n = self.calls;
         let pruning = !forget.is_empty() || note.is_some();
 
         if prune_only {
+            self.detect_job_finishes(None);
             let report = self.forget(&forget, note.as_deref());
+            let mut content = format!("#{n} {report}");
+            self.prepend_job_notices(&mut content);
             self.emit(Event::Prune {
                 n,
                 report: report.clone(),
@@ -447,18 +531,38 @@ impl Agent {
             return Block::ToolResult {
                 id: id.to_string(),
                 n,
-                content: format!("#{n} {report}"),
+                content,
                 is_error: false,
             };
         }
 
-        let (mut block, mut result) = self.run_command(id, n, parsed).await;
+        let job_id = parsed.job;
+        let (mut block, mut result) = if let Some(job_id) = job_id {
+            // A wait for this very job is the report of its completion, not an
+            // unexpected finish; other finishing jobs still get harness notes.
+            self.detect_job_finishes(Some(job_id));
+            let out = self.wait_job(id, n, job_id, parsed).await;
+            self.detect_job_finishes(None);
+            out
+        } else {
+            self.detect_job_finishes(None);
+            let out = self.run_command(id, n, parsed).await;
+            self.detect_job_finishes(None);
+            out
+        };
         if pruning && let Block::ToolResult { content, .. } = &mut block {
             let report = self.forget(&forget, note.as_deref());
             content.push_str(&format!("\n{report}"));
             if let Some(tool) = &mut result {
                 tool.forget = Some(report);
             }
+        }
+        if let Some(job_id) = job_id {
+            let prefix = format!("[harness] job {job_id} ");
+            self.job_notices.retain(|note| !note.starts_with(&prefix));
+        }
+        if let Block::ToolResult { content, .. } = &mut block {
+            self.prepend_job_notices(content);
         }
         if let Some(tool) = result {
             self.emit(Event::ToolDone(tool));
@@ -479,6 +583,7 @@ impl Agent {
             full: None,
             error: Some(message.clone()),
             forget: None,
+            job: None,
         }));
         Block::ToolResult {
             id: id.to_string(),
@@ -501,10 +606,11 @@ impl Agent {
                 description: parsed.description.clone(),
                 detach: true,
             });
-            let job_id = self.jobs.len() as u32 + 1;
+            let job_id = self.next_job_id();
             let log = self.session.job_log(job_id);
             let command = parsed.command.clone();
             let cwd = self.cwd.clone();
+            let started = Instant::now();
             let spawned =
                 tokio::task::spawn_blocking(move || bash::spawn_detached(&command, &cwd, &log))
                     .await
@@ -529,10 +635,17 @@ impl Agent {
                 det.pid,
                 det.log.display()
             );
+            let log = det.log.clone();
             self.jobs.push(Job {
                 id: job_id,
-                det,
+                kind: JobKind::Legacy(det),
+                log,
+                started,
+                timeout_s: 0,
+                offset: 0,
                 finished: None,
+                model_reported: true,
+                ui_noticed: false,
             });
             return (
                 Block::ToolResult {
@@ -551,8 +664,12 @@ impl Agent {
             description: parsed.description.clone(),
             detach: false,
         });
-        let timeout = match parsed.timeout_s.or(parsed.timeout) {
+        let timeout_s = match parsed.timeout_s.or(parsed.timeout) {
             Some(0) | None => self.cfg.default_timeout,
+            Some(t) => t,
+        };
+        let check_s = match parsed.check_s {
+            Some(0) | None => 60,
             Some(t) => t,
         };
         let command = parsed.command.clone();
@@ -560,8 +677,23 @@ impl Agent {
         // A fresh flag per command: an interrupted turn can only stop its own command.
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel = cancel.clone();
+        let pty = match tokio::task::spawn_blocking(move || {
+            bash::PtyRun::start(&command, &cwd, Duration::from_secs(timeout_s))
+        })
+        .await
+        {
+            Ok(Ok(pty)) => pty,
+            Ok(Err(e)) => {
+                return (self.failed(id, n, format!("failed to run: {e:#}")), None);
+            }
+            Err(e) => {
+                return (self.failed(id, n, format!("failed to run: {e}")), None);
+            }
+        };
         let live = Arc::clone(&self.sink);
-        let outcome: RunOutcome = match tokio::task::spawn_blocking(move || {
+        let wait_pty = pty.clone();
+        let until = pty.started + Duration::from_secs(check_s);
+        let outcome = match tokio::task::spawn_blocking(move || {
             let cancelled = || cancel.load(Ordering::SeqCst);
             let on_output = |text: &str| {
                 if let Ok(mut sink) = live.lock() {
@@ -571,28 +703,219 @@ impl Agent {
                     });
                 }
             };
-            bash::run_in_pty(
-                &command,
-                &cwd,
-                Duration::from_secs(timeout),
-                &cancelled,
-                &on_output,
-            )
+            wait_pty.wait(0, until, &cancelled, true, &on_output)
         })
         .await
         {
-            Ok(Ok(o)) => o,
-            Ok(Err(e)) => {
-                return (self.failed(id, n, format!("failed to run: {e:#}")), None);
-            }
+            Ok(o) => o,
             Err(e) => {
+                pty.kill();
                 return (self.failed(id, n, format!("failed to run: {e}")), None);
             }
         };
 
+        if outcome.running && !outcome.cancelled && !outcome.timed_out {
+            let job_id = self.next_job_id();
+            let log = self.session.job_log(job_id);
+            if let Err(e) = pty.enable_log(&log) {
+                pty.kill();
+                return (
+                    self.failed(id, n, format!("failed to start the job log: {e:#}")),
+                    None,
+                );
+            }
+            self.jobs.push(Job {
+                id: job_id,
+                kind: JobKind::Pty(pty.clone()),
+                log,
+                started: pty.started,
+                timeout_s,
+                offset: outcome.end_offset,
+                finished: None,
+                model_reported: false,
+                ui_noticed: false,
+            });
+            let tail = running_line(job_id, pty.pid, outcome.elapsed);
+            return self.tool_result_from_output(
+                id,
+                n,
+                ToolOutput {
+                    text: outcome.output,
+                    tail,
+                    exit: None,
+                    timed_out: false,
+                    cancelled: false,
+                    elapsed: outcome.elapsed,
+                    job: Some(job_id),
+                },
+            );
+        }
+
+        let tail = if outcome.cancelled {
+            "[killed by the user]".to_string()
+        } else if outcome.timed_out {
+            format!("[killed after {timeout_s}s timeout]")
+        } else {
+            let code = outcome
+                .exit_code
+                .map(|code| code.to_string())
+                .unwrap_or_else(|| "?".to_string());
+            format!("[exit {code}, {:.1}s]", outcome.elapsed.as_secs_f64())
+        };
+        self.tool_result_from_output(
+            id,
+            n,
+            ToolOutput {
+                text: outcome.output,
+                tail,
+                exit: outcome.exit_code,
+                timed_out: outcome.timed_out,
+                cancelled: outcome.cancelled,
+                elapsed: outcome.elapsed,
+                job: None,
+            },
+        )
+    }
+
+    async fn wait_job(
+        &mut self,
+        id: &str,
+        n: u32,
+        job_id: u32,
+        parsed: BashInput,
+    ) -> (Block, Option<ToolResult>) {
+        let Some(index) = self.jobs.iter().position(|job| job.id == job_id) else {
+            return (self.failed(id, n, format!("job {job_id} not found")), None);
+        };
+        let (pty, from, timeout_s) = match &self.jobs[index].kind {
+            JobKind::Pty(pty) => (
+                pty.clone(),
+                self.jobs[index].offset,
+                self.jobs[index].timeout_s,
+            ),
+            JobKind::Legacy(_) => {
+                return (
+                    self.failed(
+                        id,
+                        n,
+                        format!("job {job_id} is a detached job and cannot be waited on"),
+                    ),
+                    None,
+                );
+            }
+        };
+        self.emit(Event::ToolStart {
+            n,
+            command: format!("wait job {job_id}"),
+            description: parsed.description.clone(),
+            detach: false,
+        });
+        let check_s = match parsed.check_s {
+            Some(0) | None => 60,
+            Some(t) => t,
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.cancel = cancel.clone();
+        let until = Instant::now() + Duration::from_secs(check_s);
+        let wait_pty = pty.clone();
+        let outcome = match tokio::task::spawn_blocking(move || {
+            let cancelled = || cancel.load(Ordering::SeqCst);
+            wait_pty.wait(from, until, &cancelled, false, &|_| {})
+        })
+        .await
+        {
+            Ok(o) => o,
+            Err(e) => {
+                return (
+                    self.failed(id, n, format!("failed to wait for job: {e}")),
+                    None,
+                );
+            }
+        };
+
+        let mut finish_notice = None;
+        let job = &mut self.jobs[index];
+        job.offset = outcome.end_offset;
+        if !outcome.running {
+            let finish = JobFinish {
+                exit: outcome.exit_code,
+                timed_out: outcome.timed_out,
+                elapsed: outcome.elapsed,
+            };
+            job.finished = Some(finish);
+            job.model_reported = true;
+            if !job.ui_noticed {
+                job.ui_noticed = true;
+                finish_notice = Some(job_notice(job_id, &finish));
+            }
+        }
+        if let Some(text) = finish_notice {
+            self.emit(Event::Notice(text));
+        }
+
+        if outcome.running {
+            let tail = if outcome.cancelled {
+                format!("[wait cancelled by the user; job {job_id} is still running]")
+            } else {
+                running_line(job_id, pty.pid, outcome.elapsed)
+            };
+            return self.tool_result_from_output(
+                id,
+                n,
+                ToolOutput {
+                    text: outcome.output,
+                    tail,
+                    exit: None,
+                    timed_out: false,
+                    cancelled: outcome.cancelled,
+                    elapsed: outcome.elapsed,
+                    job: Some(job_id),
+                },
+            );
+        }
+        let tail = if outcome.cancelled {
+            "[killed by the user]".to_string()
+        } else if outcome.timed_out {
+            format!("[killed after {timeout_s}s timeout]")
+        } else {
+            let code = outcome
+                .exit_code
+                .map(|code| code.to_string())
+                .unwrap_or_else(|| "?".to_string());
+            format!("[exit {code}, {:.1}s]", outcome.elapsed.as_secs_f64())
+        };
+        self.tool_result_from_output(
+            id,
+            n,
+            ToolOutput {
+                text: outcome.output,
+                tail,
+                exit: outcome.exit_code,
+                timed_out: outcome.timed_out,
+                cancelled: outcome.cancelled,
+                elapsed: outcome.elapsed,
+                job: None,
+            },
+        )
+    }
+
+    fn tool_result_from_output(
+        &mut self,
+        id: &str,
+        n: u32,
+        output: ToolOutput,
+    ) -> (Block, Option<ToolResult>) {
+        let ToolOutput {
+            text: full_text,
+            tail,
+            exit,
+            timed_out,
+            cancelled,
+            elapsed,
+            job,
+        } = output;
         let limit = self.cfg.output_limit;
         let full_path = self.session.output_path(n);
-        let full_text = outcome.output;
         let (shown, dropped) =
             text::truncate_middle(&full_text, limit, Some(&full_path.display().to_string()));
         let truncated = dropped > 0;
@@ -604,17 +927,6 @@ impl Agent {
             }
             full = Some(full_path);
         }
-        let tail = if outcome.cancelled {
-            "[killed by the user]".to_string()
-        } else if outcome.timed_out {
-            format!("[killed after {timeout}s timeout]")
-        } else {
-            let code = outcome
-                .exit_code
-                .map(|code| code.to_string())
-                .unwrap_or_else(|| "?".to_string());
-            format!("[exit {code}, {:.1}s]", outcome.elapsed.as_secs_f64())
-        };
         let mut content = String::new();
         if !shown.trim().is_empty() {
             content.push_str(shown.trim_end_matches('\n'));
@@ -626,20 +938,18 @@ impl Agent {
         } else {
             shown
         };
-
-        self.reap_jobs();
-
         let tool = ToolResult {
             n,
             head: tail,
-            exit: outcome.exit_code,
-            timed_out: outcome.timed_out,
-            cancelled: outcome.cancelled,
-            elapsed: outcome.elapsed,
+            exit,
+            timed_out,
+            cancelled,
+            elapsed,
             output: display_output,
             full,
             error: None,
             forget: None,
+            job,
         };
         (
             Block::ToolResult {
@@ -650,6 +960,105 @@ impl Agent {
             },
             Some(tool),
         )
+    }
+
+    fn next_job_id(&self) -> u32 {
+        self.jobs.iter().map(|job| job.id).max().unwrap_or(0) + 1
+    }
+
+    /// Polls every job, emits one Notice per completion and queues one
+    /// `[harness] job ...` note per completion the model did not wait for.
+    fn detect_job_finishes(&mut self, exclude_model: Option<u32>) {
+        let mut notices = Vec::new();
+        let mut model_notes = Vec::new();
+        for job in &mut self.jobs {
+            let finish = match job.poll_finish() {
+                Some(finish) => finish,
+                None => continue,
+            };
+            let legacy = matches!(job.kind, JobKind::Legacy(_));
+            if !job.ui_noticed {
+                job.ui_noticed = true;
+                notices.push(if legacy {
+                    format!(
+                        "job {} finished with exit {}",
+                        job.id,
+                        finish.exit.unwrap_or(0)
+                    )
+                } else {
+                    job_notice(job.id, &finish)
+                });
+            }
+            if !job.model_reported && Some(job.id) != exclude_model {
+                job.model_reported = true;
+                if !legacy {
+                    model_notes.push(harness_job_note(job.id, &finish, &job.log));
+                }
+            }
+        }
+        for text in notices {
+            self.emit(Event::Notice(text));
+        }
+        self.job_notices.extend(model_notes);
+    }
+
+    fn prepend_job_notices(&mut self, content: &mut String) {
+        if self.job_notices.is_empty() {
+            return;
+        }
+        let notes = std::mem::take(&mut self.job_notices).join("\n");
+        if content.is_empty() {
+            *content = notes;
+        } else {
+            *content = format!("{notes}\n{content}");
+        }
+    }
+
+    /// Kills every still-running background job of this session and returns
+    /// how many were killed. Legacy detached jobs are left alone as before.
+    fn kill_old_jobs(&mut self, label: &str) -> usize {
+        let mut killed = 0;
+        for job in &mut self.jobs {
+            if job.poll_finish().is_some() {
+                continue;
+            }
+            if matches!(job.kind, JobKind::Pty(_)) {
+                job.kill();
+                killed += 1;
+            }
+        }
+        if killed > 0 {
+            self.emit(Event::Notice(format!(
+                "killed {killed} background job{} of the {label}",
+                if killed == 1 { "" } else { "s" }
+            )));
+        }
+        self.jobs.clear();
+        self.job_notices.clear();
+        killed
+    }
+
+    /// Called when rh exits: kill background jobs and show how many were killed.
+    pub fn shutdown_jobs(&mut self) -> usize {
+        let mut killed = 0;
+        for job in &mut self.jobs {
+            if job.poll_finish().is_some() {
+                continue;
+            }
+            if matches!(job.kind, JobKind::Pty(_)) {
+                job.kill();
+                killed += 1;
+            }
+        }
+        if killed > 0 {
+            self.emit(Event::Notice(format!(
+                "killed {killed} background job{}",
+                if killed == 1 { "" } else { "s" }
+            )));
+        }
+        self.jobs.clear();
+        self.job_notices.clear();
+        killed
     }
 
     /// Replaces the contents of the given results and drops every thinking block
@@ -899,41 +1308,37 @@ impl Agent {
         Ok(true)
     }
 
-    fn reap_jobs(&mut self) {
-        let mut notices = Vec::new();
-        for job in &mut self.jobs {
-            if job.finished.is_some() {
-                continue;
-            }
-            if let Some(code) = job.det.try_finish() {
-                job.finished = Some(code);
-                notices.push(format!("job {} finished with exit {code}", job.id));
-            }
-        }
-        for text in notices {
-            self.emit(Event::Notice(text));
-        }
-    }
-
-    /// Tells the user which detached jobs are still alive. They are not killed.
+    /// Tells the user which legacy detached jobs are still alive. They are not
+    /// killed; regular background jobs are reported by their completion Notice.
     pub fn report_jobs(&mut self) {
         let mut notices = Vec::new();
         for job in &mut self.jobs {
+            if job.finished.is_none()
+                && let Some(finish) = job.poll_finish()
+            {
+                job.finished = Some(finish);
+            }
             if job.finished.is_some() {
                 continue;
             }
-            if job.det.try_finish().is_none() {
+            if let JobKind::Legacy(det) = &job.kind {
                 notices.push(format!(
                     "job {} is still running: pid {} log {}",
                     job.id,
-                    job.det.pid,
-                    job.det.log.display()
+                    det.pid,
+                    det.log.display()
                 ));
             }
         }
         for text in notices {
             self.emit(Event::Notice(text));
         }
+        self.detect_job_finishes(None);
+    }
+
+    /// Polls background jobs without printing legacy "still running" lines.
+    pub fn poll_jobs(&mut self) {
+        self.detect_job_finishes(None);
     }
 
     /// After a cancelled turn, answers every dangling `tool_use` of the last
@@ -1269,7 +1674,7 @@ impl Agent {
         self.measured_at = 0;
         self.total = Usage::default();
         self.task.clear();
-        self.jobs.clear();
+        self.kill_old_jobs("previous session");
         self.notes.clear();
         self.snap_warned = false;
         self.transcript_sha.clear();
@@ -1304,7 +1709,7 @@ impl Agent {
         self.meta = meta;
         self.transcript_sha = sha;
         self.saved_len = self.history.len();
-        self.jobs.clear();
+        self.kill_old_jobs("previous session");
         self.notes.clear();
         self.system = system_prompt(&self.session);
         session::write_pid(&self.session.dir)?;
@@ -1403,7 +1808,7 @@ impl Agent {
         meta.updated = session::now();
         self.total = meta.usage;
         self.meta = meta;
-        self.jobs.clear();
+        self.kill_old_jobs("previous session");
         self.notes.clear();
         session::write_pid(&self.session.dir)?;
         self.persist();
@@ -1463,6 +1868,11 @@ impl Agent {
 
 impl Drop for Agent {
     fn drop(&mut self) {
+        for job in &mut self.jobs {
+            if matches!(job.kind, JobKind::Pty(_)) && job.poll_finish().is_none() {
+                job.kill();
+            }
+        }
         session::release_pid(&self.session.dir);
     }
 }
@@ -1487,6 +1897,75 @@ pub struct Snapshot {
     pub cwd: std::path::PathBuf,
     pub meta: Meta,
     pub history: Vec<Msg>,
+}
+
+fn format_elapsed(d: Duration) -> String {
+    let s = d.as_secs();
+    if s < 60 {
+        format!("{s}s")
+    } else if s < 3600 {
+        format!("{}m{:02}s", s / 60, s % 60)
+    } else {
+        format!("{}h{:02}m{:02}s", s / 3600, (s % 3600) / 60, s % 60)
+    }
+}
+
+fn running_line(job: u32, pid: u32, elapsed: Duration) -> String {
+    format!(
+        "[running {}, job {job}, pgid {pid}; still running — call bash with job={job} to wait, or kill -- -{pid}]",
+        format_elapsed(elapsed)
+    )
+}
+
+fn job_notice(id: u32, finish: &JobFinish) -> String {
+    let code = finish
+        .exit
+        .map(|code| code.to_string())
+        .unwrap_or_else(|| "?".to_string());
+    let mut text = format!(
+        "job {id} exit {code} after {}",
+        format_elapsed(finish.elapsed)
+    );
+    if finish.timed_out {
+        text.push_str(" (timeout)");
+    }
+    text
+}
+
+fn harness_job_note(id: u32, finish: &JobFinish, log: &std::path::Path) -> String {
+    let code = finish
+        .exit
+        .map(|code| code.to_string())
+        .unwrap_or_else(|| "?".to_string());
+    let mut text = format!(
+        "[harness] job {id} exit {code} after {}",
+        format_elapsed(finish.elapsed)
+    );
+    let tail = job_log_tail(log, 20);
+    if !tail.is_empty() {
+        text.push('\n');
+        text.push_str(&tail);
+    }
+    text
+}
+
+/// Last ~`lines` of a job log with each line cut short for the model.
+fn job_log_tail(path: &std::path::Path, lines: usize) -> String {
+    let Ok(raw) = std::fs::read(path) else {
+        return String::new();
+    };
+    let text = text::strip_ansi(&String::from_utf8_lossy(&raw));
+    let all: Vec<&str> = text.lines().collect();
+    let start = all.len().saturating_sub(lines);
+    let mut out = Vec::new();
+    for line in &all[start..] {
+        let mut cut: String = line.chars().take(200).collect();
+        if line.chars().count() > 200 {
+            cut.push('…');
+        }
+        out.push(cut);
+    }
+    out.join("\n").trim_end().to_string()
 }
 
 /// The one-line start of a task used as a checkpoint label.
@@ -1631,6 +2110,7 @@ mod tests {
             history: Vec::new(),
             calls: 0,
             jobs: Vec::new(),
+            job_notices: Vec::new(),
             last_context: 0,
             measured_at: 0,
             total: Usage::default(),
@@ -2739,6 +3219,347 @@ mod tests {
         assert!(!a.compact_context(false).await.unwrap());
         assert_eq!(a.history.len(), 1);
         assert_eq!(compaction::text(&a.history[0]), "user edit wins");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    struct RecordSink(Arc<Mutex<Vec<String>>>);
+
+    impl Sink for RecordSink {
+        fn emit(&mut self, event: Event) {
+            if let Event::Notice(text) = event {
+                self.0.lock().unwrap().push(text);
+            }
+        }
+    }
+
+    async fn bash_call(a: &mut Agent, n: u32, input: Value) -> (String, bool) {
+        match a.run_tool(&format!("tu_{n}"), input).await {
+            Block::ToolResult {
+                content, is_error, ..
+            } => (content, is_error),
+            other => panic!("unexpected block: {other:?}"),
+        }
+    }
+
+    fn digits_after(text: &str, needle: &str) -> Option<u32> {
+        let rest = text.split(needle).nth(1)?;
+        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        digits.parse().ok()
+    }
+
+    async fn gone(pid: u32) -> bool {
+        let proc = std::path::PathBuf::from(format!("/proc/{pid}"));
+        for _ in 0..40 {
+            if !proc.exists() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        false
+    }
+
+    #[tokio::test]
+    async fn check_s_backgrounds_a_command_and_job_waits_for_its_exit() {
+        let (mut a, root) = temp_agent("bg-wait");
+        let started = Instant::now();
+        let (content, err) = bash_call(
+            &mut a,
+            1,
+            serde_json::json!({
+                "command": "echo first; sleep 1.2; echo second; sleep 1.2; echo third",
+                "check_s": 1,
+                "description": "run a slow command"
+            }),
+        )
+        .await;
+        assert!(!err, "{content}");
+        assert!(content.contains("[running "), "{content}");
+        assert!(content.contains("job 1"), "{content}");
+        assert!(content.contains("pgid "), "{content}");
+        assert!(
+            started.elapsed() >= Duration::from_secs(1),
+            "returned too early: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(2500),
+            "returned too late: {:?}",
+            started.elapsed()
+        );
+        let log = a.session.job_log(1);
+        assert!(log.is_file(), "job log must exist");
+
+        let (content2, err2) = bash_call(
+            &mut a,
+            2,
+            serde_json::json!({"job": 1, "check_s": 10, "description": "wait for the job"}),
+        )
+        .await;
+        assert!(!err2, "{content2}");
+        assert!(content2.contains("third"), "{content2}");
+        assert!(content2.contains("[exit 0,"), "{content2}");
+        assert!(
+            !content2.contains("first"),
+            "wait returns new output since the last report: {content2}"
+        );
+        let log_text = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            log_text.contains("first") && log_text.contains("second") && log_text.contains("third"),
+            "{log_text}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(6));
+        drop(a);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn waiting_a_job_returns_new_output_and_running_again_at_check_s() {
+        let (mut a, root) = temp_agent("bg-wait-again");
+        let (content, _) = bash_call(
+            &mut a,
+            1,
+            serde_json::json!({
+                "command": "echo one; sleep 1.1; echo two; sleep 1.1; echo three",
+                "check_s": 1,
+                "description": "run a slow command"
+            }),
+        )
+        .await;
+        assert!(content.contains("[running "), "{content}");
+        let (content2, err2) = bash_call(
+            &mut a,
+            2,
+            serde_json::json!({"job": 1, "check_s": 1, "description": "wait briefly"}),
+        )
+        .await;
+        assert!(!err2, "{content2}");
+        assert!(content2.contains("two"), "{content2}");
+        assert!(content2.contains("[running "), "{content2}");
+        assert!(content2.contains("job 1"), "{content2}");
+        assert!(!content2.contains("one"), "{content2}");
+        let (content3, err3) = bash_call(
+            &mut a,
+            3,
+            serde_json::json!({"job": 1, "check_s": 10, "description": "wait for exit"}),
+        )
+        .await;
+        assert!(!err3, "{content3}");
+        assert!(content3.contains("three"), "{content3}");
+        assert!(content3.contains("[exit 0,"), "{content3}");
+        drop(a);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn finished_job_is_reported_once_in_the_next_bash_result() {
+        let (mut a, root) = temp_agent("bg-notify");
+        let notices = Arc::new(Mutex::new(Vec::new()));
+        a.sink = Arc::new(Mutex::new(Box::new(RecordSink(Arc::clone(&notices)))));
+        let (content, _) = bash_call(
+            &mut a,
+            1,
+            serde_json::json!({
+                "command": "echo job-done; sleep 1.4",
+                "check_s": 1,
+                "description": "run in background"
+            }),
+        )
+        .await;
+        assert!(content.contains("[running "), "{content}");
+        tokio::time::sleep(Duration::from_millis(1600)).await;
+        let (content2, _) = bash_call(
+            &mut a,
+            2,
+            serde_json::json!({"command": "echo next", "check_s": 5, "description": "next"}),
+        )
+        .await;
+        assert!(
+            content2.starts_with("[harness] job 1 exit 0 after "),
+            "{content2}"
+        );
+        assert!(content2.contains("job-done"), "{content2}");
+        assert!(content2.contains("next"), "{content2}");
+
+        let (content3, _) = bash_call(
+            &mut a,
+            3,
+            serde_json::json!({"command": "echo again", "check_s": 5, "description": "again"}),
+        )
+        .await;
+        assert!(!content3.contains("[harness] job 1"), "{content3}");
+        assert!(content3.contains("again"), "{content3}");
+        let notices = notices.lock().unwrap();
+        let count = notices
+            .iter()
+            .filter(|text| text.contains("job 1 exit 0 after "))
+            .count();
+        assert_eq!(count, 1, "completion must be noticed once: {notices:?}");
+        drop(a);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn timeout_s_kills_a_background_job_group() {
+        let (mut a, root) = temp_agent("bg-timeout");
+        let started = Instant::now();
+        let (content, _) = bash_call(
+            &mut a,
+            1,
+            serde_json::json!({
+                "command": "echo before-timeout; sleep 30 & echo child=$!; wait",
+                "timeout_s": 2,
+                "check_s": 1,
+                "description": "run past its timeout"
+            }),
+        )
+        .await;
+        assert!(content.contains("[running "), "{content}");
+        let pgid = digits_after(&content, "pgid ").expect("pgid in running line");
+        let child = digits_after(&content, "child=").expect("child pid in output");
+        let (content2, err2) = bash_call(
+            &mut a,
+            2,
+            serde_json::json!({"job": 1, "check_s": 10, "description": "wait for timeout"}),
+        )
+        .await;
+        assert!(!err2, "{content2}");
+        assert!(content2.contains("[killed after 2s timeout]"), "{content2}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(
+            gone(child).await,
+            "background child {child} should be killed"
+        );
+        assert!(gone(pgid).await, "job leader {pgid} should be killed");
+        drop(a);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn turn_cancellation_leaves_background_jobs_running() {
+        let (mut a, root) = temp_agent("bg-cancel");
+        let (content, _) = bash_call(
+            &mut a,
+            1,
+            serde_json::json!({
+                "command": "echo up; sleep 30 & echo child=$!; wait",
+                "check_s": 1,
+                "description": "run in background"
+            }),
+        )
+        .await;
+        assert!(content.contains("[running "), "{content}");
+        let pgid = digits_after(&content, "pgid ").expect("pgid");
+        let child = digits_after(&content, "child=").expect("child pid");
+        a.interrupt_turn();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(
+            std::path::Path::new(&format!("/proc/{child}")).exists(),
+            "cancellation must not kill background job child"
+        );
+        assert!(std::path::Path::new(&format!("/proc/{pgid}")).exists());
+        let (content2, err2) = bash_call(
+            &mut a,
+            2,
+            serde_json::json!({"job": 1, "check_s": 1, "description": "check job"}),
+        )
+        .await;
+        assert!(!err2, "{content2}");
+        assert!(content2.contains("[running "), "{content2}");
+        assert!(content2.contains("job 1"), "{content2}");
+        assert_eq!(a.shutdown_jobs(), 1);
+        assert!(gone(child).await);
+        assert!(gone(pgid).await);
+        drop(a);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn dropping_the_agent_kills_background_jobs() {
+        let (mut a, root) = temp_agent("bg-drop");
+        let (content, _) = bash_call(
+            &mut a,
+            1,
+            serde_json::json!({
+                "command": "echo up; sleep 30 & echo child=$!; wait",
+                "check_s": 1,
+                "description": "run in background"
+            }),
+        )
+        .await;
+        assert!(content.contains("[running "), "{content}");
+        let pgid = digits_after(&content, "pgid ").expect("pgid");
+        let child = digits_after(&content, "child=").expect("child pid");
+        drop(a);
+        assert!(gone(child).await, "drop must kill background child");
+        assert!(gone(pgid).await, "drop must kill background leader");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn shutdown_jobs_kills_all_and_reports_the_count() {
+        let (mut a, root) = temp_agent("bg-shutdown");
+        let notices = Arc::new(Mutex::new(Vec::new()));
+        a.sink = Arc::new(Mutex::new(Box::new(RecordSink(Arc::clone(&notices)))));
+        let (c1, _) = bash_call(
+            &mut a,
+            1,
+            serde_json::json!({"command": "sleep 30", "check_s": 1, "description": "one"}),
+        )
+        .await;
+        let (c2, _) = bash_call(
+            &mut a,
+            2,
+            serde_json::json!({"command": "sleep 30", "check_s": 1, "description": "two"}),
+        )
+        .await;
+        assert!(c1.contains("job 1"), "{c1}");
+        assert!(c2.contains("job 2"), "{c2}");
+        let pid1 = digits_after(&c1, "pgid ").expect("pgid one");
+        let pid2 = digits_after(&c2, "pgid ").expect("pgid two");
+        assert_eq!(a.shutdown_jobs(), 2);
+        assert!(gone(pid1).await);
+        assert!(gone(pid2).await);
+        let notices = notices.lock().unwrap();
+        assert!(
+            notices
+                .iter()
+                .any(|text| text.contains("killed 2 background jobs")),
+            "{notices:?}"
+        );
+        drop(a);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn bash_input_requires_exactly_one_of_command_and_job() {
+        let (mut a, root) = temp_agent("bg-validation");
+        let (both, err) = bash_call(
+            &mut a,
+            1,
+            serde_json::json!({
+                "command": "echo hi",
+                "job": 1,
+                "description": "both"
+            }),
+        )
+        .await;
+        assert!(err, "{both}");
+        assert!(both.contains("either command or job"), "{both}");
+
+        let (neither, err) =
+            bash_call(&mut a, 2, serde_json::json!({"description": "nothing"})).await;
+        assert!(err, "{neither}");
+        assert!(neither.contains("either command or job"), "{neither}");
+
+        let (unknown, err) = bash_call(
+            &mut a,
+            3,
+            serde_json::json!({"job": 99, "description": "missing job"}),
+        )
+        .await;
+        assert!(err, "{unknown}");
+        assert!(unknown.contains("job 99 not found"), "{unknown}");
+        drop(a);
         let _ = std::fs::remove_dir_all(root);
     }
 }

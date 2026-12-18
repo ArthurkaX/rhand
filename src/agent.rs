@@ -6,10 +6,10 @@ use serde_json::Value;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use crate::anthropic::{self, Usage};
 use crate::bash::{self, Detached, RunOutcome};
 use crate::config::Config;
 use crate::history::{Block, Msg, Role, est_tokens};
+use crate::provider::{self, Provider, Usage};
 use crate::session::{self, Session};
 
 #[derive(Deserialize)]
@@ -29,7 +29,7 @@ struct Job {
 
 pub struct Agent {
     cfg: Config,
-    client: reqwest::Client,
+    provider: Box<dyn Provider>,
     session: Session,
     system: String,
     cwd: PathBuf,
@@ -41,17 +41,18 @@ pub struct Agent {
 impl Agent {
     pub fn new(cfg: Config, client: reqwest::Client, session: Session, cwd: PathBuf) -> Result<Self> {
         bash::ensure_cwd(&cwd)?;
-        let system = anthropic::system_prompt(&cwd.display().to_string(), std::env::consts::OS);
-        let schema = anthropic::tool_schema().to_string();
+        let system = provider::system_prompt(&cwd.display().to_string(), std::env::consts::OS);
+        let schema = format!("{}{}", provider::tool_description(), provider::tool_parameters());
         let size = est_tokens(&system) + est_tokens(&schema);
         eprintln!(
             "[rh] prompt + tool schema ≈ {size} tokens · model {} · session {}",
             cfg.model,
             session.dir.display()
         );
+        let provider = provider::build(&cfg, client);
         Ok(Self {
             cfg,
-            client,
+            provider,
             session,
             system,
             cwd,
@@ -71,7 +72,9 @@ impl Agent {
                 printed = true;
                 eprint!("{t}");
             };
-            let reply = anthropic::complete(&self.client, &self.cfg, &self.system, &self.history, &mut on_text)
+            let reply = self
+                .provider
+                .complete(&self.system, &self.history, &mut on_text)
                 .await?;
             if printed {
                 eprintln!();

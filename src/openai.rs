@@ -1,0 +1,382 @@
+//! OpenAI-compatible Chat Completions API (OpenAI, local proxies, local servers).
+
+use anyhow::{Context, Result, bail};
+use futures_util::StreamExt;
+use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
+use serde_json::{Value, json};
+
+use crate::config::Config;
+use crate::history::{Block, Msg, Role};
+use crate::provider::{self, Provider, Reply, Usage};
+use crate::sse::SseParser;
+
+pub struct OpenAi {
+    client: reqwest::Client,
+    cfg: Config,
+}
+
+impl OpenAi {
+    pub fn new(client: reqwest::Client, cfg: Config) -> Self {
+        Self { client, cfg }
+    }
+}
+
+impl Provider for OpenAi {
+    fn complete<'a>(
+        &'a self,
+        system: &'a str,
+        history: &'a [Msg],
+        on_text: &'a mut dyn FnMut(&str),
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Reply>> + 'a>> {
+        Box::pin(self.complete_inner(system, history, on_text))
+    }
+}
+
+impl OpenAi {
+    async fn complete_inner(
+        &self,
+        system: &str,
+        history: &[Msg],
+        on_text: &mut dyn FnMut(&str),
+    ) -> Result<Reply> {
+        let url = format!("{}/chat/completions", self.cfg.base_url);
+        let body = build_body(&self.cfg, system, history);
+        let payload = serde_json::to_vec(&body).context("serializing request")?;
+        let mut hdrs = HeaderMap::new();
+        let key = HeaderValue::from_str(&format!("Bearer {}", self.cfg.api_key))
+            .context("API key is not a valid header value")?;
+        hdrs.insert(AUTHORIZATION, key);
+        hdrs.insert("content-type", HeaderValue::from_static("application/json"));
+        let resp = provider::send_with_retries(&self.client, &url, hdrs, &payload, "OpenAI").await?;
+        read_stream(resp, on_text).await
+    }
+}
+
+fn join_text(blocks: &[Block]) -> String {
+    let mut parts = Vec::new();
+    for b in blocks {
+        if let Block::Text(t) = b
+            && !t.is_empty()
+        {
+            parts.push(t.as_str());
+        }
+    }
+    parts.join("\n")
+}
+
+/// Converts neutral history into OpenAI `messages`.
+/// Tool results become `role: "tool"` messages; user text follows them as a separate message.
+fn messages_json(history: &[Msg]) -> Vec<Value> {
+    let mut out = Vec::new();
+    for msg in history {
+        match msg.role {
+            Role::User => {
+                for b in &msg.blocks {
+                    if let Block::ToolResult { id, content, .. } = b {
+                        out.push(json!({"role": "tool", "tool_call_id": id, "content": content}));
+                    }
+                }
+                let text = join_text(&msg.blocks);
+                if !text.is_empty() {
+                    out.push(json!({"role": "user", "content": text}));
+                }
+            }
+            Role::Assistant => {
+                let tool_calls: Vec<Value> = msg
+                    .blocks
+                    .iter()
+                    .filter_map(|b| match b {
+                        Block::ToolUse { id, name, input } => Some(json!({
+                            "id": id,
+                            "type": "function",
+                            "function": {"name": name, "arguments": input.to_string()},
+                        })),
+                        _ => None,
+                    })
+                    .collect();
+                let text = join_text(&msg.blocks);
+                if !tool_calls.is_empty() {
+                    out.push(json!({
+                        "role": "assistant",
+                        "content": if text.is_empty() { Value::Null } else { Value::String(text) },
+                        "tool_calls": tool_calls,
+                    }));
+                } else if !text.is_empty() {
+                    out.push(json!({"role": "assistant", "content": text}));
+                }
+                // Thinking blocks are provider-specific and are never sent here.
+            }
+        }
+    }
+    out
+}
+
+pub fn build_body(cfg: &Config, system: &str, history: &[Msg]) -> Value {
+    let mut messages = vec![json!({"role": "system", "content": system})];
+    messages.extend(messages_json(history));
+    json!({
+        "model": cfg.model,
+        "messages": messages,
+        "tools": [{
+            "type": "function",
+            "function": {
+                "name": "bash",
+                "description": provider::tool_description(),
+                "parameters": provider::tool_parameters(),
+            },
+        }],
+        "stream": true,
+        "stream_options": {"include_usage": true},
+    })
+}
+
+fn map_finish(reason: &str) -> &'static str {
+    match reason {
+        "tool_calls" | "function_call" => "tool_use",
+        "length" => "max_tokens",
+        "content_filter" | "refusal" => "refusal",
+        _ => "end_turn",
+    }
+}
+
+struct ToolAcc {
+    id: String,
+    name: String,
+    args: String,
+}
+
+async fn read_stream(resp: reqwest::Response, on_text: &mut dyn FnMut(&str)) -> Result<Reply> {
+    let mut stream = resp.bytes_stream();
+    let mut parser = SseParser::new();
+    let mut text = String::new();
+    let mut tools: Vec<Option<ToolAcc>> = Vec::new();
+    let mut usage = Usage::default();
+    let mut finish: Option<String> = None;
+
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.context("reading response stream")?;
+        for ev in parser.push(&chunk) {
+            handle_chunk(&ev.data, &mut text, &mut tools, &mut usage, &mut finish, on_text)?;
+        }
+    }
+    for ev in parser.finish() {
+        handle_chunk(&ev.data, &mut text, &mut tools, &mut usage, &mut finish, on_text)?;
+    }
+
+    let mut blocks = Vec::new();
+    if !text.is_empty() {
+        blocks.push(Block::Text(text));
+    }
+    for tool in tools.into_iter().flatten() {
+        if tool.name.is_empty() {
+            continue;
+        }
+        let input = if tool.args.trim().is_empty() {
+            json!({})
+        } else {
+            serde_json::from_str(&tool.args).unwrap_or_else(|_| json!({}))
+        };
+        blocks.push(Block::ToolUse { id: tool.id, name: tool.name, input });
+    }
+    Ok(Reply { blocks, stop_reason: finish.as_deref().map(map_finish).map(str::to_string), usage })
+}
+
+fn handle_chunk(
+    data: &str,
+    text: &mut String,
+    tools: &mut Vec<Option<ToolAcc>>,
+    usage: &mut Usage,
+    finish: &mut Option<String>,
+    on_text: &mut dyn FnMut(&str),
+) -> Result<()> {
+    let data = data.trim();
+    if data.is_empty() || data == "[DONE]" {
+        return Ok(());
+    }
+    let v: Value = match serde_json::from_str(data) {
+        Ok(v) => v,
+        Err(_) => return Ok(()),
+    };
+    if let Some(msg) = v.pointer("/error/message").and_then(Value::as_str) {
+        bail!("OpenAI stream error: {msg}");
+    }
+    if let Some(u) = v.get("usage").filter(|u| !u.is_null()) {
+        usage.add(Usage {
+            input: u.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0),
+            output: u.get("completion_tokens").and_then(Value::as_u64).unwrap_or(0),
+            cache_read: u
+                .pointer("/prompt_tokens_details/cached_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            cache_write: 0,
+        });
+    }
+    let Some(choice) = v.get("choices").and_then(|c| c.get(0)) else {
+        return Ok(());
+    };
+    if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
+        *finish = Some(reason.to_string());
+    }
+    let delta = &choice["delta"];
+    if let Some(piece) = delta.get("content").and_then(Value::as_str)
+        && !piece.is_empty()
+    {
+        on_text(piece);
+        text.push_str(piece);
+    }
+    if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
+        for call in calls {
+            let idx = call.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+            if tools.len() <= idx {
+                tools.resize_with(idx + 1, || None);
+            }
+            let acc = tools[idx].get_or_insert_with(|| ToolAcc {
+                id: String::new(),
+                name: String::new(),
+                args: String::new(),
+            });
+            if let Some(id) = call.get("id").and_then(Value::as_str)
+                && !id.is_empty()
+            {
+                acc.id = id.to_string();
+            }
+            if let Some(name) = call.pointer("/function/name").and_then(Value::as_str)
+                && !name.is_empty()
+            {
+                acc.name = name.to_string();
+            }
+            if let Some(args) = call.pointer("/function/arguments").and_then(Value::as_str) {
+                acc.args.push_str(args);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_history() -> Vec<Msg> {
+        vec![
+            Msg::user_text("do it"),
+            Msg {
+                role: Role::Assistant,
+                blocks: vec![
+                    Block::Thinking(json!({"type": "thinking", "thinking": "secret"})),
+                    Block::Text("running".into()),
+                    Block::ToolUse { id: "call_1".into(), name: "bash".into(), input: json!({"command": "ls"}) },
+                ],
+            },
+            Msg {
+                role: Role::User,
+                blocks: vec![
+                    Block::ToolResult {
+                        id: "call_1".into(),
+                        n: 1,
+                        content: "#1 exit=0 0.1s\nfile".into(),
+                        is_error: false,
+                    },
+                    Block::Text("and then continue".into()),
+                ],
+            },
+        ]
+    }
+
+    #[test]
+    fn converts_history_to_openai_messages() {
+        let msgs = messages_json(&sample_history());
+        assert_eq!(msgs.len(), 4);
+        assert_eq!(msgs[0], json!({"role": "user", "content": "do it"}));
+        assert_eq!(msgs[1]["role"], "assistant");
+        assert_eq!(msgs[1]["content"], "running");
+        assert_eq!(msgs[1]["tool_calls"][0]["id"], "call_1");
+        assert_eq!(msgs[1]["tool_calls"][0]["type"], "function");
+        assert_eq!(msgs[1]["tool_calls"][0]["function"]["name"], "bash");
+        assert_eq!(msgs[1]["tool_calls"][0]["function"]["arguments"], "{\"command\":\"ls\"}");
+        assert!(msgs[1].to_string().find("secret").is_none(), "thinking must not be sent");
+        assert_eq!(msgs[2]["role"], "tool");
+        assert_eq!(msgs[2]["tool_call_id"], "call_1");
+        assert_eq!(msgs[3], json!({"role": "user", "content": "and then continue"}));
+    }
+
+    #[test]
+    fn body_uses_function_tools_and_include_usage() {
+        let cfg = crate::config::test_config();
+        let body = build_body(&cfg, "sys", &[Msg::user_text("hi")]);
+        assert_eq!(body["messages"][0]["role"], "system");
+        assert_eq!(body["messages"][0]["content"], "sys");
+        assert_eq!(body["messages"][1]["content"], "hi");
+        assert_eq!(body["tools"][0]["type"], "function");
+        assert_eq!(body["tools"][0]["function"]["name"], "bash");
+        assert_eq!(body["tools"][0]["function"]["parameters"]["required"][0], "command");
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["stream_options"]["include_usage"], true);
+        assert!(body.get("temperature").is_none());
+    }
+
+    #[test]
+    fn finish_reasons_map_to_neutral_ones() {
+        assert_eq!(map_finish("tool_calls"), "tool_use");
+        assert_eq!(map_finish("length"), "max_tokens");
+        assert_eq!(map_finish("content_filter"), "refusal");
+        assert_eq!(map_finish("stop"), "end_turn");
+    }
+
+    #[test]
+    fn assembles_streamed_text_tool_calls_and_usage() {
+        let chunks = [
+            r#"{"choices":[{"index":0,"delta":{"role":"assistant","content":"I will "}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"content":"run ls."}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_7","type":"function","function":{"name":"bash","arguments":"{\"comm"}}]}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"and\":\"ls -la\"}"}}]}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+            r#"{"choices":[],"usage":{"prompt_tokens":120,"completion_tokens":30,"prompt_tokens_details":{"cached_tokens":90}}}"#,
+            "[DONE]",
+        ];
+        let mut text = String::new();
+        let mut tools: Vec<Option<ToolAcc>> = Vec::new();
+        let mut usage = Usage::default();
+        let mut finish = None;
+        let mut streamed = String::new();
+        let mut on_text = |t: &str| streamed.push_str(t);
+        for c in chunks {
+            handle_chunk(c, &mut text, &mut tools, &mut usage, &mut finish, &mut on_text).unwrap();
+        }
+        let mut blocks = Vec::new();
+        if !text.is_empty() {
+            blocks.push(Block::Text(text.clone()));
+        }
+        for t in tools.into_iter().flatten() {
+            let input = serde_json::from_str(&t.args).unwrap_or_default();
+            blocks.push(Block::ToolUse { id: t.id, name: t.name, input });
+        }
+        assert_eq!(streamed, "I will run ls.");
+        assert_eq!(text, "I will run ls.");
+        assert_eq!(finish.as_deref(), Some("tool_calls"));
+        assert_eq!(usage.input, 120);
+        assert_eq!(usage.output, 30);
+        assert_eq!(usage.cache_read, 90);
+        match &blocks[1] {
+            Block::ToolUse { id, name, input } => {
+                assert_eq!(id, "call_7");
+                assert_eq!(name, "bash");
+                assert_eq!(input["command"], "ls -la");
+            }
+            other => panic!("unexpected block: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ignores_done_and_empty_chunks() {
+        let mut text = String::new();
+        let mut tools: Vec<Option<ToolAcc>> = Vec::new();
+        let mut usage = Usage::default();
+        let mut finish = None;
+        let mut on_text = |_: &str| {};
+        handle_chunk("[DONE]", &mut text, &mut tools, &mut usage, &mut finish, &mut on_text).unwrap();
+        handle_chunk("", &mut text, &mut tools, &mut usage, &mut finish, &mut on_text).unwrap();
+        handle_chunk("{}", &mut text, &mut tools, &mut usage, &mut finish, &mut on_text).unwrap();
+        assert!(text.is_empty() && tools.is_empty() && finish.is_none());
+    }
+}

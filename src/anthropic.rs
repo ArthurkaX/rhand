@@ -4,99 +4,48 @@ use anyhow::{Context, Result, bail};
 use futures_util::StreamExt;
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 use serde_json::{Value, json};
-use std::time::Duration;
 
 use crate::config::Config;
 use crate::history::{Block, Msg};
+use crate::provider::{self, Provider, Reply, Usage};
 use crate::sse::SseParser;
 
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Usage {
-    pub input: u64,
-    pub output: u64,
-    pub cache_read: u64,
-    pub cache_write: u64,
+pub struct Anthropic {
+    client: reqwest::Client,
+    cfg: Config,
 }
 
-impl Usage {
-    pub fn add(&mut self, other: Usage) {
-        // Fields the API repeats are overwritten; missing ones stay as they were.
-        if other.input > 0 {
-            self.input = other.input;
-        }
-        if other.output > 0 {
-            self.output = other.output;
-        }
-        if other.cache_read > 0 {
-            self.cache_read = other.cache_read;
-        }
-        if other.cache_write > 0 {
-            self.cache_write = other.cache_write;
-        }
+impl Anthropic {
+    pub fn new(client: reqwest::Client, cfg: Config) -> Self {
+        Self { client, cfg }
     }
 }
 
-pub struct Reply {
-    pub blocks: Vec<Block>,
-    pub stop_reason: Option<String>,
-    pub usage: Usage,
-}
-
-impl Reply {
-    pub fn text(&self) -> String {
-        let mut out = String::new();
-        for b in &self.blocks {
-            if let Block::Text(t) = b {
-                out.push_str(t);
-            }
-        }
-        out
+impl Provider for Anthropic {
+    fn complete<'a>(
+        &'a self,
+        system: &'a str,
+        history: &'a [Msg],
+        on_text: &'a mut dyn FnMut(&str),
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Reply>> + 'a>> {
+        Box::pin(self.complete_inner(system, history, on_text))
     }
 }
 
-pub fn tool_schema() -> Value {
-    json!({
-        "name": "bash",
-        "description": "Run a bash command in a fresh PTY. The shell state does not persist between calls.",
-        "input_schema": {
-            "type": "object",
-            "properties": {
-                "command": {
-                    "type": "string",
-                    "description": "Command line passed to `bash -c`."
-                },
-                "timeout": {
-                    "type": "integer",
-                    "description": "Seconds before the process group is killed with SIGKILL. Defaults to the configured 120."
-                },
-                "detach": {
-                    "type": "boolean",
-                    "description": "Start the command in its own session with output in a log file and return immediately (jobs, servers, long builds)."
-                }
-            },
-            "required": ["command"]
-        }
-    })
-}
-
-pub fn system_prompt(cwd: &str, os: &str) -> String {
-    format!(
-        "You are rh, a coding agent working in {cwd} on {os}.\n\
-         \n\
-         You act on the machine through one tool, bash. Every call is a fresh bash in a PTY whose \
-         working directory is {cwd}: the shell state (environment changes, cd, functions) does not \
-         carry over between calls.\n\
-         \n\
-         You choose the timeout for every command. When it expires the process group is killed with \
-         SIGKILL and you get whatever had been printed. For servers and long builds use detach=true: \
-         the command starts in its own session with output in a log file, and you get back a job id, \
-         a pid and the log path, which you can follow with ordinary commands such as tail, ps or kill.\n\
-         \n\
-         Every result starts with a header like `#3 exit=0 1.2s`, where #3 is the call id. Long output \
-         is cut in the middle (head and tail kept) and the full text is saved in a file whose path is shown.\n\
-         \n\
-         When the task is done, answer without calling the tool. That answer is the final reply the user sees."
-    )
+impl Anthropic {
+    async fn complete_inner(
+        &self,
+        system: &str,
+        history: &[Msg],
+        on_text: &mut dyn FnMut(&str),
+    ) -> Result<Reply> {
+        let url = format!("{}/v1/messages", self.cfg.base_url);
+        let body = build_body(&self.cfg, system, history);
+        let payload = serde_json::to_vec(&body).context("serializing request")?;
+        let hdrs = headers(&self.cfg)?;
+        let resp = provider::send_with_retries(&self.client, &url, hdrs, &payload, "Anthropic").await?;
+        read_stream(resp, on_text).await
+    }
 }
 
 fn is_official(base_url: &str) -> bool {
@@ -168,10 +117,10 @@ fn messages_json(history: &[Msg]) -> Vec<Value> {
         && let Some(content) = last.get_mut("content").and_then(Value::as_array_mut)
     {
         for block in content.iter_mut().rev() {
-                let ty = block.get("type").and_then(Value::as_str).unwrap_or("");
-                if ty == "thinking" || ty == "redacted_thinking" {
-                    continue;
-                }
+            let ty = block.get("type").and_then(Value::as_str).unwrap_or("");
+            if ty == "thinking" || ty == "redacted_thinking" {
+                continue;
+            }
             if let Some(obj) = block.as_object_mut() {
                 obj.insert("cache_control".into(), json!({"type": "ephemeral"}));
             }
@@ -191,7 +140,11 @@ pub fn build_body(cfg: &Config, system: &str, history: &[Msg]) -> Value {
             "cache_control": {"type": "ephemeral"},
         }],
         "messages": messages_json(history),
-        "tools": [tool_schema()],
+        "tools": [{
+            "name": "bash",
+            "description": provider::tool_description(),
+            "input_schema": provider::tool_parameters(),
+        }],
         "stream": true,
         "thinking": {"type": "adaptive"},
     });
@@ -211,52 +164,6 @@ fn usage_of(v: &Value) -> Usage {
         output: n("output_tokens"),
         cache_read: n("cache_read_input_tokens"),
         cache_write: n("cache_creation_input_tokens"),
-    }
-}
-
-/// Sends the history and streams the reply, calling `on_text` for every text delta.
-pub async fn complete(
-    client: &reqwest::Client,
-    cfg: &Config,
-    system: &str,
-    history: &[Msg],
-    on_text: &mut dyn FnMut(&str),
-) -> Result<Reply> {
-    let url = format!("{}/v1/messages", cfg.base_url);
-    let body = build_body(cfg, system, history);
-    let payload = serde_json::to_vec(&body).context("serializing request")?;
-    let hdrs = headers(cfg)?;
-
-    let mut attempt = 0u32;
-    loop {
-        attempt += 1;
-        let resp = client
-            .post(&url)
-            .headers(hdrs.clone())
-            .body(payload.clone())
-            .send()
-            .await
-            .context("sending request to Anthropic")?;
-        let status = resp.status();
-        if status.is_success() {
-            return read_stream(resp, on_text).await;
-        }
-
-        let retry_after = resp
-            .headers()
-            .get(reqwest::header::RETRY_AFTER)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.trim().parse::<u64>().ok());
-        let text = resp.text().await.unwrap_or_default();
-        let retryable = status.as_u16() == 429 || status.is_server_error() || status.as_u16() == 529;
-        if retryable && attempt < 5 {
-            let backoff = Duration::from_secs(retry_after.unwrap_or(2u64.pow(attempt)).min(60));
-            eprintln!("[rh] {status}, retry {attempt}/5 in {}s", backoff.as_secs());
-            tokio::time::sleep(backoff).await;
-            continue;
-        }
-        let short: String = text.chars().take(800).collect();
-        bail!("Anthropic returned {status}: {short}");
     }
 }
 
@@ -484,6 +391,8 @@ mod tests {
         assert_eq!(body["thinking"]["type"], "adaptive");
         assert_eq!(body["output_config"]["effort"], "high");
         assert_eq!(body["max_tokens"], 32_000);
+        assert_eq!(body["tools"][0]["name"], "bash");
+        assert_eq!(body["tools"][0]["input_schema"]["required"][0], "command");
 
         cfg.base_url = "https://proxy.example.com".into();
         let body = build_body(&cfg, "sys", &[Msg::user_text("hi")]);

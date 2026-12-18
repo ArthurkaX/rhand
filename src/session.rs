@@ -12,6 +12,28 @@ use crate::history::Msg;
 
 pub const META_FILE: &str = "session.json";
 pub const TRANSCRIPT_FILE: &str = "transcript.json";
+pub const PREFERENCES_FILE: &str = "preferences.json";
+
+/// User choices made in the interface that outlive a single run.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Preferences {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+}
+
+impl Preferences {
+    pub fn load_from(path: &Path) -> Result<Self> {
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        read_json(path)
+    }
+
+    pub fn save_to(&self, path: &Path) -> Result<()> {
+        write_json(path, self)
+    }
+}
 
 /// What a session remembers about itself.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -95,6 +117,44 @@ impl Session {
 
 pub fn base() -> PathBuf {
     state_home().join("rhand/sessions")
+}
+
+pub fn preferences_path() -> PathBuf {
+    state_home().join("rhand").join(PREFERENCES_FILE)
+}
+
+/// Last `/model` and `/effort` choices; a missing or unreadable file means defaults.
+pub fn load_preferences() -> Preferences {
+    Preferences::load_from(&preferences_path()).unwrap_or_default()
+}
+
+pub fn remember_model(model: &str) -> Result<()> {
+    remember_model_in(&preferences_path(), model)
+}
+
+fn remember_model_in(path: &Path, model: &str) -> Result<()> {
+    let model = model.trim();
+    if model.is_empty() {
+        bail!("the model name is empty");
+    }
+    let mut prefs = Preferences::load_from(path).unwrap_or_default();
+    prefs.model = Some(model.to_string());
+    prefs.save_to(path)
+}
+
+pub fn remember_effort(effort: Option<&str>) -> Result<()> {
+    remember_effort_in(&preferences_path(), effort)
+}
+
+fn remember_effort_in(path: &Path, effort: Option<&str>) -> Result<()> {
+    if let Some(level) = effort
+        && !crate::config::EFFORTS.contains(&level)
+    {
+        bail!("unknown effort {level:?}");
+    }
+    let mut prefs = Preferences::load_from(path).unwrap_or_default();
+    prefs.effort = effort.map(str::to_string);
+    prefs.save_to(path)
 }
 
 pub fn id_of(dir: &Path) -> String {
@@ -483,6 +543,36 @@ mod tests {
         assert_eq!(&text[4..5], "-");
         assert_eq!(&text[10..11], " ");
         assert_eq!(&text[13..14], ":");
+    }
+
+    #[test]
+    fn preferences_survive_a_roundtrip() {
+        let base = temp();
+        let path = base.join("preferences.json");
+        assert_eq!(
+            Preferences::load_from(&path).unwrap(),
+            Preferences::default()
+        );
+
+        remember_model_in(&path, "  gpt-5  ").unwrap();
+        remember_effort_in(&path, Some("low")).unwrap();
+        let loaded = Preferences::load_from(&path).unwrap();
+        assert_eq!(loaded.model.as_deref(), Some("gpt-5"));
+        assert_eq!(loaded.effort.as_deref(), Some("low"));
+
+        remember_model_in(&path, "gpt-6").unwrap();
+        let loaded = Preferences::load_from(&path).unwrap();
+        assert_eq!(loaded.model.as_deref(), Some("gpt-6"));
+        assert_eq!(loaded.effort.as_deref(), Some("low"));
+
+        remember_effort_in(&path, None).unwrap();
+        let loaded = Preferences::load_from(&path).unwrap();
+        assert_eq!(loaded.model.as_deref(), Some("gpt-6"));
+        assert_eq!(loaded.effort, None);
+
+        assert!(remember_effort_in(&path, Some("huge")).is_err());
+        assert!(remember_model_in(&path, "  ").is_err());
+        let _ = std::fs::remove_dir_all(base);
     }
 
     #[test]

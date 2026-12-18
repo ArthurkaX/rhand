@@ -132,7 +132,8 @@ async fn real_main() -> Result<()> {
         .install_default()
         .ok();
 
-    let cfg = config::load(args.config.clone(), args.provider, args.model.clone())?;
+    let mut cfg = config::load(args.config.clone(), args.provider, args.model.clone())?;
+    apply_preferences(&mut cfg, &session::load_preferences(), args.model.is_some());
     if cfg.api_key.is_empty() {
         bail!(
             "no API key: put `api_key` / `api_key_env` in the config, or set {}",
@@ -233,6 +234,22 @@ async fn real_main() -> Result<()> {
     Ok(())
 }
 
+/// Applies the choices made with `/model` and `/effort` in earlier runs.
+/// `-m` on the command line stays the strongest override.
+fn apply_preferences(cfg: &mut config::Config, prefs: &session::Preferences, cli_model: bool) {
+    if !cli_model
+        && let Some(model) = prefs.model.as_deref()
+        && !model.trim().is_empty()
+    {
+        cfg.model = model.trim().to_string();
+    }
+    if let Some(effort) = prefs.effort.as_deref()
+        && config::EFFORTS.contains(&effort)
+    {
+        cfg.effort = Some(effort.to_string());
+    }
+}
+
 /// Prints the final answer to stdout, keeping streamed-log line formatting intact.
 pub fn print_answer(answer: &str) {
     if answer.ends_with('\n') {
@@ -320,5 +337,35 @@ mod tests {
     #[test]
     fn rejects_unknown_flags() {
         assert!(parse(&["--nope"]).is_err());
+    }
+
+    #[test]
+    fn saved_preferences_apply_unless_cli_model_wins() {
+        let prefs = session::Preferences {
+            model: Some("saved-model".into()),
+            effort: Some("low".into()),
+        };
+        let mut cfg = config::test_config();
+        cfg.model = "config-model".into();
+        cfg.effort = None;
+        apply_preferences(&mut cfg, &prefs, false);
+        assert_eq!(cfg.model, "saved-model");
+        assert_eq!(cfg.effort.as_deref(), Some("low"));
+
+        let mut cfg = config::test_config();
+        cfg.model = "flag-model".into();
+        cfg.effort = None;
+        apply_preferences(&mut cfg, &prefs, true);
+        assert_eq!(cfg.model, "flag-model");
+        assert_eq!(cfg.effort.as_deref(), Some("low"));
+
+        let unknown = session::Preferences {
+            effort: Some("huge".into()),
+            ..Default::default()
+        };
+        let mut cfg = config::test_config();
+        cfg.effort = None;
+        apply_preferences(&mut cfg, &unknown, false);
+        assert!(cfg.effort.is_none());
     }
 }

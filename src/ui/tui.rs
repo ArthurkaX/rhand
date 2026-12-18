@@ -240,6 +240,9 @@ async fn apply_requests(
             Request::SetModel(model) => match agent.set_model(&model) {
                 Ok(()) => {
                     app.set_model(&model);
+                    if let Err(e) = session::remember_model(&model) {
+                        app.show_error(format!("Saving the model choice: {e:#}"));
+                    }
                     app.say(format!("Model: {model}"));
                 }
                 Err(e) => app.show_error(format!("{e:#}")),
@@ -247,6 +250,9 @@ async fn apply_requests(
             Request::SetEffort(effort) => match agent.set_effort(Some(&effort)) {
                 Ok(()) => {
                     app.set_effort(Some(&effort));
+                    if let Err(e) = session::remember_effort(Some(&effort)) {
+                        app.show_error(format!("Saving the effort choice: {e:#}"));
+                    }
                     app.say(format!("Reasoning effort: {effort}"));
                 }
                 Err(e) => app.show_error(format!("{e:#}")),

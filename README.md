@@ -132,7 +132,7 @@ model = "gpt-5"
 api_key_env = "OPENAI_API_KEY"     # or api_key = "..."
 ```
 
-Other keys: `theme = "auto" | "dark" | "light"` (the terminal background decides when it is `auto`), `api_key_file = "~/.config/rhand/key"` (the key is read from the file and trimmed; priority is `api_key` > `api_key_file` > `api_key_env`), `context_window`, `autocompact = 300000` (or `"off"`; the old `compact_at` is ignored with a warning), `max_turns` (300), `output_limit` (40000 chars), `check_interval` (60 s; how often bash returns control), `price = { input = 4.0, output = 20.0, cache_read = 0.2, cache_write = 5.0 }` in USD per million tokens. The old `default_timeout` is parsed for compatibility and ignored.
+Other keys: `theme = "auto" | "dark" | "light"` (the terminal background decides when it is `auto`), `api_key_file = "~/.config/rhand/key"` (the key is read from the file and trimmed; priority is `api_key` > `api_key_file` > `api_key_env`), `context_window`, `autocompact = 300000` (or `"off"`; the old `compact_at` is ignored with a warning), `max_turns` (300), `output_limit` (40000 chars), `check_interval` (60 s; how often bash returns control), `watch` (true; a thin side request decides whether a long command keeps waiting quietly or wakes the model; false returns control at every check), `watch_max` (1800 s; quiet wait before watch wakes the model anyway), `price = { input = 4.0, output = 20.0, cache_read = 0.2, cache_write = 5.0 }` in USD per million tokens. The old `default_timeout` is parsed for compatibility and ignored.
 
 `[headers]` is a table of arbitrary HTTP headers sent by every provider with every request, including `GET /models` (for example custom session headers):
 

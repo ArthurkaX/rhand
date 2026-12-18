@@ -381,6 +381,11 @@ impl PtyRun {
         self.lock().finished
     }
 
+    /// Stripped output since absolute offset `from` and the new end offset.
+    pub fn output_since(&self, from: usize) -> (String, usize) {
+        self.lock().output_since(from)
+    }
+
     pub fn kill(&self) {
         kill_group(self.pid);
     }

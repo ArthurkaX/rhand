@@ -348,6 +348,14 @@ pub fn tool_parameters() -> Value {
                 "type": "integer",
                 "description": "id of a running background job to wait for instead of starting a command"
             },
+            "background": {
+                "type": "boolean",
+                "description": "start the command as a background job and return its job id and log immediately"
+            },
+            "wake_on_output": {
+                "type": "boolean",
+                "description": "with background, wake the model when the job prints new output (batched after 1 s of silence)"
+            },
             "description": {
                 "type": "string",
                 "description": "Required: a clear, concise description of what this command does, in active voice and in the person's language. Never use words like 'complex' or 'risk'; just describe what it does. Use plain words, not internal reasoning. Do not echo the command's text, flags or file paths: the person often reads this description without seeing the command. For simple commands (git, npm, standard CLI tools), keep it brief (about 5–10 English words, or similarly concise in the person's language): ls → 'List files in current directory'; git status → 'Show working tree status'; npm install → 'Install package dependencies'. For commands harder to parse at a glance (pipes, obscure flags, etc.), add enough context to clarify what they do: find . -name '*.tmp' -delete → 'Find and delete temporary files recursively'; git reset --hard origin/main → 'Discard all local changes and match remote main'; curl -s url | jq '.data[]' → 'Fetch JSON from URL and extract data array elements'."
@@ -465,9 +473,11 @@ mod tests {
         assert_eq!(p["additionalProperties"], false);
         assert_eq!(p["properties"]["command"]["type"], "string");
         assert_eq!(p["properties"]["job"]["type"], "integer");
+        assert_eq!(p["properties"]["background"]["type"], "boolean");
+        assert_eq!(p["properties"]["wake_on_output"]["type"], "boolean");
         assert!(p["properties"].get("timeout_s").is_none());
         assert!(p["properties"].get("check_s").is_none());
-        assert_eq!(p["properties"].as_object().unwrap().len(), 3);
+        assert_eq!(p["properties"].as_object().unwrap().len(), 5);
         let description = p["properties"]["description"]["description"]
             .as_str()
             .unwrap();

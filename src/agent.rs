@@ -30,6 +30,12 @@ struct BashInput {
     description: Option<String>,
     /// Wait on an already running background job instead of starting a command.
     job: Option<u32>,
+    /// Start the command as a job and return at once with its id and log.
+    #[serde(default)]
+    background: bool,
+    /// With `background`: new output lines become harness events.
+    #[serde(default)]
+    wake_on_output: bool,
     detach: Option<bool>,
     /// Call ids whose results should be forgotten (legacy sessions).
     #[serde(default)]
@@ -73,6 +79,51 @@ struct Job {
     model_reported: bool,
     /// Completion already emitted as a user-facing Notice.
     ui_noticed: bool,
+    /// Started with `background: true`; its output is monitored for events.
+    background: bool,
+    /// New output of this job becomes harness events.
+    wake_on_output: bool,
+    /// Raw output offset already fed to the background watcher.
+    watched: usize,
+    /// Quiet batching of new output for `wake_on_output`.
+    batch: OutputBatch,
+    /// Rule-based watchdog for a background job (`input`/`failure` only).
+    watch: Option<watch::Watch>,
+}
+
+/// Batches new output after one second of silence; the caller advances the
+/// delivery offset when the batch is emitted.
+struct OutputBatch {
+    /// Latest raw end offset observed from the PTY.
+    end: usize,
+    /// When `end` last grew.
+    last_output: Option<Instant>,
+}
+
+const OUTPUT_BATCH_QUIET: Duration = Duration::from_secs(1);
+const OUTPUT_BATCH_LIMIT: usize = 2048;
+
+impl OutputBatch {
+    fn new(offset: usize) -> Self {
+        Self {
+            end: offset,
+            last_output: None,
+        }
+    }
+
+    fn observe(&mut self, end: usize, now: Instant) {
+        if end > self.end {
+            self.end = end;
+            self.last_output = Some(now);
+        }
+    }
+
+    fn ready(&self, offset: usize, now: Instant) -> bool {
+        self.end > offset
+            && self
+                .last_output
+                .is_some_and(|at| now.saturating_duration_since(at) >= OUTPUT_BATCH_QUIET)
+    }
 }
 
 impl Job {
@@ -622,6 +673,9 @@ impl Agent {
         n: u32,
         parsed: BashInput,
     ) -> (Block, Option<ToolResult>) {
+        if parsed.background {
+            return self.run_background(id, n, parsed).await;
+        }
         if parsed.detach.unwrap_or(false) {
             self.emit(Event::ToolStart {
                 n,
@@ -668,6 +722,11 @@ impl Agent {
                 finished: None,
                 model_reported: true,
                 ui_noticed: false,
+                background: false,
+                wake_on_output: false,
+                watched: 0,
+                batch: OutputBatch::new(0),
+                watch: None,
             });
             return (
                 Block::ToolResult {
@@ -764,6 +823,7 @@ impl Agent {
             }
             from = outcome.end_offset;
             first = false;
+            self.poll_at(now, job);
 
             if buffer.lost()
                 && job.is_none()
@@ -929,6 +989,87 @@ impl Agent {
         }
     }
 
+    async fn run_background(
+        &mut self,
+        id: &str,
+        n: u32,
+        parsed: BashInput,
+    ) -> (Block, Option<ToolResult>) {
+        self.emit(Event::ToolStart {
+            n,
+            command: parsed.command.clone(),
+            description: parsed.description.clone(),
+            detach: false,
+        });
+        let command = parsed.command.clone();
+        let cwd = self.cwd.clone();
+        let pty =
+            match tokio::task::spawn_blocking(move || bash::PtyRun::start(&command, &cwd)).await {
+                Ok(Ok(pty)) => pty,
+                Ok(Err(e)) => return (self.failed(id, n, format!("failed to run: {e:#}")), None),
+                Err(e) => return (self.failed(id, n, format!("failed to run: {e}")), None),
+            };
+        let job_id = self.next_job_id();
+        let log = self.session.job_log(job_id);
+        if let Err(e) = pty.enable_log(&log) {
+            pty.kill();
+            return (
+                self.failed(id, n, format!("failed to start the job log: {e:#}")),
+                None,
+            );
+        }
+        let watch = self.cfg.watch.then(|| {
+            watch::Watch::new(
+                Duration::from_secs(self.cfg.react),
+                Duration::from_secs(self.cfg.stall),
+                Duration::from_secs(self.cfg.watch_max),
+                Instant::now(),
+            )
+        });
+        self.jobs.push(Job {
+            id: job_id,
+            kind: JobKind::Pty(pty.clone()),
+            log: log.clone(),
+            started: pty.started,
+            offset: 0,
+            finished: None,
+            model_reported: false,
+            ui_noticed: false,
+            background: true,
+            wake_on_output: parsed.wake_on_output,
+            watched: 0,
+            batch: OutputBatch::new(0),
+            watch,
+        });
+        let content = format!(
+            "[started job {job_id} pgid {}; log {}]",
+            pty.pid,
+            log.display()
+        );
+        let tool = ToolResult {
+            n,
+            head: content.clone(),
+            exit: None,
+            timed_out: false,
+            cancelled: false,
+            elapsed: Duration::ZERO,
+            output: String::new(),
+            full: None,
+            error: None,
+            forget: None,
+            job: Some(job_id),
+        };
+        (
+            Block::ToolResult {
+                id: id.to_string(),
+                n,
+                content,
+                is_error: false,
+            },
+            Some(tool),
+        )
+    }
+
     fn ensure_job(&mut self, pty: &bash::PtyRun, job: &mut Option<u32>) -> Result<u32> {
         if let Some(id) = *job {
             return Ok(id);
@@ -945,6 +1086,11 @@ impl Agent {
             finished: None,
             model_reported: false,
             ui_noticed: false,
+            background: false,
+            wake_on_output: false,
+            watched: 0,
+            batch: OutputBatch::new(0),
+            watch: None,
         });
         *job = Some(job_id);
         Ok(job_id)
@@ -1046,12 +1192,15 @@ impl Agent {
             }
             let end = outcome.end_offset;
             let log = self.jobs[index].log.clone();
+            self.poll_at(now, Some(job_id));
 
             if !outcome.running {
                 let mut finish_notice = None;
                 {
                     let job = &mut self.jobs[index];
                     job.offset = end;
+                    job.watched = end;
+                    job.batch = OutputBatch::new(end);
                     let finish = JobFinish {
                         exit: outcome.exit_code,
                         elapsed: outcome.elapsed,
@@ -1095,6 +1244,8 @@ impl Agent {
                 {
                     let job = &mut self.jobs[index];
                     job.offset = end;
+                    job.watched = end;
+                    job.batch = OutputBatch::new(end);
                     job.finished = Some(JobFinish {
                         exit: outcome.exit_code,
                         elapsed: outcome.elapsed,
@@ -1119,7 +1270,7 @@ impl Agent {
             }
 
             if !self.cfg.watch {
-                self.jobs[index].offset = end;
+                self.reset_job_monitor(job_id, end, Instant::now());
                 let full_path = buffer.lost().then_some(log);
                 let tail = running_line(job_id, pty.pid, outcome.elapsed);
                 return self.tool_result_from_output(
@@ -1147,7 +1298,7 @@ impl Agent {
             }
             let wake = tracker.as_ref().and_then(|tracker| tracker.check(now));
             if let Some(reason) = wake {
-                self.jobs[index].offset = end;
+                self.reset_job_monitor(job_id, end, Instant::now());
                 let full_path = buffer.lost().then_some(log);
                 let tail = format!(
                     "{}\n[watch: {}]",
@@ -1249,37 +1400,68 @@ impl Agent {
     /// Polls every job, emits one Notice per completion and queues one
     /// `[harness] job ...` note per completion the model did not wait for.
     fn detect_job_finishes(&mut self, exclude_model: Option<u32>) {
+        self.poll_at(Instant::now(), exclude_model);
+    }
+
+    fn poll_at(&mut self, now: Instant, exclude_job: Option<u32>) {
+        let react = Duration::from_secs(self.cfg.react);
+        let stall = Duration::from_secs(self.cfg.stall);
+        let watch_max = Duration::from_secs(self.cfg.watch_max);
         let mut notices = Vec::new();
         let mut model_notes = Vec::new();
         for job in &mut self.jobs {
-            let finish = match job.poll_finish() {
-                Some(finish) => finish,
-                None => continue,
-            };
-            let legacy = matches!(job.kind, JobKind::Legacy(_));
-            if !job.ui_noticed {
-                job.ui_noticed = true;
-                notices.push(if legacy {
-                    format!(
-                        "job {} finished with exit {}",
-                        job.id,
-                        finish.exit.unwrap_or(0)
-                    )
-                } else {
-                    job_notice(job.id, &finish)
-                });
-            }
-            if !job.model_reported && Some(job.id) != exclude_model {
-                job.model_reported = true;
-                if !legacy {
-                    model_notes.push(harness_job_note(job.id, &finish, &job.log));
+            if let Some(finish) = job.poll_finish() {
+                let legacy = matches!(job.kind, JobKind::Legacy(_));
+                if !job.ui_noticed {
+                    job.ui_noticed = true;
+                    notices.push(if legacy {
+                        format!(
+                            "job {} finished with exit {}",
+                            job.id,
+                            finish.exit.unwrap_or(0)
+                        )
+                    } else {
+                        job_notice(job.id, &finish)
+                    });
                 }
+                if !job.model_reported && Some(job.id) != exclude_job {
+                    job.model_reported = true;
+                    if !legacy {
+                        model_notes.push(harness_job_note(job.id, &finish, &job.log));
+                    }
+                }
+                continue;
             }
+            if !job.background || Some(job.id) == exclude_job {
+                continue;
+            }
+            let JobKind::Pty(pty) = &job.kind else {
+                continue;
+            };
+            let pty = pty.clone();
+            background_events(job, &pty, now, react, stall, watch_max, &mut model_notes);
         }
         for text in notices {
             self.emit(Event::Notice(text));
         }
         self.job_notices.extend(model_notes);
+    }
+
+    /// Resets a background job's output watcher after a wait returned control:
+    /// the output up to `end` was already handed to the model.
+    fn reset_job_monitor(&mut self, job_id: u32, end: usize, now: Instant) {
+        let watch = self.cfg.watch;
+        let react = Duration::from_secs(self.cfg.react);
+        let stall = Duration::from_secs(self.cfg.stall);
+        let watch_max = Duration::from_secs(self.cfg.watch_max);
+        if let Some(job) = self.jobs.iter_mut().find(|job| job.id == job_id) {
+            job.offset = end;
+            job.watched = end;
+            job.batch = OutputBatch::new(end);
+            if job.background {
+                job.watch = watch.then(|| watch::Watch::new(react, stall, watch_max, now));
+            }
+        }
     }
 
     fn prepend_job_notices(&mut self, content: &mut String) {
@@ -2217,6 +2399,104 @@ fn format_elapsed(d: Duration) -> String {
         format!("{}m{:02}s", s / 60, s % 60)
     } else {
         format!("{}h{:02}m{:02}s", s / 3600, (s % 3600) / 60, s % 60)
+    }
+}
+
+fn output_batch_note(id: u32, text: &str, log: &std::path::Path) -> String {
+    let (shown, truncated) = truncate_batch(text, OUTPUT_BATCH_LIMIT);
+    let mut note = format!("[harness] job {id} output:\n{shown}");
+    if truncated {
+        if !note.ends_with('\n') {
+            note.push('\n');
+        }
+        note.push_str(&format!("… [truncated; the rest is in {}]", log.display()));
+    }
+    note
+}
+
+fn truncate_batch(text: &str, limit: usize) -> (&str, bool) {
+    if text.len() <= limit {
+        return (text, false);
+    }
+    let mut cut = limit;
+    while cut > 0 && !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    if let Some(pos) = text[..cut].rfind('\n')
+        && pos + 1 >= limit / 2
+    {
+        cut = pos + 1;
+    }
+    (&text[..cut], true)
+}
+
+/// Turns new output of a background job into harness events: rule matches
+/// (`input`/`failure`) always, output batches only with `wake_on_output`.
+fn background_events(
+    job: &mut Job,
+    pty: &bash::PtyRun,
+    now: Instant,
+    react: Duration,
+    stall: Duration,
+    watch_max: Duration,
+    notes: &mut Vec<String>,
+) {
+    let id = job.id;
+    let log = job.log.clone();
+    let (fresh, end) = pty.output_since(job.watched);
+    if end > job.watched {
+        job.watched = end;
+        if let Some(watch) = &mut job.watch {
+            watch.feed(&fresh, now);
+        }
+        job.batch.observe(end, now);
+    }
+
+    let matched = job
+        .watch
+        .as_ref()
+        .and_then(|watch| watch.check(now))
+        .and_then(|break_| match break_ {
+            watch::Break::Match {
+                kind: kind @ (watch::WatchKind::Input | watch::WatchKind::Failure),
+                line,
+            } => Some((kind, line)),
+            _ => None,
+        });
+    if let Some((kind, line)) = matched {
+        if job.wake_on_output && job.offset < job.watched {
+            let (text, end) = pty.output_since(job.offset);
+            job.offset = end;
+            if !text.trim().is_empty() {
+                notes.push(output_batch_note(id, &text, &log));
+            }
+        } else {
+            job.offset = job.offset.max(job.watched);
+        }
+        job.watched = job.watched.max(job.offset);
+        job.batch = OutputBatch::new(job.offset);
+        job.watch = Some(watch::Watch::new(react, stall, watch_max, now));
+        notes.push(format!(
+            "[harness] job {id} watch: {}",
+            watch::Break::Match { kind, line }.reason()
+        ));
+        return;
+    }
+
+    if job.wake_on_output && job.batch.ready(job.offset, now) {
+        let (text, end) = pty.output_since(job.offset);
+        if end > job.watched {
+            let (newer, end2) = pty.output_since(job.watched);
+            if let Some(watch) = &mut job.watch {
+                watch.feed(&newer, now);
+            }
+            job.watched = end2;
+        }
+        job.offset = end;
+        job.batch = OutputBatch::new(end);
+        if !text.trim().is_empty() {
+            notes.push(output_batch_note(id, &text, &log));
+        }
     }
 }
 
@@ -3752,6 +4032,160 @@ mod tests {
     }
 
     #[test]
+    fn output_batch_waits_for_one_second_of_silence_and_offset_advances() {
+        let t0 = Instant::now();
+        let mut batch = OutputBatch::new(0);
+        batch.observe(5, t0);
+        assert!(!batch.ready(0, t0 + Duration::from_millis(999)));
+        assert!(batch.ready(0, t0 + Duration::from_secs(1)));
+        // The delivery offset advanced past these bytes.
+        assert!(!batch.ready(5, t0 + Duration::from_secs(2)));
+        // New output restarts the quiet timer.
+        batch.observe(12, t0 + Duration::from_secs(3));
+        assert!(!batch.ready(5, t0 + Duration::from_millis(3999)));
+        assert!(batch.ready(5, t0 + Duration::from_secs(4)));
+    }
+
+    #[test]
+    fn output_batch_is_capped_at_two_kb_with_a_log_marker() {
+        let log = std::path::Path::new("/tmp/session/jobs/job2.log");
+        let text = "line\n".repeat(600);
+        let note = output_batch_note(2, &text, log);
+        assert!(note.starts_with("[harness] job 2 output:\n"), "{note}");
+        assert!(note.contains("truncated; the rest is in"), "{note}");
+        assert!(note.contains(log.to_str().unwrap()), "{note}");
+        let body = note
+            .strip_prefix("[harness] job 2 output:\n")
+            .unwrap()
+            .split("\n… [truncated")
+            .next()
+            .unwrap();
+        assert!(body.len() <= OUTPUT_BATCH_LIMIT, "{}", body.len());
+        assert!(!body.contains("truncated"), "{body}");
+
+        let small = output_batch_note(3, "hi\n", log);
+        assert_eq!(small, "[harness] job 3 output:\nhi\n");
+    }
+
+    #[tokio::test]
+    async fn background_output_wakes_once_and_advances_the_offset() {
+        let (mut a, root) = temp_agent("bg-wake-output");
+        a.cfg.watch = false;
+        a.cfg.check_interval = 60;
+        let (content, err) = bash_call(
+            &mut a,
+            1,
+            serde_json::json!({
+                "command": "echo hello-bg; sleep 1.5",
+                "description": "background printer",
+                "background": true,
+                "wake_on_output": true
+            }),
+        )
+        .await;
+        assert!(!err, "{content}");
+        assert!(content.contains("job 1"), "{content}");
+
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while a.job_notices.is_empty() {
+            assert!(
+                Instant::now() < deadline,
+                "no background output event arrived"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            a.poll_jobs();
+        }
+        let notes = std::mem::take(&mut a.job_notices).join("\n");
+        assert!(notes.starts_with("[harness] job 1 output:\n"), "{notes}");
+        assert!(notes.contains("hello-bg"), "{notes}");
+
+        a.cfg.check_interval = 1;
+        let (waited, err) = bash_call(
+            &mut a,
+            2,
+            serde_json::json!({"job": 1, "description": "wait for the job"}),
+        )
+        .await;
+        assert!(!err, "{waited}");
+        assert!(
+            !waited.contains("hello-bg"),
+            "the output event must move the job offset: {waited}"
+        );
+        a.shutdown_jobs();
+        drop(a);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn background_input_rule_wakes_without_wake_on_output() {
+        let (mut a, root) = temp_agent("bg-watch-input");
+        a.cfg.watch = true;
+        a.cfg.react = 1;
+        a.cfg.stall = 60;
+        a.cfg.watch_max = 120;
+        let (content, err) = bash_call(
+            &mut a,
+            1,
+            serde_json::json!({
+                "command": "printf 'Password: '; sleep 30",
+                "description": "background prompt",
+                "background": true
+            }),
+        )
+        .await;
+        assert!(!err, "{content}");
+        let deadline = Instant::now() + Duration::from_secs(4);
+        loop {
+            a.poll_jobs();
+            if !a.job_notices.is_empty() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "no background watch event");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let notes = std::mem::take(&mut a.job_notices).join("\n");
+        assert!(
+            notes.contains("[harness] job 1 watch: waiting for input: \"Password:\""),
+            "{notes}"
+        );
+        a.shutdown_jobs();
+        drop(a);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn background_stall_and_watch_max_do_not_wake() {
+        let (mut a, root) = temp_agent("bg-no-stall");
+        a.cfg.watch = true;
+        a.cfg.react = 1;
+        a.cfg.stall = 1;
+        a.cfg.watch_max = 1;
+        let (content, err) = bash_call(
+            &mut a,
+            1,
+            serde_json::json!({
+                "command": "sleep 30",
+                "description": "quiet background job",
+                "background": true
+            }),
+        )
+        .await;
+        assert!(!err, "{content}");
+        for _ in 0..15 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            a.poll_jobs();
+        }
+        assert!(
+            a.job_notices.is_empty(),
+            "stall/watch_max must not wake a background job: {:?}",
+            a.job_notices
+        );
+        a.shutdown_jobs();
+        drop(a);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn running_line_and_job_block_show_only_elapsed() {
         let line = running_line(3, 12345, Duration::from_secs(12 * 60 + 3));
         assert_eq!(
@@ -3921,6 +4355,39 @@ mod tests {
                 .any(|text| text.contains("killed 2 background jobs")),
             "{notices:?}"
         );
+        drop(a);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn background_true_returns_immediately_with_job_id() {
+        let (mut a, root) = temp_agent("bg-direct");
+        a.cfg.check_interval = 60;
+        let started = Instant::now();
+        let (content, err) = bash_call(
+            &mut a,
+            1,
+            serde_json::json!({
+                "command": "printf 'started\\n'; sleep 30",
+                "description": "run in background",
+                "background": true,
+                "wake_on_output": true
+            }),
+        )
+        .await;
+        assert!(!err, "{content}");
+        assert!(content.starts_with("[started job 1 pgid "), "{content}");
+        assert!(content.contains("; log "), "{content}");
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "background must return at once: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(a.jobs.len(), 1);
+        assert!(a.jobs[0].background);
+        assert!(a.jobs[0].wake_on_output);
+        assert!(a.jobs[0].log.is_file(), "the job log must exist");
+        a.shutdown_jobs();
         drop(a);
         let _ = std::fs::remove_dir_all(root);
     }

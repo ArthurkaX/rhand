@@ -1166,6 +1166,8 @@ impl App {
         let hint = flash.clone().unwrap_or_else(|| {
             if self.busy() {
                 "enter queues a message".to_string()
+            } else if self.shell_mode() {
+                "! shell · runs here, the model does not see it".to_string()
             } else {
                 "/help for shortcuts".to_string()
             }

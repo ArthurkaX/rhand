@@ -32,16 +32,25 @@ Options: `--config <path>`, `-p, --provider anthropic|openai`, `-m, --model <id>
  claude-opus-5-5 · high              context 23.4k/1M ▕███░░░░░░░░▏ 2% · turn 5
 ```
 
-Enter sends; Shift-Enter or Alt-Enter adds a line. ↑/↓ walks the input history
-(kept in `${XDG_STATE_HOME:-~/.local/state}/rhand/input_history`), Tab or Enter
-completes `/commands` and `@files`, and a message typed while the model works is
-queued for the next step. Ctrl-C interrupts the turn (the running bash command is
-killed and the model gets an interrupted tool result); twice on an empty input,
-or Ctrl-D, leaves rh. `/help`, `/clear`, `/new`, `/resume`, `/fork` (`/branch`),
-`/rename [title]` and `/quit` (`/exit`) are the commands; `/resume` opens a
-picker where ↑/↓ moves, typing filters, Enter resumes, Ctrl+A switches between
-this folder and every folder, Ctrl+R renames and Ctrl+D deletes (the directory
-moves to `sessions/.trash/`).
+A turn is a thread: your message on a band, the reply and its tools as `├─`
+branches, and a `╰─ ✓ Worked for 1.2s` (or `Interrupted` / `error`) at the end.
+Tool calls are summarised ("Searched for 1 pattern, ran 2 shell commands"); a
+failed command is shown with the end of its output, and Ctrl-O expands every
+command with its whole output. Thinking shows as one `◇` line in the past tense.
+
+Enter sends; Shift-Enter, Alt-Enter or a trailing `\` adds a line; Esc interrupts
+the turn, closes the menu, and twice on a typed input clears it (it goes into the
+history). Ctrl-C interrupts too and twice on an empty input quits; Ctrl-D deletes
+forward, or quits when the input is empty. ↑/↓ walks the input history (kept in
+`${XDG_STATE_HOME:-~/.local/state}/rhand/input_history`) and, on an empty input
+during a turn, takes back the last queued message. Tab or Enter completes
+`/commands` and `@files`; a message typed while the model works is queued for the
+next step. `!command` runs in the shell here without the model seeing it; Ctrl-L
+redraws. `/help`, `/clear`, `/new`, `/resume`, `/fork` (`/branch`), `/rename
+[title]` and `/quit` (`/exit`) are the commands; `/resume` opens a picker where
+↑/↓ moves, typing filters, Enter resumes, Ctrl+A switches between this folder and
+every folder, Ctrl+R renames and Ctrl+D deletes (the directory moves to
+`sessions/.trash/`).
 
 Without a terminal (`rh` on a pipe, or `rh "task"`) rh stays headless: the model's
 text, the commands, short output previews and the meter go to stderr, the final
@@ -84,7 +93,7 @@ model = "gpt-5"
 api_key_env = "OPENAI_API_KEY"     # or api_key = "..."
 ```
 
-Other keys: `api_key_file = "~/.config/rhand/key"` (the key is read from the file and trimmed; priority is `api_key` > `api_key_file` > `api_key_env`), `context_window`, `compact_at` (0.8), `max_turns` (300), `output_limit` (20000 chars), `default_timeout` (120 s), `price = { input = 4.0, output = 20.0, cache_read = 0.2, cache_write = 5.0 }` in USD per million tokens.
+Other keys: `theme = "auto" | "dark" | "light"` (the terminal background decides when it is `auto`), `api_key_file = "~/.config/rhand/key"` (the key is read from the file and trimmed; priority is `api_key` > `api_key_file` > `api_key_env`), `context_window`, `compact_at` (0.8), `max_turns` (300), `output_limit` (20000 chars), `default_timeout` (120 s), `price = { input = 4.0, output = 20.0, cache_read = 0.2, cache_write = 5.0 }` in USD per million tokens.
 
 ## The tool
 

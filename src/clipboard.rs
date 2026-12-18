@@ -11,7 +11,10 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 const TOOLS: [&[&str]; 2] = [&["wl-copy"], &["xclip", "-selection", "clipboard"]];
-const PASTE_TOOLS: [&[&str]; 2] = [&["wl-paste", "--no-newline"], &["xclip", "-o", "-selection", "clipboard"]];
+const PASTE_TOOLS: [&[&str]; 2] = [
+    &["wl-paste", "--no-newline"],
+    &["xclip", "-o", "-selection", "clipboard"],
+];
 const TOOL_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Copies `text` to the clipboard. Returns `None` when `wl-copy` or `xclip`
@@ -57,10 +60,15 @@ fn read_tool(argv: &[&str], path: Option<&OsStr>) -> Option<String> {
     loop {
         match child.try_wait() {
             Ok(Some(status)) if status.success() => {
-                return child.wait_with_output().ok().map(|out| String::from_utf8_lossy(&out.stdout).to_string());
+                return child
+                    .wait_with_output()
+                    .ok()
+                    .map(|out| String::from_utf8_lossy(&out.stdout).to_string());
             }
             Ok(Some(_)) => return None,
-            Ok(None) if started.elapsed() < TOOL_TIMEOUT => std::thread::sleep(Duration::from_millis(10)),
+            Ok(None) if started.elapsed() < TOOL_TIMEOUT => {
+                std::thread::sleep(Duration::from_millis(10))
+            }
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -105,7 +113,9 @@ fn run_tool(argv: &[&str], text: &str, path: Option<&OsStr>) -> bool {
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return status.success(),
-            Ok(None) if started.elapsed() < TOOL_TIMEOUT => std::thread::sleep(Duration::from_millis(10)),
+            Ok(None) if started.elapsed() < TOOL_TIMEOUT => {
+                std::thread::sleep(Duration::from_millis(10))
+            }
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -119,12 +129,24 @@ fn base64(data: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for chunk in data.chunks(3) {
-        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
         let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
         out.push(ALPHABET[(n >> 18) as usize & 63] as char);
         out.push(ALPHABET[(n >> 12) as usize & 63] as char);
-        out.push(if chunk.len() > 1 { ALPHABET[(n >> 6) as usize & 63] as char } else { '=' });
-        out.push(if chunk.len() > 2 { ALPHABET[n as usize & 63] as char } else { '=' });
+        out.push(if chunk.len() > 1 {
+            ALPHABET[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            ALPHABET[n as usize & 63] as char
+        } else {
+            '='
+        });
     }
     out
 }
@@ -144,7 +166,9 @@ mod tests {
 
     impl TempBin {
         fn new(name: &str) -> Self {
-            let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+            let home = std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(std::env::temp_dir);
             let n = COUNTER.fetch_add(1, Ordering::SeqCst);
             let dir = home
                 .join("Scratch/rhand/tmp/clipboard-tests")
@@ -207,7 +231,14 @@ mod tests {
         let out = bin.dir.join("out");
         let args = bin.dir.join("args");
         bin.script("wl-copy", "exit 1");
-        bin.script("xclip", &format!("printf '%s\\n' \"$@\" > {}; /bin/cat > {}", q(&args), q(&out)));
+        bin.script(
+            "xclip",
+            &format!(
+                "printf '%s\\n' \"$@\" > {}; /bin/cat > {}",
+                q(&args),
+                q(&out)
+            ),
+        );
         assert_eq!(copy_with("via xclip", false, Some(bin.path())), None);
         assert_eq!(bin.read("out"), "via xclip");
         assert_eq!(bin.read("args"), "-selection\nclipboard\n");
@@ -226,7 +257,13 @@ mod tests {
         let bin = TempBin::new("ssh");
         let out = bin.dir.join("out");
         bin.script("wl-copy", &format!("/bin/cat > {}", q(&out)));
-        assert_eq!(copy_with("remote", true, Some(bin.path())), Some(osc52("remote")));
-        assert!(!out.exists(), "the local clipboard tool must not run over SSH");
+        assert_eq!(
+            copy_with("remote", true, Some(bin.path())),
+            Some(osc52("remote"))
+        );
+        assert!(
+            !out.exists(),
+            "the local clipboard tool must not run over SSH"
+        );
     }
 }

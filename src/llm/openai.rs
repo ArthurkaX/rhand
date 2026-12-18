@@ -45,7 +45,9 @@ impl OpenAi {
         let body = build_body(&self.cfg, system, history, tools);
         let payload = serde_json::to_vec(&body).context("serializing request")?;
         let hdrs = headers(&self.cfg)?;
-        let resp = provider::send_with_retries(&self.client, &url, hdrs, &payload, "OpenAI", progress).await?;
+        let resp =
+            provider::send_with_retries(&self.client, &url, hdrs, &payload, "OpenAI", progress)
+                .await?;
         read_stream(resp, progress).await
     }
 }
@@ -157,7 +159,10 @@ fn openai_usage(u: &Value) -> Usage {
         .unwrap_or(0);
     Usage {
         input: prompt.saturating_sub(cache_read),
-        output: u.get("completion_tokens").and_then(Value::as_u64).unwrap_or(0),
+        output: u
+            .get("completion_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
         cache_read,
         cache_write: 0,
     }
@@ -178,7 +183,10 @@ struct ToolAcc {
     args: String,
 }
 
-async fn read_stream(resp: reqwest::Response, progress: &mut dyn FnMut(provider::Progress<'_>)) -> Result<Reply> {
+async fn read_stream(
+    resp: reqwest::Response,
+    progress: &mut dyn FnMut(provider::Progress<'_>),
+) -> Result<Reply> {
     let mut stream = resp.bytes_stream();
     let mut parser = SseParser::new();
     let mut text = String::new();
@@ -189,11 +197,25 @@ async fn read_stream(resp: reqwest::Response, progress: &mut dyn FnMut(provider:
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.context("reading response stream")?;
         for ev in parser.push(&chunk) {
-            handle_chunk(&ev.data, &mut text, &mut tools, &mut usage, &mut finish, progress)?;
+            handle_chunk(
+                &ev.data,
+                &mut text,
+                &mut tools,
+                &mut usage,
+                &mut finish,
+                progress,
+            )?;
         }
     }
     for ev in parser.finish() {
-        handle_chunk(&ev.data, &mut text, &mut tools, &mut usage, &mut finish, progress)?;
+        handle_chunk(
+            &ev.data,
+            &mut text,
+            &mut tools,
+            &mut usage,
+            &mut finish,
+            progress,
+        )?;
     }
 
     let mut blocks = Vec::new();
@@ -209,9 +231,17 @@ async fn read_stream(resp: reqwest::Response, progress: &mut dyn FnMut(provider:
         } else {
             serde_json::from_str(&tool.args).unwrap_or_else(|_| json!({}))
         };
-        blocks.push(Block::ToolUse { id: tool.id, name: tool.name, input });
+        blocks.push(Block::ToolUse {
+            id: tool.id,
+            name: tool.name,
+            input,
+        });
     }
-    Ok(Reply { blocks, stop_reason: finish.as_deref().map(map_finish).map(str::to_string), usage })
+    Ok(Reply {
+        blocks,
+        stop_reason: finish.as_deref().map(map_finish).map(str::to_string),
+        usage,
+    })
 }
 
 fn handle_chunk(
@@ -307,7 +337,10 @@ pub async fn list_models(
         }
         bail!("GET {url}: HTTP {status}: {detail}");
     }
-    let value: Value = response.json().await.context("parsing the /models response")?;
+    let value: Value = response
+        .json()
+        .await
+        .context("parsing the /models response")?;
     parse_models(&value)
 }
 
@@ -323,8 +356,19 @@ fn parse_models(value: &Value) -> Result<Vec<String>> {
     if let Some(models) = value.get("models").and_then(Value::as_array) {
         return Ok(models
             .iter()
-            .filter(|model| model.get("visibility").and_then(Value::as_str).unwrap_or("list") == "list")
-            .filter_map(|model| model.get("slug").or_else(|| model.get("id")).and_then(Value::as_str))
+            .filter(|model| {
+                model
+                    .get("visibility")
+                    .and_then(Value::as_str)
+                    .unwrap_or("list")
+                    == "list"
+            })
+            .filter_map(|model| {
+                model
+                    .get("slug")
+                    .or_else(|| model.get("id"))
+                    .and_then(Value::as_str)
+            })
             .filter(|id| !id.is_empty())
             .map(str::to_string)
             .collect());
@@ -344,7 +388,11 @@ mod tests {
                 blocks: vec![
                     Block::Thinking(json!({"type": "thinking", "thinking": "secret"})),
                     Block::Text("running".into()),
-                    Block::ToolUse { id: "call_1".into(), name: "bash".into(), input: json!({"command": "ls"}) },
+                    Block::ToolUse {
+                        id: "call_1".into(),
+                        name: "bash".into(),
+                        input: json!({"command": "ls"}),
+                    },
                 ],
             },
             Msg {
@@ -372,11 +420,20 @@ mod tests {
         assert_eq!(msgs[1]["tool_calls"][0]["id"], "call_1");
         assert_eq!(msgs[1]["tool_calls"][0]["type"], "function");
         assert_eq!(msgs[1]["tool_calls"][0]["function"]["name"], "bash");
-        assert_eq!(msgs[1]["tool_calls"][0]["function"]["arguments"], "{\"command\":\"ls\"}");
-        assert!(msgs[1].to_string().find("secret").is_none(), "thinking must not be sent");
+        assert_eq!(
+            msgs[1]["tool_calls"][0]["function"]["arguments"],
+            "{\"command\":\"ls\"}"
+        );
+        assert!(
+            msgs[1].to_string().find("secret").is_none(),
+            "thinking must not be sent"
+        );
         assert_eq!(msgs[2]["role"], "tool");
         assert_eq!(msgs[2]["tool_call_id"], "call_1");
-        assert_eq!(msgs[3], json!({"role": "user", "content": "and then continue"}));
+        assert_eq!(
+            msgs[3],
+            json!({"role": "user", "content": "and then continue"})
+        );
     }
 
     #[test]
@@ -388,7 +445,10 @@ mod tests {
         assert_eq!(body["messages"][1]["content"], "hi");
         assert_eq!(body["tools"][0]["type"], "function");
         assert_eq!(body["tools"][0]["function"]["name"], "bash");
-        assert_eq!(body["tools"][0]["function"]["parameters"]["required"][0], "command");
+        assert_eq!(
+            body["tools"][0]["function"]["parameters"]["required"][0],
+            "command"
+        );
         assert_eq!(body["stream"], true);
         assert_eq!(body["stream_options"]["include_usage"], true);
         assert!(body.get("temperature").is_none());
@@ -402,11 +462,19 @@ mod tests {
     #[test]
     fn configured_headers_are_sent() {
         let mut cfg = crate::config::test_config();
-        cfg.headers.insert("x-custom-session", HeaderValue::from_static("ses_1"));
-        cfg.headers.insert("content-type", HeaderValue::from_static("custom/type"));
+        cfg.headers
+            .insert("x-custom-session", HeaderValue::from_static("ses_1"));
+        cfg.headers
+            .insert("content-type", HeaderValue::from_static("custom/type"));
         let hdrs = headers(&cfg).unwrap();
-        assert_eq!(hdrs.get("x-custom-session").unwrap().to_str().unwrap(), "ses_1");
-        assert_eq!(hdrs.get("content-type").unwrap().to_str().unwrap(), "custom/type");
+        assert_eq!(
+            hdrs.get("x-custom-session").unwrap().to_str().unwrap(),
+            "ses_1"
+        );
+        assert_eq!(
+            hdrs.get("content-type").unwrap().to_str().unwrap(),
+            "custom/type"
+        );
     }
 
     #[test]
@@ -439,7 +507,15 @@ mod tests {
             }
         };
         for c in chunks {
-            handle_chunk(c, &mut text, &mut tools, &mut usage, &mut finish, &mut progress).unwrap();
+            handle_chunk(
+                c,
+                &mut text,
+                &mut tools,
+                &mut usage,
+                &mut finish,
+                &mut progress,
+            )
+            .unwrap();
         }
         let mut blocks = Vec::new();
         if !text.is_empty() {
@@ -447,7 +523,11 @@ mod tests {
         }
         for t in tools.into_iter().flatten() {
             let input = serde_json::from_str(&t.args).unwrap_or_default();
-            blocks.push(Block::ToolUse { id: t.id, name: t.name, input });
+            blocks.push(Block::ToolUse {
+                id: t.id,
+                name: t.name,
+                input,
+            });
         }
         assert_eq!(streamed, "I will run ls.");
         assert_eq!(text, "I will run ls.");
@@ -477,7 +557,12 @@ mod tests {
         assert_eq!(u.prompt(), 1000);
         // Cached tokens are counted once: 100 + 900 + 50, not 1000 + 900 + 50.
         assert_eq!(u.context(), 1050);
-        let price = crate::config::Price { input: 4.0, output: 20.0, cache_read: 0.2, cache_write: 5.0 };
+        let price = crate::config::Price {
+            input: 4.0,
+            output: 20.0,
+            cache_read: 0.2,
+            cache_write: 5.0,
+        };
         let expected = (100.0 * 4.0 + 900.0 * 0.2 + 50.0 * 20.0) / 1_000_000.0;
         assert!((u.cost(&price) - expected).abs() < 1e-12);
     }
@@ -495,9 +580,33 @@ mod tests {
         let mut usage = Usage::default();
         let mut finish = None;
         let mut progress = |_: provider::Progress<'_>| {};
-        handle_chunk("[DONE]", &mut text, &mut tools, &mut usage, &mut finish, &mut progress).unwrap();
-        handle_chunk("", &mut text, &mut tools, &mut usage, &mut finish, &mut progress).unwrap();
-        handle_chunk("{}", &mut text, &mut tools, &mut usage, &mut finish, &mut progress).unwrap();
+        handle_chunk(
+            "[DONE]",
+            &mut text,
+            &mut tools,
+            &mut usage,
+            &mut finish,
+            &mut progress,
+        )
+        .unwrap();
+        handle_chunk(
+            "",
+            &mut text,
+            &mut tools,
+            &mut usage,
+            &mut finish,
+            &mut progress,
+        )
+        .unwrap();
+        handle_chunk(
+            "{}",
+            &mut text,
+            &mut tools,
+            &mut usage,
+            &mut finish,
+            &mut progress,
+        )
+        .unwrap();
         assert!(text.is_empty() && tools.is_empty() && finish.is_none());
     }
 
@@ -549,27 +658,46 @@ mod tests {
 
     #[tokio::test]
     async fn lists_models_from_the_service() {
-        let (base, server) = one_http_response("200 OK", r#"{"object":"list","data":[{"id":"gpt-a"},{"id":"gpt-b"}]}"#);
+        let (base, server) = one_http_response(
+            "200 OK",
+            r#"{"object":"list","data":[{"id":"gpt-a"},{"id":"gpt-b"}]}"#,
+        );
         #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let mut extra = HeaderMap::new();
         extra.insert("x-custom-session", HeaderValue::from_static("ses_1"));
-        let models = list_models(&client, &base, "sk-test", &extra).await.unwrap();
+        let models = list_models(&client, &base, "sk-test", &extra)
+            .await
+            .unwrap();
         assert_eq!(models, ["gpt-a", "gpt-b"]);
         let request = server.join().unwrap();
         assert!(request.starts_with("GET /v1/models HTTP/1.1"), "{request}");
-        assert!(request.to_ascii_lowercase().contains("authorization: bearer sk-test"), "{request}");
-        assert!(request.to_ascii_lowercase().contains("x-custom-session: ses_1"), "{request}");
+        assert!(
+            request
+                .to_ascii_lowercase()
+                .contains("authorization: bearer sk-test"),
+            "{request}"
+        );
+        assert!(
+            request
+                .to_ascii_lowercase()
+                .contains("x-custom-session: ses_1"),
+            "{request}"
+        );
     }
 
     #[tokio::test]
     async fn reports_http_errors_from_models() {
-        let (base, server) = one_http_response("401 Unauthorized", r#"{"error":{"message":"bad key"}}"#);
+        let (base, server) =
+            one_http_response("401 Unauthorized", r#"{"error":{"message":"bad key"}}"#);
         #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        let err = list_models(&client, &base, "wrong", &HeaderMap::new()).await.unwrap_err().to_string();
+        let err = list_models(&client, &base, "wrong", &HeaderMap::new())
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("401") && err.contains("bad key"), "{err}");
         let _ = server.join().unwrap();
     }

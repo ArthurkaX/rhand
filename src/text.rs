@@ -54,7 +54,10 @@ pub fn truncate_middle(s: &str, limit: usize) -> (String, usize) {
     let head: String = s.chars().take(head_len).collect();
     let tail: String = s.chars().skip(total - tail_len).collect();
     let dropped = total - head_len - tail_len;
-    (format!("{head}\n… [{dropped} chars cut] …\n{tail}"), dropped)
+    (
+        format!("{head}\n… [{dropped} chars cut] …\n{tail}"),
+        dropped,
+    )
 }
 
 #[cfg(test)]
@@ -63,7 +66,10 @@ mod tests {
 
     #[test]
     fn strips_sgr_and_cr() {
-        assert_eq!(strip_ansi("\x1b[31mred\x1b[0m\r\nplain\r\n"), "red\nplain\n");
+        assert_eq!(
+            strip_ansi("\x1b[31mred\x1b[0m\r\nplain\r\n"),
+            "red\nplain\n"
+        );
     }
 
     #[test]
@@ -84,7 +90,9 @@ mod tests {
 
     #[test]
     fn truncates_keeping_both_ends() {
-        let src: String = (0..1000).map(|i| char::from(b'a' + (i % 26) as u8)).collect();
+        let src: String = (0..1000)
+            .map(|i| char::from(b'a' + (i % 26) as u8))
+            .collect();
         let (s, dropped) = truncate_middle(&src, 100);
         assert!(s.len() > 100);
         assert!(s.starts_with("abcde"));

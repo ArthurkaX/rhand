@@ -22,7 +22,14 @@ pub struct Meter {
 impl Meter {
     /// The one-line meter appended to the tool results and echoed to stderr.
     pub fn line(&self) -> String {
-        meter::line(self.context, self.window, self.last, self.cost, self.elapsed, self.turn)
+        meter::line(
+            self.context,
+            self.window,
+            self.last,
+            self.cost,
+            self.elapsed,
+            self.turn,
+        )
     }
 }
 
@@ -49,27 +56,58 @@ pub struct ToolResult {
 #[derive(Clone, Debug)]
 pub enum Event {
     /// Once per session, before the first request.
-    Startup { tokens: u64, model: String, session: PathBuf },
+    Startup {
+        tokens: u64,
+        model: String,
+        session: PathBuf,
+    },
     /// A streamed piece of the model's text.
     Text(String),
     /// The text of one reply ended (a newline is due).
     TextEnd,
     /// The model's reasoning, shown dim.
     Thinking(String),
-    ToolStart { n: u32, command: String, detach: bool },
+    ToolStart {
+        n: u32,
+        command: String,
+        detach: bool,
+    },
     /// The tail of a running command's output, for the activity line.
-    ToolOutput { n: u32, output: String },
+    ToolOutput {
+        n: u32,
+        output: String,
+    },
     ToolDone(ToolResult),
     /// Waiting before a provider retry (`seconds` left, the reason in `text`).
-    Retry { seconds: u64, text: String },
+    Retry {
+        seconds: u64,
+        text: String,
+    },
     /// A detached job was started.
-    Detached { n: u32, job: u32, pid: u32, log: PathBuf },
+    Detached {
+        n: u32,
+        job: u32,
+        pid: u32,
+        log: PathBuf,
+    },
     /// A prune-only call: nothing ran.
-    Prune { n: u32, report: String },
+    Prune {
+        n: u32,
+        report: String,
+    },
     /// Fallback compaction is starting.
-    Compacting { estimated: u64, limit: u64, percent: u8, window: u64 },
+    Compacting {
+        estimated: u64,
+        limit: u64,
+        percent: u8,
+        window: u64,
+    },
     /// It finished: the old context became a summary.
-    Compacted { before: u64, after: u64, summary_chars: usize },
+    Compacted {
+        before: u64,
+        after: u64,
+        summary_chars: usize,
+    },
     Meter(Meter),
     /// Anything worth a line of its own: retries, compaction, job exits.
     Notice(String),
@@ -110,7 +148,11 @@ pub struct Headless {
 impl Sink for Headless {
     fn emit(&mut self, event: Event) {
         match event {
-            Event::Startup { tokens, model, session } => eprintln!(
+            Event::Startup {
+                tokens,
+                model,
+                session,
+            } => eprintln!(
                 "[rh] prompt + tool schema ≈ {tokens} tokens · model {model} · session {}",
                 session.display()
             ),
@@ -146,10 +188,19 @@ impl Sink for Headless {
                 eprintln!("#{n} detached job {job} pid {pid} log {}", log.display());
             }
             Event::Prune { n, report } => eprintln!("#{n} prune: {report}"),
-            Event::Compacting { estimated, limit, percent, window } => eprintln!(
+            Event::Compacting {
+                estimated,
+                limit,
+                percent,
+                window,
+            } => eprintln!(
                 "[rh] compaction: estimated context {estimated} > {limit} ({percent}% of {window})"
             ),
-            Event::Compacted { before, after, summary_chars } => eprintln!(
+            Event::Compacted {
+                before,
+                after,
+                summary_chars,
+            } => eprintln!(
                 "[rh] compaction done: {summary_chars} chars of summary, history reset to task + summary ({before} → ~{after} tokens)"
             ),
             Event::Meter(m) => eprintln!("{}", m.line()),

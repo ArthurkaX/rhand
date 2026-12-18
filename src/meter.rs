@@ -12,9 +12,17 @@ pub fn line(
     elapsed: Duration,
     turn: u32,
 ) -> String {
-    let pct = if window > 0 { (context as f64 / window as f64 * 100.0).round() as u64 } else { 0 };
+    let pct = if window > 0 {
+        (context as f64 / window as f64 * 100.0).round() as u64
+    } else {
+        0
+    };
     let prompt = last.prompt();
-    let cached = if prompt > 0 { (last.cache_read as f64 / prompt as f64 * 100.0).round() as u64 } else { 0 };
+    let cached = if prompt > 0 {
+        (last.cache_read as f64 / prompt as f64 * 100.0).round() as u64
+    } else {
+        0
+    };
     let cost = match total_cost {
         Some(c) => format!("${c:.4}"),
         None => "$?".to_string(),
@@ -65,7 +73,12 @@ mod tests {
     use super::*;
 
     fn usage(input: u64, cache_read: u64, output: u64) -> Usage {
-        Usage { input, cache_read, output, cache_write: 0 }
+        Usage {
+            input,
+            cache_read,
+            output,
+            cache_write: 0,
+        }
     }
 
     #[test]
@@ -102,7 +115,14 @@ mod tests {
 
     #[test]
     fn unknown_price_and_zero_usage() {
-        let text = line(0, 1_000_000, Usage::default(), None, Duration::from_secs(1), 1);
+        let text = line(
+            0,
+            1_000_000,
+            Usage::default(),
+            None,
+            Duration::from_secs(1),
+            1,
+        );
         assert!(text.contains("in 0 (cached 0%) out 0"));
         assert!(text.contains("total $?"));
         assert!(text.contains("context 0/1M (0%)"));

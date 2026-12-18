@@ -79,7 +79,11 @@ pub async fn run(mut agent: Agent, tty: bool) -> Result<()> {
     loop {
         eprint!("{PROMPT}");
         line.clear();
-        if std::io::stdin().read_line(&mut line).context("reading stdin")? == 0 {
+        if std::io::stdin()
+            .read_line(&mut line)
+            .context("reading stdin")?
+            == 0
+        {
             eprintln!();
             agent.discard_if_empty();
             return Ok(());
@@ -132,7 +136,10 @@ mod tests {
         assert_eq!(parse("\n"), Action::Skip);
         assert_eq!(parse("   "), Action::Skip);
         assert_eq!(parse("fix the bug\n"), Action::Task("fix the bug".into()));
-        assert_eq!(parse("  keep  spaces  "), Action::Task("keep  spaces".into()));
+        assert_eq!(
+            parse("  keep  spaces  "),
+            Action::Task("keep  spaces".into())
+        );
         // Only the exact command exits; anything else is a task.
         assert_eq!(parse("/exit now"), Action::Task("/exit now".into()));
         assert_eq!(parse("/quit"), Action::Task("/quit".into()));
@@ -141,7 +148,10 @@ mod tests {
     #[test]
     fn reports_herdr_states() {
         assert_eq!(report(State::Idle), "\x1b]7501;state=idle:app=rhand\x07");
-        assert_eq!(report(State::Working), "\x1b]7501;state=working:app=rhand\x07");
+        assert_eq!(
+            report(State::Working),
+            "\x1b]7501;state=working:app=rhand\x07"
+        );
         assert_eq!(report(State::Done), "\x1b]7501;state=done:app=rhand\x07");
         assert_eq!(report(State::Error), "\x1b]7501;state=error:app=rhand\x07");
     }

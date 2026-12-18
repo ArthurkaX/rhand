@@ -27,8 +27,12 @@ fn tool_env(cmd: &mut Command) {
         .env("GIT_TERMINAL_PROMPT", "0");
 }
 
-const WINSIZE: nix::pty::Winsize =
-    nix::pty::Winsize { ws_row: 50, ws_col: 200, ws_xpixel: 0, ws_ypixel: 0 };
+const WINSIZE: nix::pty::Winsize = nix::pty::Winsize {
+    ws_row: 50,
+    ws_col: 200,
+    ws_xpixel: 0,
+    ws_ypixel: 0,
+};
 
 pub struct RunOutcome {
     /// Stripped and possibly truncated output.
@@ -122,9 +126,15 @@ pub fn run_in_pty(
         }
 
         let wait = if let Some(until) = drain_until {
-            until.saturating_duration_since(now).as_millis().clamp(1, 50) as u16
+            until
+                .saturating_duration_since(now)
+                .as_millis()
+                .clamp(1, 50) as u16
         } else {
-            deadline.saturating_duration_since(now).as_millis().clamp(1, 100) as u16
+            deadline
+                .saturating_duration_since(now)
+                .as_millis()
+                .clamp(1, 100) as u16
         };
 
         if eof {
@@ -176,14 +186,24 @@ pub fn run_in_pty(
         None => Some(child.wait().context("reaping bash")?),
     };
     let elapsed = start.elapsed();
-    let exit_code = status.and_then(|s| s.code()).or_else(|| status.and_then(|s| s.signal().map(|sig| 128 + sig)));
+    let exit_code = status
+        .and_then(|s| s.code())
+        .or_else(|| status.and_then(|s| s.signal().map(|sig| 128 + sig)));
 
     let raw = String::from_utf8_lossy(&out);
     let text = strip_ansi(&raw);
     let full_chars = text.chars().count();
     let (output, _cut) = truncate_middle(&text, output_limit);
 
-    Ok(RunOutcome { output, full: text, full_chars, exit_code, timed_out, cancelled: was_cancelled, elapsed })
+    Ok(RunOutcome {
+        output,
+        full: text,
+        full_chars,
+        exit_code,
+        timed_out,
+        cancelled: was_cancelled,
+        elapsed,
+    })
 }
 
 /// Kills the child's process group (and the child itself as a fallback).
@@ -230,7 +250,11 @@ pub fn spawn_detached(command: &str, cwd: &Path, log: &Path) -> Result<Detached>
         });
     }
     let child = cmd.spawn().context("spawning detached bash")?;
-    Ok(Detached { pid: child.id(), log: log.to_path_buf(), child })
+    Ok(Detached {
+        pid: child.id(),
+        log: log.to_path_buf(),
+        child,
+    })
 }
 
 fn set_nonblocking(file: &std::fs::File) -> Result<()> {
@@ -273,7 +297,15 @@ mod tests {
 
     #[test]
     fn runs_command_and_reports_exit() {
-        let out = run_in_pty("echo hello; exit 3", dir(), Duration::from_secs(10), 20_000, &never, &quiet).unwrap();
+        let out = run_in_pty(
+            "echo hello; exit 3",
+            dir(),
+            Duration::from_secs(10),
+            20_000,
+            &never,
+            &quiet,
+        )
+        .unwrap();
         assert_eq!(out.exit_code, Some(3));
         assert!(!out.timed_out);
         assert!(out.output.contains("hello"), "{}", out.output);
@@ -282,8 +314,24 @@ mod tests {
 
     #[test]
     fn shell_state_does_not_leak_between_calls() {
-        let _ = run_in_pty("X=1; cd /tmp", dir(), Duration::from_secs(5), 1000, &never, &quiet).unwrap();
-        let out = run_in_pty("echo \"X=${X-unset}\"; pwd", dir(), Duration::from_secs(5), 1000, &never, &quiet).unwrap();
+        let _ = run_in_pty(
+            "X=1; cd /tmp",
+            dir(),
+            Duration::from_secs(5),
+            1000,
+            &never,
+            &quiet,
+        )
+        .unwrap();
+        let out = run_in_pty(
+            "echo \"X=${X-unset}\"; pwd",
+            dir(),
+            Duration::from_secs(5),
+            1000,
+            &never,
+            &quiet,
+        )
+        .unwrap();
         assert!(out.output.contains("X=unset"));
         assert!(out.output.contains("/tmp"));
     }
@@ -291,7 +339,15 @@ mod tests {
     #[test]
     fn timeout_kills_sleep() {
         let start = Instant::now();
-        let out = run_in_pty("echo before; sleep 30", dir(), Duration::from_millis(400), 10_000, &never, &quiet).unwrap();
+        let out = run_in_pty(
+            "echo before; sleep 30",
+            dir(),
+            Duration::from_millis(400),
+            10_000,
+            &never,
+            &quiet,
+        )
+        .unwrap();
         assert!(out.timed_out);
         assert!(start.elapsed() < Duration::from_secs(5));
         assert!(out.output.contains("before"));
@@ -323,7 +379,15 @@ mod tests {
 
     #[test]
     fn strips_ansi_from_pty_output() {
-        let out = run_in_pty("printf '\\033[31mred\\033[0m\\r\\n'", dir(), Duration::from_secs(5), 1000, &never, &quiet).unwrap();
+        let out = run_in_pty(
+            "printf '\\033[31mred\\033[0m\\r\\n'",
+            dir(),
+            Duration::from_secs(5),
+            1000,
+            &never,
+            &quiet,
+        )
+        .unwrap();
         assert_eq!(out.output, "red\n");
     }
 
@@ -348,7 +412,15 @@ mod tests {
 
     #[test]
     fn truncates_long_output() {
-        let out = run_in_pty("seq 1 20000", dir(), Duration::from_secs(10), 200, &never, &quiet).unwrap();
+        let out = run_in_pty(
+            "seq 1 20000",
+            dir(),
+            Duration::from_secs(10),
+            200,
+            &never,
+            &quiet,
+        )
+        .unwrap();
         assert!(out.full_chars > 200);
         assert!(out.output.contains("chars cut"));
         assert!(out.output.starts_with("1\n2\n"));

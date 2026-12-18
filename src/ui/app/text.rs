@@ -48,13 +48,22 @@ pub(super) fn to_text_line(
             let w = ch.width().unwrap_or(0);
             let selected = selection.is_some_and(|range| selected_cell(index, col, w, range));
             let hit = if query_len > 0
-                && matches.iter().any(|(line, at)| {
-                    *line == index && chars >= *at && chars < *at + query_len
-                })
+                && matches
+                    .iter()
+                    .any(|(line, at)| *line == index && chars >= *at && chars < *at + query_len)
             {
-                if current == Some((index, matches.iter().find(|(line, at)| {
-                    *line == index && chars >= *at && chars < *at + query_len
-                }).map(|(_, at)| *at).unwrap_or(0))) {
+                if current
+                    == Some((
+                        index,
+                        matches
+                            .iter()
+                            .find(|(line, at)| {
+                                *line == index && chars >= *at && chars < *at + query_len
+                            })
+                            .map(|(_, at)| *at)
+                            .unwrap_or(0),
+                    ))
+                {
                     2
                 } else {
                     1
@@ -79,7 +88,10 @@ pub(super) fn to_text_line(
         }
     }
     if !run.is_empty() {
-        spans.push(TextSpan::styled(run, style_of(run_style, run_selected, run_hit)));
+        spans.push(TextSpan::styled(
+            run,
+            style_of(run_style, run_selected, run_hit),
+        ));
     }
     TextLine::from(spans)
 }
@@ -108,7 +120,15 @@ pub(super) fn find_matches(lines: &[LogLine], query: &str) -> Vec<(usize, usize)
 /// the text and not the interface.
 pub(super) fn strip_marks(text: &str) -> String {
     const MARKS: [&str; 9] = [
-        " ╰─ ", " ├─ ", " │      ", " │    ", " │  ", " │", " › ", " ! ", " ⌕ ",
+        " ╰─ ",
+        " ├─ ",
+        " │      ",
+        " │    ",
+        " │  ",
+        " │",
+        " › ",
+        " ! ",
+        " ⌕ ",
     ];
     let mut out = text;
     for mark in MARKS {
@@ -120,7 +140,12 @@ pub(super) fn strip_marks(text: &str) -> String {
     out.trim_end().to_string()
 }
 
-pub(super) fn selected_cell(index: usize, col: usize, width: usize, range: ((usize, usize), (usize, usize))) -> bool {
+pub(super) fn selected_cell(
+    index: usize,
+    col: usize,
+    width: usize,
+    range: ((usize, usize), (usize, usize)),
+) -> bool {
     let ((first, start), (last, end)) = range;
     if index < first || index > last {
         return false;

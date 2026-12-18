@@ -4,8 +4,8 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use serde_json::Value;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::bash::{self, Detached, RunOutcome};
@@ -114,7 +114,11 @@ impl Agent {
     ) -> Result<Self> {
         bash::ensure_cwd(&cwd)?;
         let system = provider::system_prompt(&cwd.display().to_string(), std::env::consts::OS);
-        let schema = format!("{}{}", provider::tool_description(), provider::tool_parameters());
+        let schema = format!(
+            "{}{}",
+            provider::tool_description(),
+            provider::tool_parameters()
+        );
         let size = est_tokens(&system) + est_tokens(&schema);
         sink.emit(Event::Startup {
             tokens: size,
@@ -201,7 +205,11 @@ impl Agent {
                 let text = reply.text();
                 bail!(
                     "model refused to continue{}",
-                    if text.is_empty() { String::new() } else { format!(": {text}") }
+                    if text.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {text}")
+                    }
                 );
             }
             self.total.plus(reply.usage);
@@ -219,7 +227,10 @@ impl Agent {
                 })
                 .collect();
 
-            self.history.push(Msg { role: Role::Assistant, blocks: reply.blocks.clone() });
+            self.history.push(Msg {
+                role: Role::Assistant,
+                blocks: reply.blocks.clone(),
+            });
             self.last_context = reply.usage.context();
             self.measured_at = self.history.len();
             self.persist();
@@ -261,7 +272,10 @@ impl Agent {
             }
             // Append-only: the meter is added to the same message, never rewritten.
             results.push(Block::Text(meter_line));
-            self.history.push(Msg { role: Role::User, blocks: results });
+            self.history.push(Msg {
+                role: Role::User,
+                blocks: results,
+            });
             self.persist();
             self.emit(Event::Meter(meter));
         }
@@ -275,22 +289,28 @@ impl Agent {
         let sink = Arc::clone(&self.sink);
         let provider: &dyn Provider = &*self.provider;
         let result = provider
-            .complete(&self.system, &self.history, tools, &mut |event: Progress<'_>| {
-                let mut sink = match sink.lock() {
-                    Ok(sink) => sink,
-                    Err(poisoned) => poisoned.into_inner(),
-                };
-                match event {
-                    Progress::Text(text) => {
-                        printed = true;
-                        sink.emit(Event::Text(text.to_string()));
+            .complete(
+                &self.system,
+                &self.history,
+                tools,
+                &mut |event: Progress<'_>| {
+                    let mut sink = match sink.lock() {
+                        Ok(sink) => sink,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                    match event {
+                        Progress::Text(text) => {
+                            printed = true;
+                            sink.emit(Event::Text(text.to_string()));
+                        }
+                        Progress::Notice(notice) => sink.emit(Event::Notice(notice.to_string())),
+                        Progress::Retry { seconds, text } => sink.emit(Event::Retry {
+                            seconds,
+                            text: text.to_string(),
+                        }),
                     }
-                    Progress::Notice(notice) => sink.emit(Event::Notice(notice.to_string())),
-                    Progress::Retry { seconds, text } => {
-                        sink.emit(Event::Retry { seconds, text: text.to_string() })
-                    }
-                }
-            })
+                },
+            )
             .await;
         if printed {
             self.emit(Event::TextEnd);
@@ -315,7 +335,10 @@ impl Agent {
 
         if prune_only {
             let report = self.forget(&forget, note.as_deref());
-            self.emit(Event::Prune { n, report: report.clone() });
+            self.emit(Event::Prune {
+                n,
+                report: report.clone(),
+            });
             return Block::ToolResult {
                 id: id.to_string(),
                 n,
@@ -325,9 +348,7 @@ impl Agent {
         }
 
         let (mut block, mut result) = self.run_command(id, n, parsed).await;
-        if pruning
-            && let Block::ToolResult { content, .. } = &mut block
-        {
+        if pruning && let Block::ToolResult { content, .. } = &mut block {
             let report = self.forget(&forget, note.as_deref());
             content.push_str(&format!("\n{report}"));
             if let Some(tool) = &mut result {
@@ -355,10 +376,20 @@ impl Agent {
             error: Some(message),
             forget: None,
         }));
-        Block::ToolResult { id: id.to_string(), n, content: head, is_error: true }
+        Block::ToolResult {
+            id: id.to_string(),
+            n,
+            content: head,
+            is_error: true,
+        }
     }
 
-    async fn run_command(&mut self, id: &str, n: u32, parsed: BashInput) -> (Block, Option<ToolResult>) {
+    async fn run_command(
+        &mut self,
+        id: &str,
+        n: u32,
+        parsed: BashInput,
+    ) -> (Block, Option<ToolResult>) {
         if parsed.detach.unwrap_or(false) {
             self.emit(Event::ToolStart {
                 n,
@@ -369,9 +400,10 @@ impl Agent {
             let log = self.session.job_log(job_id);
             let command = parsed.command.clone();
             let cwd = self.cwd.clone();
-            let spawned = tokio::task::spawn_blocking(move || bash::spawn_detached(&command, &cwd, &log))
-                .await
-                .context("join error");
+            let spawned =
+                tokio::task::spawn_blocking(move || bash::spawn_detached(&command, &cwd, &log))
+                    .await
+                    .context("join error");
             let det = match spawned {
                 Ok(Ok(d)) => d,
                 Ok(Err(e)) => {
@@ -392,8 +424,20 @@ impl Agent {
                 det.pid,
                 det.log.display()
             );
-            self.jobs.push(Job { id: job_id, det, finished: None });
-            return (Block::ToolResult { id: id.to_string(), n, content, is_error: false }, None);
+            self.jobs.push(Job {
+                id: job_id,
+                det,
+                finished: None,
+            });
+            return (
+                Block::ToolResult {
+                    id: id.to_string(),
+                    n,
+                    content,
+                    is_error: false,
+                },
+                None,
+            );
         }
 
         self.emit(Event::ToolStart {
@@ -417,10 +461,20 @@ impl Agent {
             let cancelled = || cancel.load(Ordering::SeqCst);
             let on_output = |text: &str| {
                 if let Ok(mut sink) = live.lock() {
-                    sink.emit(Event::ToolOutput { n, output: text.to_string() });
+                    sink.emit(Event::ToolOutput {
+                        n,
+                        output: text.to_string(),
+                    });
                 }
             };
-            bash::run_in_pty(&command, &cwd, Duration::from_secs(timeout), limit, &cancelled, &on_output)
+            bash::run_in_pty(
+                &command,
+                &cwd,
+                Duration::from_secs(timeout),
+                limit,
+                &cancelled,
+                &on_output,
+            )
         })
         .await
         {
@@ -472,7 +526,15 @@ impl Agent {
             error: None,
             forget: None,
         };
-        (Block::ToolResult { id: id.to_string(), n, content, is_error: false }, Some(tool))
+        (
+            Block::ToolResult {
+                id: id.to_string(),
+                n,
+                content,
+                is_error: false,
+            },
+            Some(tool),
+        )
     }
 
     /// Replaces the contents of the given results and drops every thinking block
@@ -499,7 +561,11 @@ impl Agent {
         if !replaced.is_empty() {
             self.drop_thinking();
         }
-        let missing: Vec<u32> = ids.iter().filter(|n| !replaced.contains(n)).copied().collect();
+        let missing: Vec<u32> = ids
+            .iter()
+            .filter(|n| !replaced.contains(n))
+            .copied()
+            .collect();
         let mut report = if replaced.is_empty() {
             // A note without ids has no result to land in; keep it as this call's result.
             match note {
@@ -565,20 +631,28 @@ impl Agent {
             let sink = Arc::clone(&self.sink);
             match self
                 .provider
-                .complete(&self.system, &probe, ToolChoice::None, &mut |event: Progress<'_>| {
-                    let mut sink = match sink.lock() {
-                        Ok(sink) => sink,
-                        Err(poisoned) => poisoned.into_inner(),
-                    };
-                    // Compaction shows no text, but retries must still be reported.
-                    match event {
-                        Progress::Notice(notice) => sink.emit(Event::Notice(notice.to_string())),
-                        Progress::Retry { seconds, text } => {
-                            sink.emit(Event::Retry { seconds, text: text.to_string() })
+                .complete(
+                    &self.system,
+                    &probe,
+                    ToolChoice::None,
+                    &mut |event: Progress<'_>| {
+                        let mut sink = match sink.lock() {
+                            Ok(sink) => sink,
+                            Err(poisoned) => poisoned.into_inner(),
+                        };
+                        // Compaction shows no text, but retries must still be reported.
+                        match event {
+                            Progress::Notice(notice) => {
+                                sink.emit(Event::Notice(notice.to_string()))
+                            }
+                            Progress::Retry { seconds, text } => sink.emit(Event::Retry {
+                                seconds,
+                                text: text.to_string(),
+                            }),
+                            Progress::Text(_) => {}
                         }
-                        Progress::Text(_) => {}
-                    }
-                })
+                    },
+                )
                 .await
             {
                 Ok(reply) => {
@@ -683,7 +757,10 @@ impl Agent {
                 is_error: true,
             })
             .collect();
-        self.history.push(Msg { role: Role::User, blocks });
+        self.history.push(Msg {
+            role: Role::User,
+            blocks,
+        });
         self.persist();
     }
 
@@ -796,7 +873,9 @@ impl Agent {
             return;
         }
         if let Err(e) = snaps.checkpoint(&snapshot_label(task)) {
-            self.emit(Event::Notice(format!("/diff and /undo: snapshot failed: {e:#}")));
+            self.emit(Event::Notice(format!(
+                "/diff and /undo: snapshot failed: {e:#}"
+            )));
         }
     }
 
@@ -865,12 +944,20 @@ impl Agent {
         if at >= self.history.len() {
             bail!("there is no message to rewind to");
         }
-        let text = self.checkpoints().into_iter().find(|(index, _)| *index == at).map(|(_, text)| text);
+        let text = self
+            .checkpoints()
+            .into_iter()
+            .find(|(index, _)| *index == at)
+            .map(|(_, text)| text);
         let Some(text) = text else {
             bail!("the message at {at} is not one you sent");
         };
         self.history.truncate(at);
-        self.turns_done = self.history.iter().filter(|m| m.role == Role::Assistant).count() as u32;
+        self.turns_done = self
+            .history
+            .iter()
+            .filter(|m| m.role == Role::Assistant)
+            .count() as u32;
         self.last_context = 0;
         self.measured_at = self.history.len();
         self.calls = max_call(&self.history);
@@ -886,10 +973,13 @@ impl Agent {
         let history = session::load_transcript(dir)?;
         if meta.cwd.is_dir() && meta.cwd != self.cwd {
             self.cwd = meta.cwd.clone();
-            self.system = provider::system_prompt(&self.cwd.display().to_string(), std::env::consts::OS);
+            self.system =
+                provider::system_prompt(&self.cwd.display().to_string(), std::env::consts::OS);
             self.emit(Event::Notice(format!("working in {}", self.cwd.display())));
         }
-        self.session = Session { dir: dir.to_path_buf() };
+        self.session = Session {
+            dir: dir.to_path_buf(),
+        };
         self.turns_done = meta.turns;
         self.last_context = meta.context;
         self.measured_at = history.len();
@@ -941,7 +1031,11 @@ pub struct Snapshot {
 
 /// The one-line start of a task used as a checkpoint label.
 fn snapshot_label(task: &str) -> String {
-    let first = task.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or("");
+    let first = task
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
     if first.chars().count() > 80 {
         let mut out: String = first.chars().take(79).collect();
         out.push('…');
@@ -957,7 +1051,8 @@ fn strip_thinking(history: Vec<Msg>) -> (Vec<Msg>, usize) {
     let mut out = Vec::with_capacity(history.len());
     for mut msg in history {
         let before = msg.blocks.len();
-        msg.blocks.retain(|block| !matches!(block, Block::Thinking(_)));
+        msg.blocks
+            .retain(|block| !matches!(block, Block::Thinking(_)));
         dropped += before - msg.blocks.len();
         if !msg.blocks.is_empty() {
             out.push(msg);
@@ -968,11 +1063,15 @@ fn strip_thinking(history: Vec<Msg>) -> (Vec<Msg>, usize) {
 
 /// Models offered for Anthropic when `/model` has no service list.
 fn anthropic_models(current: &str) -> Vec<String> {
-    let mut models: Vec<String> =
-        ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2"]
-            .into_iter()
-            .map(str::to_string)
-            .collect();
+    let mut models: Vec<String> = [
+        "claude-opus-5-5",
+        "claude-sonnet-5-5",
+        "claude-haiku-5-5",
+        "claude-fable-5-2",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
     if !current.is_empty() && !models.iter().any(|model| model == current) {
         models.insert(0, current.to_string());
     }
@@ -1059,13 +1158,17 @@ mod tests {
 
     fn agent() -> Agent {
         #[allow(deprecated)]
-        rustls::crypto::ring::default_provider().install_default().ok();
+        rustls::crypto::ring::default_provider()
+            .install_default()
+            .ok();
         let cfg = crate::config::test_config();
         Agent {
             provider: providers::build(&cfg, reqwest::Client::new()),
             client: reqwest::Client::new(),
             cfg,
-            session: Session { dir: std::env::temp_dir() },
+            session: Session {
+                dir: std::env::temp_dir(),
+            },
             meta: Meta::fresh("test".into(), std::env::temp_dir().as_path(), "test-model"),
             turns_done: 0,
             system: String::new(),
@@ -1088,22 +1191,33 @@ mod tests {
     fn temp_agent(name: &str) -> (Agent, PathBuf) {
         static COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-        let root = home.join("Scratch/rhand/tmp/agent-tests").join(format!("{}-{n}-{name}", std::process::id()));
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let root = home
+            .join("Scratch/rhand/tmp/agent-tests")
+            .join(format!("{}-{n}-{name}", std::process::id()));
         let session_dir = root.join("session");
         let work = root.join("work");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&session_dir).unwrap();
         std::fs::create_dir_all(&work).unwrap();
         let mut a = agent();
-        a.session = Session { dir: session_dir.clone() };
+        a.session = Session {
+            dir: session_dir.clone(),
+        };
         a.meta = Meta::fresh("test".into(), &work, &a.cfg.model);
         a.cwd = work;
         (a, root)
     }
 
     fn result(n: u32, content: &str) -> Block {
-        Block::ToolResult { id: format!("tu_{n}"), n, content: content.into(), is_error: false }
+        Block::ToolResult {
+            id: format!("tu_{n}"),
+            n,
+            content: content.into(),
+            is_error: false,
+        }
     }
 
     fn content_of(a: &Agent, n: u32) -> Option<String> {
@@ -1124,10 +1238,19 @@ mod tests {
         let mut a = agent();
         a.history.push(Msg {
             role: Role::Assistant,
-            blocks: vec![Block::Thinking(serde_json::json!({"type": "thinking"})), Block::Text("ok".into())],
+            blocks: vec![
+                Block::Thinking(serde_json::json!({"type": "thinking"})),
+                Block::Text("ok".into()),
+            ],
         });
-        a.history.push(Msg { role: Role::User, blocks: vec![result(1, "one"), result(2, "two")] });
-        a.history.push(Msg { role: Role::User, blocks: vec![result(3, "three")] });
+        a.history.push(Msg {
+            role: Role::User,
+            blocks: vec![result(1, "one"), result(2, "two")],
+        });
+        a.history.push(Msg {
+            role: Role::User,
+            blocks: vec![result(3, "three")],
+        });
 
         let report = a.forget(&[1, 3], None);
         assert!(report.contains("#1") && report.contains("#3"), "{report}");
@@ -1136,7 +1259,9 @@ mod tests {
         assert_eq!(content_of(&a, 3).as_deref(), Some("[#3 forgotten]"));
         // Every thinking block is gone after a prune.
         assert!(
-            a.history.iter().all(|m| m.blocks.iter().all(|b| !matches!(b, Block::Thinking(_)))),
+            a.history
+                .iter()
+                .all(|m| m.blocks.iter().all(|b| !matches!(b, Block::Thinking(_)))),
             "thinking blocks must be dropped"
         );
     }
@@ -1144,7 +1269,10 @@ mod tests {
     #[test]
     fn note_goes_into_the_first_forgotten_result() {
         let mut a = agent();
-        a.history.push(Msg { role: Role::User, blocks: vec![result(1, "one"), result(2, "two")] });
+        a.history.push(Msg {
+            role: Role::User,
+            blocks: vec![result(1, "one"), result(2, "two")],
+        });
         a.forget(&[1, 2], Some("kept: builds pass"));
         assert_eq!(content_of(&a, 1).as_deref(), Some("kept: builds pass"));
         assert_eq!(content_of(&a, 2).as_deref(), Some("[#2 forgotten]"));
@@ -1167,7 +1295,10 @@ mod tests {
                 ],
             },
         );
-        a.history.push(Msg { role: Role::User, blocks: vec![result(1, "one")] });
+        a.history.push(Msg {
+            role: Role::User,
+            blocks: vec![result(1, "one")],
+        });
         a
     }
 
@@ -1189,7 +1320,14 @@ mod tests {
         let last = a.history.last().unwrap();
         assert_eq!(last.role, Role::User);
         match &last.blocks[..] {
-            [Block::ToolResult { id, content, is_error, .. }] => {
+            [
+                Block::ToolResult {
+                    id,
+                    content,
+                    is_error,
+                    ..
+                },
+            ] => {
                 assert_eq!(id, "tu_1");
                 assert!(content.contains("interrupted"), "{content}");
                 assert!(is_error);
@@ -1201,7 +1339,10 @@ mod tests {
     #[test]
     fn interrupt_leaves_history_alone_without_tool_use() {
         let mut a = agent();
-        a.history.push(Msg { role: Role::Assistant, blocks: vec![Block::Text("hi".into())] });
+        a.history.push(Msg {
+            role: Role::Assistant,
+            blocks: vec![Block::Text("hi".into())],
+        });
         a.interrupt_turn();
         assert_eq!(a.history.len(), 1);
 
@@ -1210,7 +1351,10 @@ mod tests {
         assert!(empty.history.is_empty());
 
         let mut results = agent();
-        results.history.push(Msg { role: Role::User, blocks: vec![result(1, "one")] });
+        results.history.push(Msg {
+            role: Role::User,
+            blocks: vec![result(1, "one")],
+        });
         results.interrupt_turn();
         assert_eq!(results.history.len(), 1);
     }
@@ -1232,7 +1376,10 @@ mod tests {
     #[test]
     fn note_without_ids_is_kept_in_the_result() {
         let mut a = agent();
-        a.history.push(Msg { role: Role::User, blocks: vec![result(1, "one")] });
+        a.history.push(Msg {
+            role: Role::User,
+            blocks: vec![result(1, "one")],
+        });
         let report = a.forget(&[], Some("remember: build passes"));
         assert_eq!(report, "note: remember: build passes");
         assert_eq!(content_of(&a, 1).as_deref(), Some("one"));
@@ -1241,7 +1388,10 @@ mod tests {
     #[test]
     fn reports_unknown_ids() {
         let mut a = agent();
-        a.history.push(Msg { role: Role::User, blocks: vec![result(1, "one")] });
+        a.history.push(Msg {
+            role: Role::User,
+            blocks: vec![result(1, "one")],
+        });
         let report = a.forget(&[1, 7], None);
         assert!(report.contains("forgot #1"));
         assert!(report.contains("unknown: #7"));
@@ -1252,7 +1402,12 @@ mod tests {
         let mut a = agent();
         a.history.push(Msg {
             role: Role::User,
-            blocks: vec![result(1, "1"), result(2, "2"), result(3, "3"), result(4, "4")],
+            blocks: vec![
+                result(1, "1"),
+                result(2, "2"),
+                result(3, "3"),
+                result(4, "4"),
+            ],
         });
         a.forget_older_half();
         assert_eq!(content_of(&a, 1).as_deref(), Some("[#1 forgotten]"));
@@ -1278,11 +1433,17 @@ mod tests {
             "Anthropic returned 400 Bad Request: invalid `signature` in `thinking` block"
         );
         assert!(is_thinking_error(&thinking));
-        assert!(!is_thinking_error(&anyhow::anyhow!("Anthropic returned 500: oops")));
+        assert!(!is_thinking_error(&anyhow::anyhow!(
+            "Anthropic returned 500: oops"
+        )));
 
-        let length = anyhow::anyhow!("OpenAI returned 400: This model's maximum context length is 8192 tokens");
+        let length = anyhow::anyhow!(
+            "OpenAI returned 400: This model's maximum context length is 8192 tokens"
+        );
         assert!(is_length_error(&length));
-        assert!(is_length_error(&anyhow::anyhow!("Anthropic returned 400: prompt is too long")));
+        assert!(is_length_error(&anyhow::anyhow!(
+            "Anthropic returned 400: prompt is too long"
+        )));
         assert!(!is_length_error(&anyhow::anyhow!("connection reset")));
     }
 
@@ -1314,9 +1475,15 @@ mod tests {
         a.session.dir = dir;
         a.history = vec![
             Msg::user_text("first"),
-            Msg { role: Role::Assistant, blocks: vec![Block::Text("one".into())] },
+            Msg {
+                role: Role::Assistant,
+                blocks: vec![Block::Text("one".into())],
+            },
             Msg::user_text("second"),
-            Msg { role: Role::Assistant, blocks: vec![Block::Text("two".into())] },
+            Msg {
+                role: Role::Assistant,
+                blocks: vec![Block::Text("two".into())],
+            },
             Msg::user_text("[meter] context 1/2"),
         ];
         let turns = a.checkpoints();
@@ -1380,13 +1547,16 @@ mod tests {
 
     #[test]
     fn parses_forget_and_note_input() {
-        let parsed: BashInput =
-            serde_json::from_value(serde_json::json!({"forget": [1, 2], "note": "n", "command": ""})).unwrap();
+        let parsed: BashInput = serde_json::from_value(
+            serde_json::json!({"forget": [1, 2], "note": "n", "command": ""}),
+        )
+        .unwrap();
         assert_eq!(parsed.forget, vec![1, 2]);
         assert_eq!(parsed.note.as_deref(), Some("n"));
         assert!(parsed.command.is_empty());
 
-        let parsed: BashInput = serde_json::from_value(serde_json::json!({"command": "ls"})).unwrap();
+        let parsed: BashInput =
+            serde_json::from_value(serde_json::json!({"command": "ls"})).unwrap();
         assert!(parsed.forget.is_empty());
         assert!(parsed.note.is_none());
     }
@@ -1410,12 +1580,21 @@ mod tests {
                     Block::Text("done".into()),
                 ],
             },
-            Msg { role: Role::Assistant, blocks: vec![Block::Thinking(serde_json::json!({"type": "thinking", "thinking": "only"}))] },
+            Msg {
+                role: Role::Assistant,
+                blocks: vec![Block::Thinking(
+                    serde_json::json!({"type": "thinking", "thinking": "only"}),
+                )],
+            },
         ];
         let (cleaned, dropped) = strip_thinking(history);
         assert_eq!(dropped, 2);
         assert_eq!(cleaned.len(), 2);
-        assert!(cleaned.iter().all(|m| !m.blocks.iter().any(|b| matches!(b, Block::Thinking(_)))));
+        assert!(
+            cleaned
+                .iter()
+                .all(|m| !m.blocks.iter().any(|b| matches!(b, Block::Thinking(_))))
+        );
     }
 
     #[test]
@@ -1429,7 +1608,10 @@ mod tests {
 
     #[test]
     fn effort_text_lists_levels_readably() {
-        assert_eq!(efforts_text(&["low", "medium", "high"]), "low, medium or high");
+        assert_eq!(
+            efforts_text(&["low", "medium", "high"]),
+            "low, medium or high"
+        );
         assert_eq!(efforts_text(&["high"]), "high");
     }
 
@@ -1446,7 +1628,10 @@ mod tests {
         a.set_model("claude-sonnet-5-5").unwrap();
         assert_eq!(a.cfg.model, "claude-sonnet-5-5");
         assert_eq!(a.meta.model, "claude-sonnet-5-5");
-        assert_eq!(session::load_meta(&a.session.dir).unwrap().model, "claude-sonnet-5-5");
+        assert_eq!(
+            session::load_meta(&a.session.dir).unwrap().model,
+            "claude-sonnet-5-5"
+        );
         assert!(a.set_model("  ").is_err());
 
         a.set_effort(Some("low")).unwrap();
@@ -1475,12 +1660,23 @@ mod tests {
         let (before, after, dropped) = a.apply_transcript(edited);
         assert_eq!((before, after, dropped), (1, 2, 1));
         assert_eq!(a.history.len(), 2);
-        assert!(a.history.iter().all(|m| m.blocks.iter().all(|b| !matches!(b, Block::Thinking(_)))));
-        assert!(a.notes.iter().any(|note| note.contains("edited transcript.json")));
+        assert!(
+            a.history
+                .iter()
+                .all(|m| m.blocks.iter().all(|b| !matches!(b, Block::Thinking(_))))
+        );
+        assert!(
+            a.notes
+                .iter()
+                .any(|note| note.contains("edited transcript.json"))
+        );
         let saved = session::load_transcript(&a.session.dir).unwrap();
         assert_eq!(saved.len(), 2);
-        assert!(saved.iter().all(|m| m.blocks.iter().all(|b| !matches!(b, Block::Thinking(_)))));
+        assert!(
+            saved
+                .iter()
+                .all(|m| m.blocks.iter().all(|b| !matches!(b, Block::Thinking(_))))
+        );
         let _ = std::fs::remove_dir_all(root);
     }
-
 }

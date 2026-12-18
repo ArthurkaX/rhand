@@ -98,11 +98,10 @@ impl Args {
                 }
                 Short('p') | Long("provider") => {
                     let v = parser.value()?;
-                    args.provider = Some(
-                        v.to_str()
-                            .and_then(|s| s.parse().ok())
-                            .with_context(|| format!("unknown provider: {}", v.to_string_lossy()))?,
-                    );
+                    args.provider =
+                        Some(v.to_str().and_then(|s| s.parse().ok()).with_context(|| {
+                            format!("unknown provider: {}", v.to_string_lossy())
+                        })?);
                 }
                 Short('m') | Long("model") => args.model = Some(parser.value()?.string()?),
                 Value(v) => args.task.push(v.string()?),
@@ -129,7 +128,9 @@ async fn real_main() -> Result<()> {
     // reqwest is built with rustls-no-provider: install the ring provider before any
     // client exists. ring is chosen over aws-lc-rs on purpose (see Cargo.toml).
     #[allow(deprecated)]
-    rustls::crypto::ring::default_provider().install_default().ok();
+    rustls::crypto::ring::default_provider()
+        .install_default()
+        .ok();
 
     let cfg = config::load(args.config.clone(), args.provider, args.model.clone())?;
     if cfg.api_key.is_empty() {
@@ -143,7 +144,12 @@ async fn real_main() -> Result<()> {
     }
 
     let cwd = std::env::current_dir().context("current directory")?;
-    let info = (cfg.model.clone(), cfg.effort.clone(), cfg.context_window, cfg.theme.clone());
+    let info = (
+        cfg.model.clone(),
+        cfg.effort.clone(),
+        cfg.context_window,
+        cfg.theme.clone(),
+    );
     let host = reqwest::Url::parse(&cfg.base_url)
         .ok()
         .and_then(|url| url.host_str().map(str::to_string))
@@ -173,8 +179,17 @@ async fn real_main() -> Result<()> {
         Some(entry) => {
             let history = session::load_transcript(&entry.dir)?;
             // A resumed session takes the agent to the folder it was made in.
-            let cwd = if entry.meta.cwd.is_dir() { entry.meta.cwd.clone() } else { cwd };
-            (session::Session { dir: entry.dir }, entry.meta, history, cwd)
+            let cwd = if entry.meta.cwd.is_dir() {
+                entry.meta.cwd.clone()
+            } else {
+                cwd
+            };
+            (
+                session::Session { dir: entry.dir },
+                entry.meta,
+                history,
+                cwd,
+            )
         }
         None => {
             let (session, meta) = session::Session::create(&cwd, &cfg.model)?;
@@ -283,7 +298,10 @@ mod tests {
         assert!(run(&["-c"]).continue_last);
         assert!(run(&["--continue"]).continue_last);
         assert_eq!(run(&["-r"]).resume, Some(None));
-        assert_eq!(run(&["-r", "20260101-1000"]).resume, Some(Some("20260101-1000".into())));
+        assert_eq!(
+            run(&["-r", "20260101-1000"]).resume,
+            Some(Some("20260101-1000".into()))
+        );
         assert_eq!(run(&["--resume", "abc"]).resume, Some(Some("abc".into())));
     }
 

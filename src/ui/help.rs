@@ -30,10 +30,16 @@ pub const GROUPS: &[(&str, &[(&str, &str)])] = &[
     (
         "Conversation",
         &[
-            ("/diff", "file changes since your last message (/diff all, /diff PATH)"),
+            (
+                "/diff",
+                "file changes since your last message (/diff all, /diff PATH)",
+            ),
             ("/undo", "put the files back before your last message"),
             ("/copy", "copy the reply (/copy 2, /copy code)"),
-            ("/fork", "copy this session and continue there (also /branch)"),
+            (
+                "/fork",
+                "copy this session and continue there (also /branch)",
+            ),
             ("/context", "edit the model's transcript in $EDITOR"),
             ("/thinking", "reasoning summaries: titles, full or off"),
         ],
@@ -43,7 +49,10 @@ pub const GROUPS: &[(&str, &[(&str, &str)])] = &[
         &[
             ("/clear", "start a fresh session (also /new)"),
             ("/new", "start a fresh session"),
-            ("/resume", "pick an earlier session (ctrl+a every folder; ctrl+r rename; ctrl+d delete)"),
+            (
+                "/resume",
+                "pick an earlier session (ctrl+a every folder; ctrl+r rename; ctrl+d delete)",
+            ),
             ("/rename", "title this session"),
             ("/status", "model, context and session"),
             ("/quit", "leave rh (also /exit and Ctrl-D)"),
@@ -59,7 +68,10 @@ pub const GROUPS: &[(&str, &[(&str, &str)])] = &[
     (
         "Setup",
         &[
-            ("/mouse", "turn mouse capture off (the terminal selects) or on"),
+            (
+                "/mouse",
+                "turn mouse capture off (the terminal selects) or on",
+            ),
             ("/help", "commands and keys"),
         ],
     ),
@@ -98,8 +110,18 @@ pub fn full(width: usize) -> Vec<LogLine> {
 /// Just the key grid, as `?` shows it.
 pub fn keys(width: usize) -> Vec<LogLine> {
     let width = width.max(24);
-    let key_w = SHORTCUTS.iter().map(|(key, _)| line::width(key)).max().unwrap_or(0) + 1;
-    let raw_what_w = SHORTCUTS.iter().map(|(_, what)| line::width(what)).max().unwrap_or(0) + 1;
+    let key_w = SHORTCUTS
+        .iter()
+        .map(|(key, _)| line::width(key))
+        .max()
+        .unwrap_or(0)
+        + 1;
+    let raw_what_w = SHORTCUTS
+        .iter()
+        .map(|(_, what)| line::width(what))
+        .max()
+        .unwrap_or(0)
+        + 1;
     let columns = ((width.saturating_sub(1)) / (2 + key_w + raw_what_w)).clamp(1, 3);
     let what_w = raw_what_w
         .min((width.saturating_sub(1)) / columns - 2 - key_w)
@@ -111,10 +133,7 @@ pub fn keys(width: usize) -> Vec<LogLine> {
         for c in 0..columns {
             let i = c * rows + r;
             if let Some((key, what)) = SHORTCUTS.get(i) {
-                spans.push(Span::new(
-                    format!("  {key:<key_w$}"),
-                    line::accent_plain(),
-                ));
+                spans.push(Span::new(format!("  {key:<key_w$}"), line::accent_plain()));
                 let text = format!("{:<what_w$}", line::cut(what, what_w.saturating_sub(1)));
                 spans.push(Span::new(text, line::dim()));
             }
@@ -134,12 +153,18 @@ mod tests {
 
     #[test]
     fn every_key_and_command_is_described() {
-        assert!(SHORTCUTS.iter().all(|(key, what)| !key.is_empty() && !what.is_empty()));
+        assert!(
+            SHORTCUTS
+                .iter()
+                .all(|(key, what)| !key.is_empty() && !what.is_empty())
+        );
         for (name, _) in crate::ui::input::COMMANDS {
             if name == "/exit" {
                 continue; // an alias of /quit, named in its description
             }
-            let found = GROUPS.iter().any(|(_, commands)| commands.iter().any(|(cmd, _)| *cmd == name));
+            let found = GROUPS
+                .iter()
+                .any(|(_, commands)| commands.iter().any(|(cmd, _)| *cmd == name));
             assert!(found, "the help does not describe {name}");
         }
     }
@@ -162,7 +187,13 @@ mod tests {
         assert!(sheet.contains("ctrl+r"), "{sheet}");
         assert!(!sheet.contains("/diff"), "{sheet}");
         let whole = plain(&full(80)).join("\n");
-        assert!(whole.contains("Conversation") && whole.contains("/diff"), "{whole}");
-        assert!(whole.contains("Keys") && whole.contains("ctrl+r"), "{whole}");
+        assert!(
+            whole.contains("Conversation") && whole.contains("/diff"),
+            "{whole}"
+        );
+        assert!(
+            whole.contains("Keys") && whole.contains("ctrl+r"),
+            "{whole}"
+        );
     }
 }

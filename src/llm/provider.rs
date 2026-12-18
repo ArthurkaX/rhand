@@ -73,7 +73,10 @@ pub enum Progress<'a> {
     Text(&'a str),
     Notice(&'a str),
     /// Waiting before a retry: how long and what happened.
-    Retry { seconds: u64, text: &'a str },
+    Retry {
+        seconds: u64,
+        text: &'a str,
+    },
 }
 
 /// Whether the model may call tools on this request.
@@ -195,11 +198,18 @@ pub async fn send_with_retries(
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.trim().parse::<u64>().ok());
         let text = resp.text().await.unwrap_or_default();
-        let retryable = status.as_u16() == 429 || status.is_server_error() || status.as_u16() == 529;
+        let retryable =
+            status.as_u16() == 429 || status.is_server_error() || status.as_u16() == 529;
         if retryable && attempt < 5 {
             let backoff = Duration::from_secs(retry_after.unwrap_or(2u64.pow(attempt)).min(60));
-            let text = format!("{label}: {status}, retry {attempt}/5 in {}s", backoff.as_secs());
-            progress(Progress::Retry { seconds: backoff.as_secs(), text: &text });
+            let text = format!(
+                "{label}: {status}, retry {attempt}/5 in {}s",
+                backoff.as_secs()
+            );
+            progress(Progress::Retry {
+                seconds: backoff.as_secs(),
+                text: &text,
+            });
             tokio::time::sleep(backoff).await;
             continue;
         }
@@ -214,9 +224,22 @@ mod tests {
 
     #[test]
     fn usage_overwrites_only_present_fields() {
-        let mut u = Usage { input: 10, output: 5, cache_read: 3, cache_write: 2 };
-        u.add(Usage { input: 0, output: 9, cache_read: 0, cache_write: 1 });
-        assert_eq!((u.input, u.output, u.cache_read, u.cache_write), (10, 9, 3, 1));
+        let mut u = Usage {
+            input: 10,
+            output: 5,
+            cache_read: 3,
+            cache_write: 2,
+        };
+        u.add(Usage {
+            input: 0,
+            output: 9,
+            cache_read: 0,
+            cache_write: 1,
+        });
+        assert_eq!(
+            (u.input, u.output, u.cache_read, u.cache_write),
+            (10, 9, 3, 1)
+        );
     }
 
     #[test]
@@ -236,7 +259,10 @@ mod tests {
         custom.insert("x-test", HeaderValue::from_static("configured"));
         custom.insert("x-extra", HeaderValue::from_static("two"));
         apply_custom_headers(&mut headers, &custom);
-        assert_eq!(headers.get("x-test").unwrap().to_str().unwrap(), "configured");
+        assert_eq!(
+            headers.get("x-test").unwrap().to_str().unwrap(),
+            "configured"
+        );
         assert_eq!(headers.get("x-extra").unwrap().to_str().unwrap(), "two");
     }
 

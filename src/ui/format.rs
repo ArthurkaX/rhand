@@ -131,7 +131,11 @@ pub(super) fn tool_result(content: &str, n: u32, is_error: bool) -> ToolResult {
             break;
         }
     }
-    let output = if lines.len() > 1 { lines[1..].join("\n") } else { String::new() };
+    let output = if lines.len() > 1 {
+        lines[1..].join("\n")
+    } else {
+        String::new()
+    };
     let rest = head.strip_prefix(&format!("#{n} ")).unwrap_or(&head);
     let error = (is_error
         || rest.contains("failed to run")
@@ -140,7 +144,12 @@ pub(super) fn tool_result(content: &str, n: u32, is_error: bool) -> ToolResult {
         || rest.contains("detach failed"))
     .then(|| rest.to_string());
     let (exit, timeout_word) = match rest.strip_prefix("exit=") {
-        Some(code) => (code.split_whitespace().next().and_then(|c| c.parse::<i32>().ok()), false),
+        Some(code) => (
+            code.split_whitespace()
+                .next()
+                .and_then(|c| c.parse::<i32>().ok()),
+            false,
+        ),
         None => (None, rest.starts_with("timeout")),
     };
     let elapsed = head
@@ -241,8 +250,6 @@ pub(super) fn code_blocks(text: &str) -> Vec<(String, String)> {
     blocks
 }
 
-
-
 #[cfg(test)]
 mod tests {
     use super::{duration, short_path};
@@ -277,7 +284,11 @@ mod tests {
 
     #[test]
     fn parses_stored_tool_results() {
-        let result = tool_result("#2 exit=1 0.5s\nboom\nfull output: /tmp/x\n[killed by the user]\nforgot #1", 2, false);
+        let result = tool_result(
+            "#2 exit=1 0.5s\nboom\nfull output: /tmp/x\n[killed by the user]\nforgot #1",
+            2,
+            false,
+        );
         assert_eq!(result.exit, Some(1));
         assert_eq!(result.elapsed, Duration::from_millis(500));
         assert_eq!(result.output, "boom");
@@ -286,14 +297,22 @@ mod tests {
         assert_eq!(result.forget.as_deref(), Some("forgot #1"));
         assert!(result.error.is_none());
 
-        let timed = tool_result("#3 timeout 5.0s\nslow\n[killed by timeout after 5s]", 3, false);
+        let timed = tool_result(
+            "#3 timeout 5.0s\nslow\n[killed by timeout after 5s]",
+            3,
+            false,
+        );
         assert!(timed.timed_out);
         assert_eq!(timed.exit, None);
 
         let bad = tool_result("#4 failed to run: no pty", 4, true);
         assert_eq!(bad.error.as_deref(), Some("failed to run: no pty"));
 
-        let stopped = tool_result("interrupted by the user (Ctrl-C); the output was discarded", 5, true);
+        let stopped = tool_result(
+            "interrupted by the user (Ctrl-C); the output was discarded",
+            5,
+            true,
+        );
         assert!(stopped.error.is_some());
         assert!(stopped.output.is_empty());
     }
@@ -320,7 +339,9 @@ echo hi
         assert_eq!(label_text(&label), format!("{label}…"));
         assert_eq!(label_text("short"), "short");
         let note = undo_note("fix it", &["a.txt".into(), "b.txt".into()]);
-        assert!(note.contains("fix it") && note.contains("a.txt, b.txt"), "{note}");
+        assert!(
+            note.contains("fix it") && note.contains("a.txt, b.txt"),
+            "{note}"
+        );
     }
-
 }

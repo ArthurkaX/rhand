@@ -42,7 +42,10 @@ impl SseParser {
             self.line(&line, &mut events);
         }
         if !self.data.is_empty() {
-            let event = Event { event: std::mem::take(&mut self.event), data: self.take_data() };
+            let event = Event {
+                event: std::mem::take(&mut self.event),
+                data: self.take_data(),
+            };
             events.push(event);
         }
         events
@@ -56,7 +59,10 @@ impl SseParser {
     fn line(&mut self, line: &str, events: &mut Vec<Event>) {
         if line.is_empty() {
             if !self.data.is_empty() {
-                events.push(Event { event: std::mem::take(&mut self.event), data: self.take_data() });
+                events.push(Event {
+                    event: std::mem::take(&mut self.event),
+                    data: self.take_data(),
+                });
             } else {
                 self.event.clear();
             }
@@ -91,8 +97,14 @@ mod tests {
         assert_eq!(
             ev,
             vec![
-                Event { event: "ping".into(), data: "{\"a\":1}".into() },
-                Event { event: "message_stop".into(), data: "{}".into() },
+                Event {
+                    event: "ping".into(),
+                    data: "{\"a\":1}".into()
+                },
+                Event {
+                    event: "message_stop".into(),
+                    data: "{}".into()
+                },
             ]
         );
     }
@@ -101,7 +113,13 @@ mod tests {
     fn multi_line_data_and_crlf() {
         let mut p = SseParser::new();
         let ev = p.push(b"event: e\r\ndata: a\r\ndata: b\r\n\r\n");
-        assert_eq!(ev, vec![Event { event: "e".into(), data: "a\nb".into() }]);
+        assert_eq!(
+            ev,
+            vec![Event {
+                event: "e".into(),
+                data: "a\nb".into()
+            }]
+        );
     }
 
     #[test]
@@ -112,7 +130,13 @@ mod tests {
         assert!(ev.is_empty());
         let mut p = SseParser::new();
         p.push(b"event: x\ndata: tail");
-        assert_eq!(p.finish(), vec![Event { event: "x".into(), data: "tail".into() }]);
+        assert_eq!(
+            p.finish(),
+            vec![Event {
+                event: "x".into(),
+                data: "tail".into()
+            }]
+        );
     }
 
     #[test]

@@ -15,8 +15,17 @@ pub enum Block {
     Text(String),
     /// A provider reasoning block kept verbatim (Anthropic `thinking` / `redacted_thinking`).
     Thinking(Value),
-    ToolUse { id: String, name: String, input: Value },
-    ToolResult { id: String, n: u32, content: String, is_error: bool },
+    ToolUse {
+        id: String,
+        name: String,
+        input: Value,
+    },
+    ToolResult {
+        id: String,
+        n: u32,
+        content: String,
+        is_error: bool,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -27,7 +36,10 @@ pub struct Msg {
 
 impl Msg {
     pub fn user_text(s: impl Into<String>) -> Self {
-        Msg { role: Role::User, blocks: vec![Block::Text(s.into())] }
+        Msg {
+            role: Role::User,
+            blocks: vec![Block::Text(s.into())],
+        }
     }
 }
 

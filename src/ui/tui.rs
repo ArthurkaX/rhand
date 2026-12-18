@@ -59,8 +59,19 @@ pub async fn run(
     let mut tick = tokio::time::interval(Duration::from_millis(90));
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
-    let result = event_loop(&mut agent, &mut app, &mut terminal, &mut events, &mut rx, &mut tick).await;
-    let width = terminal.size().map(|size| size.width as usize).unwrap_or(80);
+    let result = event_loop(
+        &mut agent,
+        &mut app,
+        &mut terminal,
+        &mut events,
+        &mut rx,
+        &mut tick,
+    )
+    .await;
+    let width = terminal
+        .size()
+        .map(|size| size.width as usize)
+        .unwrap_or(80);
     let dump = app.dump(width);
     let (input, output) = agent.totals();
     agent.discard_if_empty();
@@ -352,7 +363,11 @@ fn run_editor(path: &Path) -> Result<()> {
     let editor = std::env::var("VISUAL")
         .ok()
         .filter(|s| !s.trim().is_empty())
-        .or_else(|| std::env::var("EDITOR").ok().filter(|s| !s.trim().is_empty()))
+        .or_else(|| {
+            std::env::var("EDITOR")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
         .unwrap_or_else(|| "vi".into());
     let _ = std::process::Command::new("sh")
         .arg("-c")
@@ -538,4 +553,3 @@ fn restore() {
     );
     let _ = terminal::disable_raw_mode();
 }
-

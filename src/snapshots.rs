@@ -68,13 +68,24 @@ impl Snapshots {
         let resolved = canonical(workdir);
         let home = canonical(&crate::config::home());
         let disabled = if resolved == home || resolved == Path::new("/") {
-            Some(format!("snapshots are off when working directly in {}", workdir.display()))
+            Some(format!(
+                "snapshots are off when working directly in {}",
+                workdir.display()
+            ))
         } else {
             None
         };
-        let name = resolved.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "root".into());
+        let name = resolved
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "root".into());
         let git_dir = root.join(format!("{name}-{}", key(&resolved)));
-        Self { session_dir: session_dir.to_path_buf(), workdir: resolved, git_dir, disabled }
+        Self {
+            session_dir: session_dir.to_path_buf(),
+            workdir: resolved,
+            git_dir,
+            disabled,
+        }
     }
 
     /// Why snapshots are unavailable for this folder, if they are.
@@ -87,7 +98,11 @@ impl Snapshots {
         let label: String = label.trim().chars().take(200).collect();
         let commit = self.commit(&format!("before: {label}"))?;
         let mut entries = self.checkpoints();
-        entries.push(Checkpoint { commit: commit.clone(), label, time: session::now() });
+        entries.push(Checkpoint {
+            commit: commit.clone(),
+            label,
+            time: session::now(),
+        });
         self.save_checkpoints(&entries)?;
         Ok(commit)
     }
@@ -111,7 +126,10 @@ impl Snapshots {
         let out = self.git(&["diff", "--name-status", "--no-renames", "-z", since, &now])?;
         let parts: Vec<&str> = out.split('\0').filter(|p| !p.is_empty()).collect();
         let (pairs, _) = parts.as_chunks::<2>();
-        Ok(pairs.iter().map(|[status, path]| (status.to_string(), path.to_string())).collect())
+        Ok(pairs
+            .iter()
+            .map(|[status, path]| (status.to_string(), path.to_string()))
+            .collect())
     }
 
     /// Unified diff of what changed since `since`, optionally narrowed to
@@ -170,12 +188,14 @@ impl Snapshots {
 
     fn save_checkpoints(&self, entries: &[Checkpoint]) -> Result<()> {
         if let Some(parent) = self.index_path().parent() {
-            std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("creating {}", parent.display()))?;
         }
         let bytes = serde_json::to_vec(entries).context("serializing the snapshot list")?;
         let tmp = self.index_path().with_extension("tmp");
         std::fs::write(&tmp, bytes).with_context(|| format!("writing {}", tmp.display()))?;
-        std::fs::rename(&tmp, self.index_path()).with_context(|| format!("renaming {}", tmp.display()))
+        std::fs::rename(&tmp, self.index_path())
+            .with_context(|| format!("renaming {}", tmp.display()))
     }
 
     fn commit(&self, message: &str) -> Result<String> {
@@ -188,14 +208,24 @@ impl Snapshots {
             }
         }
         self.git_owned(&args)?;
-        self.git(&["commit", "-q", "--allow-empty", "--no-verify", "-m", message])?;
+        self.git(&[
+            "commit",
+            "-q",
+            "--allow-empty",
+            "--no-verify",
+            "-m",
+            message,
+        ])?;
         let head = self.git(&["rev-parse", "HEAD"])?;
         Ok(head.trim().to_string())
     }
 
     fn ensure_repo(&self) -> Result<()> {
         if self.disabled.is_some() {
-            bail!("{}", self.disabled.as_deref().unwrap_or("snapshots are off"));
+            bail!(
+                "{}",
+                self.disabled.as_deref().unwrap_or("snapshots are off")
+            );
         }
         if !self.git_dir.join("HEAD").exists() {
             std::fs::create_dir_all(&self.git_dir)
@@ -242,7 +272,9 @@ impl Snapshots {
         for path in out.split('\0').filter(|p| !p.is_empty()) {
             if path.ends_with('/') {
                 nested.push(path.to_string());
-            } else if std::fs::metadata(self.workdir.join(path)).is_ok_and(|m| m.is_file() && m.len() > MAX_FILE_BYTES) {
+            } else if std::fs::metadata(self.workdir.join(path))
+                .is_ok_and(|m| m.is_file() && m.len() > MAX_FILE_BYTES)
+            {
                 big.push(path.to_string());
             }
         }
@@ -271,7 +303,8 @@ impl Snapshots {
     fn checkout(&self, commit: &str, path: &str) -> Result<()> {
         let target = self.workdir.join(path);
         if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("creating {}", parent.display()))?;
         }
         self.git(&["checkout", commit, "--", &format!(":(literal){path}")])?;
         Ok(())
@@ -293,7 +326,10 @@ impl Snapshots {
             if dir == self.workdir || !dir.starts_with(&self.workdir) {
                 break;
             }
-            if dir.read_dir().is_ok_and(|mut entries| entries.next().is_none()) {
+            if dir
+                .read_dir()
+                .is_ok_and(|mut entries| entries.next().is_none())
+            {
                 let _ = std::fs::remove_dir(dir);
                 parent = dir.parent();
             } else {
@@ -316,7 +352,10 @@ impl Snapshots {
                     bail!(
                         "cannot restore {}: nested Git repository at {}",
                         path,
-                        ancestor.strip_prefix(&self.workdir).unwrap_or(ancestor).display()
+                        ancestor
+                            .strip_prefix(&self.workdir)
+                            .unwrap_or(ancestor)
+                            .display()
                     );
                 }
             }
@@ -358,20 +397,31 @@ impl Snapshots {
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             let message = stderr.trim();
-            let message = if message.is_empty() { String::from_utf8_lossy(&output.stdout).trim().to_string() } else { message.to_string() };
-            bail!("git {}: {message}", args.first().map(String::as_str).unwrap_or(""));
+            let message = if message.is_empty() {
+                String::from_utf8_lossy(&output.stdout).trim().to_string()
+            } else {
+                message.to_string()
+            };
+            bail!(
+                "git {}: {message}",
+                args.first().map(String::as_str).unwrap_or("")
+            );
         }
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     }
 
     fn command(&self, args: &[String]) -> Command {
         let mut cmd = git_clean(&[]);
-        cmd.arg("-c").arg("core.quotePath=false")
+        cmd.arg("-c")
+            .arg("core.quotePath=false")
             .arg(format!("--git-dir={}", self.git_dir.display()))
             .arg(format!("--work-tree={}", self.workdir.display()))
-            .arg("-c").arg("user.name=rhand")
-            .arg("-c").arg("user.email=rhand@localhost")
-            .arg("-c").arg("commit.gpgsign=false")
+            .arg("-c")
+            .arg("user.name=rhand")
+            .arg("-c")
+            .arg("user.email=rhand@localhost")
+            .arg("-c")
+            .arg("commit.gpgsign=false")
             .args(args)
             .current_dir(&self.workdir);
         cmd
@@ -399,7 +449,10 @@ fn key(path: &Path) -> String {
 /// A plain `git` with the project's hooks/fsmonitor kept out of the way.
 fn git_clean(args: &[&str]) -> Command {
     let mut cmd = Command::new("git");
-    cmd.arg("-c").arg("core.fsmonitor=false").args(args).stdin(Stdio::null());
+    cmd.arg("-c")
+        .arg("core.fsmonitor=false")
+        .args(args)
+        .stdin(Stdio::null());
     // A git command run from inside a hook or another repo must not inherit
     // GIT_DIR/GIT_INDEX_FILE and start writing to the wrong repository.
     let inherited: Vec<OsString> = std::env::vars_os()
@@ -453,9 +506,13 @@ mod tests {
     static COUNTER: AtomicU32 = AtomicU32::new(0);
 
     fn scratch(name: &str) -> PathBuf {
-        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
         let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let dir = home.join("Scratch/rhand/tmp/snapshots-tests").join(format!("{}-{n}-{name}", std::process::id()));
+        let dir = home
+            .join("Scratch/rhand/tmp/snapshots-tests")
+            .join(format!("{}-{n}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("work")).unwrap();
         std::fs::create_dir_all(dir.join("session")).unwrap();
@@ -470,7 +527,8 @@ mod tests {
     impl Fixture {
         fn new(name: &str) -> Self {
             let dir = scratch(name);
-            let snaps = Snapshots::in_root(&dir.join("store"), &dir.join("session"), &dir.join("work"));
+            let snaps =
+                Snapshots::in_root(&dir.join("store"), &dir.join("session"), &dir.join("work"));
             Self { dir, snaps }
         }
 
@@ -506,7 +564,11 @@ mod tests {
             .arg("user.email=test@localhost")
             .args(args);
         let out = cmd.output().unwrap();
-        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         String::from_utf8_lossy(&out.stdout).into_owned()
     }
 
@@ -526,21 +588,42 @@ mod tests {
         f.write("new/deep.txt", "fresh\n");
 
         let all = f.snaps.diff(&first, None).unwrap();
-        assert!(all.contains("a/a.txt") && all.contains("-one") && all.contains("+ONE"), "{all}");
+        assert!(
+            all.contains("a/a.txt") && all.contains("-one") && all.contains("+ONE"),
+            "{all}"
+        );
         assert!(all.contains("new/deep.txt"), "{all}");
         assert!(all.contains("gone.txt"), "{all}");
         let only_a = f.snaps.diff(&first, Some("a.txt")).unwrap();
-        assert!(only_a.contains("a.txt") && !only_a.contains("sub/b.txt"), "{only_a}");
-        assert!(f.snaps.diff(&first, Some("sub")).unwrap().contains("sub/b.txt"));
+        assert!(
+            only_a.contains("a.txt") && !only_a.contains("sub/b.txt"),
+            "{only_a}"
+        );
+        assert!(
+            f.snaps
+                .diff(&first, Some("sub"))
+                .unwrap()
+                .contains("sub/b.txt")
+        );
 
         let restored = f.snaps.undo(&first).unwrap();
         assert_eq!(restored, ["a.txt", "gone.txt", "new/deep.txt", "sub/b.txt"]);
         assert_eq!(f.read("a.txt"), "one\n");
         assert_eq!(f.read("sub/b.txt"), "two\n");
         assert_eq!(f.read("gone.txt"), "old\n");
-        assert!(!f.work().join("new").exists(), "empty new directories are pruned");
-        assert!(f.snaps.checkpoints().is_empty(), "the undone checkpoint is dropped");
-        assert_eq!(f.snaps.diff(&first, None).unwrap(), "", "nothing changed after undo");
+        assert!(
+            !f.work().join("new").exists(),
+            "empty new directories are pruned"
+        );
+        assert!(
+            f.snaps.checkpoints().is_empty(),
+            "the undone checkpoint is dropped"
+        );
+        assert_eq!(
+            f.snaps.diff(&first, None).unwrap(),
+            "",
+            "nothing changed after undo"
+        );
     }
 
     #[test]
@@ -549,8 +632,16 @@ mod tests {
         f.write("a.txt", "one\n");
         let first = f.snaps.checkpoint("task").unwrap();
         assert_eq!(f.snaps.diff(&first, None).unwrap(), "");
-        assert!(f.snaps.diff("0123456789012345678901234567890123456789", None).is_err());
-        assert!(f.snaps.undo("0123456789012345678901234567890123456789").is_err());
+        assert!(
+            f.snaps
+                .diff("0123456789012345678901234567890123456789", None)
+                .is_err()
+        );
+        assert!(
+            f.snaps
+                .undo("0123456789012345678901234567890123456789")
+                .is_err()
+        );
         assert!(f.snaps.diff("", None).is_err());
         assert!(f.snaps.undo("").is_err());
     }
@@ -563,7 +654,11 @@ mod tests {
         f.write("a.txt", "two\n");
         let second = f.snaps.checkpoint("second").unwrap();
         assert_ne!(first, second);
-        let again = Snapshots::in_root(&f.dir.join("store"), &f.dir.join("session"), &f.dir.join("work"));
+        let again = Snapshots::in_root(
+            &f.dir.join("store"),
+            &f.dir.join("session"),
+            &f.dir.join("work"),
+        );
         assert_eq!(again.checkpoints().len(), 2);
         f.write("a.txt", "three\n");
         let restored = again.undo(&second).unwrap();
@@ -598,9 +693,16 @@ mod tests {
         let restored = f.snaps.undo(&first).unwrap();
         assert_eq!(restored, ["kept.txt"]);
         assert_eq!(f.read("kept.txt"), "a\n");
-        assert_eq!(f.read("ignored.txt"), "b\n", "ignored files stay as the user left them");
+        assert_eq!(
+            f.read("ignored.txt"),
+            "b\n",
+            "ignored files stay as the user left them"
+        );
         assert_eq!(f.read("build/out.txt"), "b\n");
-        assert_eq!(std::fs::read(f.work().join("big.bin")).unwrap(), b"small now");
+        assert_eq!(
+            std::fs::read(f.work().join("big.bin")).unwrap(),
+            b"small now"
+        );
     }
 
     #[test]
@@ -622,7 +724,10 @@ mod tests {
         let _ = f.snaps.diff(&first, None).unwrap();
         f.snaps.undo(&first).unwrap();
 
-        assert_eq!(std::fs::read(f.work().join(".git/index")).unwrap(), index_before);
+        assert_eq!(
+            std::fs::read(f.work().join(".git/index")).unwrap(),
+            index_before
+        );
         let alternates = f.snaps.git_dir.join("objects/info/alternates");
         let text = std::fs::read_to_string(&alternates).unwrap();
         let want = f.work().join(".git/objects").canonicalize().unwrap();
@@ -631,7 +736,10 @@ mod tests {
         assert!(!f.work().join(".git/snapshots").exists());
         assert_eq!(git_project(&f.work(), &["rev-parse", "HEAD"]), head_before);
         assert_eq!(git_project(&f.work(), &["for-each-ref"]), refs_before);
-        assert_eq!(git_project(&f.work(), &["status", "--porcelain"]), status_before);
+        assert_eq!(
+            git_project(&f.work(), &["status", "--porcelain"]),
+            status_before
+        );
         assert_eq!(f.read("a.txt"), "one\n");
         assert!(!f.work().join("b.txt").exists());
     }
@@ -684,5 +792,4 @@ mod tests {
         );
         assert!(f.snaps.changes("").is_err());
     }
-
 }

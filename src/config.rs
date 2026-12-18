@@ -97,10 +97,16 @@ pub fn default_path() -> PathBuf {
 }
 
 pub fn home() -> PathBuf {
-    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| "/".into())
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| "/".into())
 }
 
-pub fn load(path: Option<PathBuf>, provider: Option<ProviderKind>, model: Option<String>) -> Result<Config> {
+pub fn load(
+    path: Option<PathBuf>,
+    provider: Option<ProviderKind>,
+    model: Option<String>,
+) -> Result<Config> {
     let explicit = path.is_some();
     let path = path.unwrap_or_else(default_path);
     let file: File = match std::fs::read_to_string(&path) {
@@ -109,16 +115,30 @@ pub fn load(path: Option<PathBuf>, provider: Option<ProviderKind>, model: Option
         Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
     };
 
-    let provider = provider.or(file.provider).unwrap_or(ProviderKind::Anthropic);
+    let provider = provider
+        .or(file.provider)
+        .unwrap_or(ProviderKind::Anthropic);
     let (def_url, def_env, def_model) = match provider {
-        ProviderKind::Anthropic => ("https://api.anthropic.com", "ANTHROPIC_API_KEY", "claude-opus-5-5"),
+        ProviderKind::Anthropic => (
+            "https://api.anthropic.com",
+            "ANTHROPIC_API_KEY",
+            "claude-opus-5-5",
+        ),
         ProviderKind::Openai => ("https://api.openai.com/v1", "OPENAI_API_KEY", ""),
     };
-    let model = model.or(file.model).unwrap_or_else(|| def_model.to_string());
+    let model = model
+        .or(file.model)
+        .unwrap_or_else(|| def_model.to_string());
     if model.is_empty() {
-        bail!("no model set: add `model = \"...\"` to {} or pass -m", path.display());
+        bail!(
+            "no model set: add `model = \"...\"` to {} or pass -m",
+            path.display()
+        );
     }
-    let env_name = file.api_key_env.clone().unwrap_or_else(|| def_env.to_string());
+    let env_name = file
+        .api_key_env
+        .clone()
+        .unwrap_or_else(|| def_env.to_string());
     let (api_key, auth_bearer) = match file.api_key {
         Some(k) => (k, false),
         None => match file.api_key_file {
@@ -151,7 +171,11 @@ pub fn load(path: Option<PathBuf>, provider: Option<ProviderKind>, model: Option
     Ok(Config {
         provider,
         model,
-        base_url: file.base_url.unwrap_or_else(|| def_url.to_string()).trim_end_matches('/').to_string(),
+        base_url: file
+            .base_url
+            .unwrap_or_else(|| def_url.to_string())
+            .trim_end_matches('/')
+            .to_string(),
         api_key,
         auth_bearer,
         max_tokens: file.max_tokens.unwrap_or(32_000),
@@ -210,7 +234,12 @@ fn known_price(model: &str) -> Option<Price> {
         "claude-fable-5-2" => (8.0, 40.0, 0.20),
         _ => return None,
     };
-    Some(Price { input: i, output: o, cache_read: r, cache_write: i * 1.25 })
+    Some(Price {
+        input: i,
+        output: o,
+        cache_read: r,
+        cache_write: i * 1.25,
+    })
 }
 
 #[cfg(test)]
@@ -250,25 +279,40 @@ mod tests {
 
     #[test]
     fn reads_the_theme_setting() {
-        let cfg = temp("theme.toml", "provider = \"openai\"\nmodel = \"gpt-5\"\napi_key = \"k\"\ntheme = \"light\"\n");
+        let cfg = temp(
+            "theme.toml",
+            "provider = \"openai\"\nmodel = \"gpt-5\"\napi_key = \"k\"\ntheme = \"light\"\n",
+        );
         assert_eq!(load_file(&cfg).unwrap().theme.as_deref(), Some("light"));
         let _ = std::fs::remove_file(cfg);
-        let bad = temp("theme-bad.toml", "provider = \"openai\"\nmodel = \"gpt-5\"\napi_key = \"k\"\ntheme = \"sepia\"\n");
+        let bad = temp(
+            "theme-bad.toml",
+            "provider = \"openai\"\nmodel = \"gpt-5\"\napi_key = \"k\"\ntheme = \"sepia\"\n",
+        );
         assert!(load_file(&bad).is_err());
         let _ = std::fs::remove_file(bad);
     }
 
     #[test]
     fn parses_provider_names() {
-        assert_eq!("anthropic".parse::<ProviderKind>().unwrap(), ProviderKind::Anthropic);
-        assert_eq!("openai".parse::<ProviderKind>().unwrap(), ProviderKind::Openai);
+        assert_eq!(
+            "anthropic".parse::<ProviderKind>().unwrap(),
+            ProviderKind::Anthropic
+        );
+        assert_eq!(
+            "openai".parse::<ProviderKind>().unwrap(),
+            ProviderKind::Openai
+        );
         assert!("other".parse::<ProviderKind>().is_err());
     }
 
     #[test]
     fn reads_api_key_file_and_trims_it() {
         let path = temp("key", "  sk-from-file\n\n");
-        assert_eq!(read_key_file(&path.display().to_string()).unwrap(), "sk-from-file");
+        assert_eq!(
+            read_key_file(&path.display().to_string()).unwrap(),
+            "sk-from-file"
+        );
         let _ = std::fs::remove_file(path);
     }
 
@@ -321,11 +365,15 @@ mod tests {
         );
         let cfg = load_file(&path).unwrap();
         assert_eq!(
-            cfg.headers.get("x-custom-session").and_then(|v| v.to_str().ok()),
+            cfg.headers
+                .get("x-custom-session")
+                .and_then(|v| v.to_str().ok()),
             Some("ses_example_12345")
         );
         assert_eq!(
-            cfg.headers.get("x-custom-session-2").and_then(|v| v.to_str().ok()),
+            cfg.headers
+                .get("x-custom-session-2")
+                .and_then(|v| v.to_str().ok()),
             Some("ses_example_12345")
         );
         let _ = std::fs::remove_file(path);
@@ -351,7 +399,10 @@ mod tests {
 
     #[test]
     fn expands_leading_tilde_only() {
-        assert_eq!(expand_tilde("~/keys/anthropic"), home().join("keys/anthropic"));
+        assert_eq!(
+            expand_tilde("~/keys/anthropic"),
+            home().join("keys/anthropic")
+        );
         assert_eq!(expand_tilde("~"), home());
         assert_eq!(expand_tilde("/abs/key"), PathBuf::from("/abs/key"));
         assert_eq!(expand_tilde("keys/~mid"), PathBuf::from("keys/~mid"));

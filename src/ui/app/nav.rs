@@ -2,9 +2,9 @@
 
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 
+use super::text::strip_marks;
 use super::{App, Selection};
 use crate::ui::format::send_to_clipboard;
-use super::text::strip_marks;
 
 impl App {
     /// Alt-↑/↓ or Ctrl-↑/↓: scroll to the start of one of your messages
@@ -17,7 +17,11 @@ impl App {
         let top = total.saturating_sub(height + self.scroll);
         let marks = self.feed.user_marks().to_vec();
         let target = if step < 0 {
-            marks.iter().enumerate().rev().find(|(_, mark)| **mark < top)
+            marks
+                .iter()
+                .enumerate()
+                .rev()
+                .find(|(_, mark)| **mark < top)
         } else {
             marks.iter().enumerate().find(|(_, mark)| **mark > top)
         };
@@ -54,7 +58,10 @@ impl App {
             MouseEventKind::ScrollDown => self.scroll_down(3),
             MouseEventKind::Down(MouseButton::Left) => {
                 if let Some(point) = self.feed_point(mouse.column, mouse.row) {
-                    self.selection = Some(Selection { anchor: point, head: point });
+                    self.selection = Some(Selection {
+                        anchor: point,
+                        head: point,
+                    });
                 }
             }
             MouseEventKind::Drag(MouseButton::Left) => {
@@ -116,5 +123,4 @@ impl App {
         send_to_clipboard(&text);
         self.flash(format!("Copied {} characters", text.chars().count()));
     }
-
 }

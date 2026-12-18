@@ -8,8 +8,8 @@ use ratatui::style::Style;
 
 use crate::events::ToolResult;
 use crate::ui::format::duration;
-use crate::ui::line::{self, LogLine, Span};
 use crate::ui::help;
+use crate::ui::line::{self, LogLine, Span};
 use crate::ui::markdown;
 use crate::ui::theme;
 
@@ -46,25 +46,56 @@ pub enum Item {
     User(String),
     /// A slash command as it was typed, outside any turn.
     Command(String),
-    Assistant { text: String, done: bool },
+    Assistant {
+        text: String,
+        done: bool,
+    },
     /// A reasoning step: its `◇` title and, in full mode, the body.
-    Thinking { title: String, body: Option<String> },
+    Thinking {
+        title: String,
+        body: Option<String>,
+    },
     ToolRun(Vec<Call>),
-    Detached { n: u32, job: u32, pid: u32, log: PathBuf },
-    Prune { n: u32, report: String },
-    Notice { text: String, kind: NoticeKind },
+    Detached {
+        n: u32,
+        job: u32,
+        pid: u32,
+        log: PathBuf,
+    },
+    Prune {
+        n: u32,
+        report: String,
+    },
+    Notice {
+        text: String,
+        kind: NoticeKind,
+    },
     /// The turn's last branch: how it ended.
-    Receipt { receipt: Receipt, elapsed: Duration },
+    Receipt {
+        receipt: Receipt,
+        elapsed: Duration,
+    },
     /// Your own `!` command: run here, not by the model.
-    Shell { command: String, output: String, exit: Option<i32> },
+    Shell {
+        command: String,
+        output: String,
+        exit: Option<i32>,
+    },
     /// `/diff`: the file list and the unified diff since a checkpoint.
-    Diff { since: String, text: String },
+    Diff {
+        since: String,
+        text: String,
+    },
     /// `/status`: a two-column grid of labels and values.
     Info(Vec<(String, String)>),
     /// `/help`: commands by group, then the keys.
     Help,
     /// The welcome at the top of a fresh screen.
-    Banner { name: String, meta: String, cwd: String },
+    Banner {
+        name: String,
+        meta: String,
+        cwd: String,
+    },
 }
 
 #[derive(Default)]
@@ -103,9 +134,11 @@ impl Feed {
 
     /// Takes back the echo of a command that was cancelled before it did anything.
     pub fn remove_command(&mut self, text: &str) -> bool {
-        let Some(index) = self.items.iter().rposition(|item| {
-            matches!(item, Item::Command(command) if command == text)
-        }) else {
+        let Some(index) = self
+            .items
+            .iter()
+            .rposition(|item| matches!(item, Item::Command(command) if command == text))
+        else {
             return false;
         };
         self.items.remove(index);
@@ -120,10 +153,17 @@ impl Feed {
     }
 
     pub fn append_text(&mut self, text: &str) {
-        if let Some(Item::Assistant { text: body, done: false }) = self.items.last_mut() {
+        if let Some(Item::Assistant {
+            text: body,
+            done: false,
+        }) = self.items.last_mut()
+        {
             body.push_str(text);
         } else {
-            self.items.push(Item::Assistant { text: text.to_string(), done: false });
+            self.items.push(Item::Assistant {
+                text: text.to_string(),
+                done: false,
+            });
         }
         self.cache = None;
     }
@@ -139,7 +179,12 @@ impl Feed {
     }
 
     pub fn start_tool(&mut self, n: u32, command: String, detach: bool) {
-        let call = Call { n, command, detach, result: None };
+        let call = Call {
+            n,
+            command,
+            detach,
+            result: None,
+        };
         if let Some(Item::ToolRun(calls)) = self.items.last_mut() {
             calls.push(call);
         } else {
@@ -149,7 +194,12 @@ impl Feed {
     }
 
     pub fn finish_shell(&mut self, output: String, exit: Option<i32>) {
-        if let Some(Item::Shell { output: body, exit: code, .. }) = self.items.last_mut() {
+        if let Some(Item::Shell {
+            output: body,
+            exit: code,
+            ..
+        }) = self.items.last_mut()
+        {
             *body = output;
             *code = exit;
             self.cache = None;
@@ -172,9 +222,10 @@ impl Feed {
 
     /// The lines for `width`, rebuilt when the feed or the width changed.
     pub fn lines(&mut self, width: usize) -> &[LogLine] {
-        let running = self.items.iter().any(|i| {
-            matches!(i, Item::ToolRun(calls) if calls.iter().any(|c| c.result.is_none()))
-        });
+        let running = self
+            .items
+            .iter()
+            .any(|i| matches!(i, Item::ToolRun(calls) if calls.iter().any(|c| c.result.is_none())));
         let stale = running
             || match &self.cache {
                 Some((cached, _)) => *cached != width,
@@ -183,7 +234,10 @@ impl Feed {
         if stale {
             self.rebuild(width);
         }
-        self.cache.as_ref().map(|c| c.1.as_slice()).unwrap_or_default()
+        self.cache
+            .as_ref()
+            .map(|c| c.1.as_slice())
+            .unwrap_or_default()
     }
 
     fn rebuild(&mut self, width: usize) {
@@ -217,7 +271,11 @@ impl Feed {
                 branch => {
                     let outside = matches!(
                         branch,
-                        Item::Command(_) | Item::Help | Item::Info(_) | Item::Diff { .. } | Item::Shell { .. }
+                        Item::Command(_)
+                            | Item::Help
+                            | Item::Info(_)
+                            | Item::Diff { .. }
+                            | Item::Shell { .. }
                     );
                     if in_turn && !outside {
                         if printed {
@@ -347,7 +405,10 @@ fn branch_lines(lines: &mut Vec<LogLine>, item: &Item, width: usize, expanded: b
                 (&format!("{job}"), Style::default()),
                 (&format!("  detached from #{n}"), line::dim()),
             ]));
-            lines.push(LogLine::new(format!(" │    pid {pid} · log {}", log.display()), line::dim()));
+            lines.push(LogLine::new(
+                format!(" │    pid {pid} · log {}", log.display()),
+                line::dim(),
+            ));
             return;
         }
         Item::Prune { n, report } => {
@@ -403,7 +464,12 @@ fn outside_lines(lines: &mut Vec<LogLine>, item: &Item, width: usize, expanded: 
                 NoticeKind::Warn => line::warn(),
                 NoticeKind::Ok => line::ok(),
             };
-            for line in line::wrap(&[Span::new(text.clone(), style)], width.saturating_sub(2), &[], &[]) {
+            for line in line::wrap(
+                &[Span::new(text.clone(), style)],
+                width.saturating_sub(2),
+                &[],
+                &[],
+            ) {
                 let mut out = LogLine::new("  ", Style::default());
                 for span in line.spans {
                     out.push(span.text, span.style);
@@ -411,16 +477,26 @@ fn outside_lines(lines: &mut Vec<LogLine>, item: &Item, width: usize, expanded: 
                 lines.push(out);
             }
         }
-        Item::Shell { command, output, exit } => {
+        Item::Shell {
+            command,
+            output,
+            exit,
+        } => {
             lines.push(pieces(&[
-                (" ! ", line::shell().add_modifier(ratatui::style::Modifier::BOLD)),
+                (
+                    " ! ",
+                    line::shell().add_modifier(ratatui::style::Modifier::BOLD),
+                ),
                 (command, line::shell()),
             ]));
             let body: Vec<&str> = output.lines().collect();
             let start = body.len().saturating_sub(20);
             for text in &body[start..] {
                 lines.push(LogLine::new(
-                    format!(" │    {}", line::cut(&line::clean(text, 0), width.saturating_sub(6))),
+                    format!(
+                        " │    {}",
+                        line::cut(&line::clean(text, 0), width.saturating_sub(6))
+                    ),
                     line::dim(),
                 ));
             }
@@ -452,7 +528,13 @@ fn diff_files(text: &str) -> Vec<ChangedFile> {
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix("diff --git ") {
             let path = rest.split(" b/").last().unwrap_or(rest).to_string();
-            files.push(ChangedFile { path, status: 'M', added: 0, deleted: 0, binary: false });
+            files.push(ChangedFile {
+                path,
+                status: 'M',
+                added: 0,
+                deleted: 0,
+                binary: false,
+            });
             continue;
         }
         let Some(file) = files.last_mut() else {
@@ -479,7 +561,11 @@ fn diff_view(lines: &mut Vec<LogLine>, since: &str, text: &str, width: usize) {
     let deleted: usize = files.iter().filter(|f| !f.binary).map(|f| f.deleted).sum();
     let mut head = LogLine::new("  ", Style::default());
     head.push(
-        format!("{} file{} changed ", files.len(), if files.len() == 1 { "" } else { "s" }),
+        format!(
+            "{} file{} changed ",
+            files.len(),
+            if files.len() == 1 { "" } else { "s" }
+        ),
         line::dim(),
     );
     head.push(since.to_string(), line::dim());
@@ -575,7 +661,11 @@ fn diff_view(lines: &mut Vec<LogLine>, since: &str, text: &str, width: usize) {
 }
 
 fn info_view(lines: &mut Vec<LogLine>, rows: &[(String, String)], width: usize) {
-    let label_w = rows.iter().map(|(label, _)| line::width(label)).max().unwrap_or(0);
+    let label_w = rows
+        .iter()
+        .map(|(label, _)| line::width(label))
+        .max()
+        .unwrap_or(0);
     for (label, value) in rows {
         let used = 2 + label_w + 3;
         let room = width.saturating_sub(used).max(8);
@@ -587,7 +677,10 @@ fn info_view(lines: &mut Vec<LogLine>, rows: &[(String, String)], width: usize) 
             let mut out = LogLine::new("  ", Style::default());
             if i == 0 {
                 out.push(label.clone(), line::dim());
-                out.push(" ".repeat(label_w - line::width(label) + 3), Style::default());
+                out.push(
+                    " ".repeat(label_w - line::width(label) + 3),
+                    Style::default(),
+                );
             } else {
                 out.push(" ".repeat(label_w + 3), Style::default());
             }
@@ -630,7 +723,14 @@ fn tool_run(lines: &mut Vec<LogLine>, calls: &[Call], width: usize, expanded: bo
     if single && (calls[0].result.is_some() || !active) {
         call_header(lines, &calls[0], width);
         if let Some(result) = &calls[0].result {
-            call_output(lines, result, width, if ok(result) { TAIL_LINES } else { FAILED_LINES }, false, !ok(result));
+            call_output(
+                lines,
+                result,
+                width,
+                if ok(result) { TAIL_LINES } else { FAILED_LINES },
+                false,
+                !ok(result),
+            );
         }
         return;
     }
@@ -659,7 +759,10 @@ fn tool_run(lines: &mut Vec<LogLine>, calls: &[Call], width: usize, expanded: bo
         let status = status_text(result);
         let used = summary.width() + status.0.len();
         if used + 2 < width {
-            summary.push(" ".repeat(width.min(110).saturating_sub(used + 1)), Style::default());
+            summary.push(
+                " ".repeat(width.min(110).saturating_sub(used + 1)),
+                Style::default(),
+            );
             summary.push(status.0, status.1);
         }
     }
@@ -726,7 +829,10 @@ fn call_failure(lines: &mut Vec<LogLine>, call: &Call, width: usize) {
         .saturating_sub(8 + line::width(&status.0) + 2);
     let mut head = LogLine::new(" │    ", line::rule());
     head.push("$ ", line::shell());
-    head.push(line::cut(&line::clean(first, 0), room.max(8)), Style::default());
+    head.push(
+        line::cut(&line::clean(first, 0), room.max(8)),
+        Style::default(),
+    );
     if call.command.lines().nth(1).is_some() {
         head.push(" …", line::dim());
     }
@@ -739,13 +845,23 @@ fn call_failure(lines: &mut Vec<LogLine>, call: &Call, width: usize) {
     call_output(lines, result, width, FAILED_LINES, false, true);
 }
 
-fn call_output(lines: &mut Vec<LogLine>, result: &ToolResult, width: usize, keep: usize, everything: bool, deep: bool) {
+fn call_output(
+    lines: &mut Vec<LogLine>,
+    result: &ToolResult,
+    width: usize,
+    keep: usize,
+    everything: bool,
+    deep: bool,
+) {
     let indent = if deep { " │      " } else { " │    " };
     let room = if deep { 9 } else { 6 };
     if let Some(error) = &result.error {
         for text in error.lines().take(keep) {
             lines.push(LogLine::new(
-                format!("{indent}{}", line::cut(&line::clean(text, 0), width.saturating_sub(room))),
+                format!(
+                    "{indent}{}",
+                    line::cut(&line::clean(text, 0), width.saturating_sub(room))
+                ),
                 line::error(),
             ));
         }
@@ -765,24 +881,36 @@ fn call_output(lines: &mut Vec<LogLine>, result: &ToolResult, width: usize, keep
         }
         for text in &body[start..] {
             lines.push(LogLine::new(
-                format!("{indent}{}", line::cut(&line::clean(text, 0), width.saturating_sub(room))),
+                format!(
+                    "{indent}{}",
+                    line::cut(&line::clean(text, 0), width.saturating_sub(room))
+                ),
                 line::dim(),
             ));
         }
     }
     if let Some(path) = &result.full {
-        lines.push(LogLine::new(format!("{indent}full: {}", path.display()), line::rule()));
+        lines.push(LogLine::new(
+            format!("{indent}full: {}", path.display()),
+            line::rule(),
+        ));
     }
     if let Some(report) = &result.forget {
         lines.push(LogLine::new(
-            format!("{indent}⚑ {}", line::cut(&line::clean(report, 0), width.saturating_sub(room + 2))),
+            format!(
+                "{indent}⚑ {}",
+                line::cut(&line::clean(report, 0), width.saturating_sub(room + 2))
+            ),
             line::dim(),
         ));
     }
 }
 
 fn ok(result: &ToolResult) -> bool {
-    result.error.is_none() && !result.timed_out && !result.cancelled && result.exit.unwrap_or(0) == 0
+    result.error.is_none()
+        && !result.timed_out
+        && !result.cancelled
+        && result.exit.unwrap_or(0) == 0
 }
 
 fn status_text(result: &ToolResult) -> (String, Style) {
@@ -826,7 +954,10 @@ fn command_kind(command: &str) -> Kind {
         let Some(first) = words.next() else {
             continue;
         };
-        if matches!(first, "cd" | "export" | "set" | "source" | "." | "pushd" | "popd") {
+        if matches!(
+            first,
+            "cd" | "export" | "set" | "source" | "." | "pushd" | "popd"
+        ) {
             continue;
         }
         if first == "git" && words.next() == Some("grep") {
@@ -848,7 +979,10 @@ fn writes(command: &str) -> bool {
     if words.contains(&"tee") {
         return true;
     }
-    if words.windows(2).any(|w| w[0] == "sed" && w[1].starts_with("-i")) {
+    if words
+        .windows(2)
+        .any(|w| w[0] == "sed" && w[1].starts_with("-i"))
+    {
         return true;
     }
     let bytes = command.as_bytes();
@@ -937,7 +1071,12 @@ mod tests {
     }
 
     fn call(n: u32, command: &str) -> Call {
-        Call { n, command: command.into(), detach: false, result: None }
+        Call {
+            n,
+            command: command.into(),
+            detach: false,
+            result: None,
+        }
     }
 
     fn plain(feed: &mut Feed, width: usize) -> Vec<String> {
@@ -948,12 +1087,21 @@ mod tests {
     fn a_turn_opens_with_a_band_and_closes_with_a_receipt() {
         let mut feed = Feed::default();
         feed.push(Item::User("hello there".into()));
-        feed.push(Item::Assistant { text: "hi".into(), done: true });
-        feed.push(Item::Receipt { receipt: Receipt::Success, elapsed: Duration::from_millis(1200) });
+        feed.push(Item::Assistant {
+            text: "hi".into(),
+            done: true,
+        });
+        feed.push(Item::Receipt {
+            receipt: Receipt::Success,
+            elapsed: Duration::from_millis(1200),
+        });
         let lines = plain(&mut feed, 40);
         assert!(lines[0].starts_with(" › hello there"), "{lines:?}");
         assert!(lines.iter().any(|l| l.starts_with(" ├─ hi")), "{lines:?}");
-        assert!(lines.iter().any(|l| l.starts_with(" ╰─ ✓ Worked for 1s")), "{lines:?}");
+        assert!(
+            lines.iter().any(|l| l.starts_with(" ╰─ ✓ Worked for 1s")),
+            "{lines:?}"
+        );
     }
 
     #[test]
@@ -969,10 +1117,16 @@ mod tests {
     #[test]
     fn long_user_messages_are_collapsed() {
         let mut feed = Feed::default();
-        let text = (1..=20).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
+        let text = (1..=20)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
         feed.push(Item::User(text));
         let lines = plain(&mut feed, 60);
-        assert!(lines.iter().any(|l| l.contains("… 11 more lines")), "{lines:?}");
+        assert!(
+            lines.iter().any(|l| l.contains("… 11 more lines")),
+            "{lines:?}"
+        );
         assert!(lines.iter().any(|l| l.contains("line 18")), "{lines:?}");
         assert!(!lines.iter().any(|l| l.contains("line 10")), "{lines:?}");
     }
@@ -988,9 +1142,17 @@ mod tests {
         feed.finish_tool(1, result("ok", Some(0)));
         feed.finish_tool(2, failed);
         let lines = plain(&mut feed, 80);
-        assert!(lines.iter().any(|l| l.contains("Ran 2 shell commands")), "{lines:?}");
+        assert!(
+            lines.iter().any(|l| l.contains("Ran 2 shell commands")),
+            "{lines:?}"
+        );
         assert!(lines.iter().any(|l| l.contains("1 failed")), "{lines:?}");
-        assert!(lines.iter().any(|l| l.contains("$ cargo clippy") && l.contains("2s · exit 1")), "{lines:?}");
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("$ cargo clippy") && l.contains("2s · exit 1")),
+            "{lines:?}"
+        );
         assert!(lines.iter().any(|l| l.contains("boom")), "{lines:?}");
     }
 
@@ -1003,12 +1165,29 @@ mod tests {
         assert_eq!(command_kind("cd src && grep x *"), Kind::Search);
         assert_eq!(command_kind("echo hi > out.txt"), Kind::Run);
         let calls = vec![call(1, "cat a"), call(2, "rg x"), call(3, "ls")];
-        let text: String = summary_text(&calls, false).iter().map(|s| s.text.as_str()).collect();
-        assert_eq!(text, "Searched for 1 pattern, read 1 file, listed 1 directory");
-        let text: String = summary_text(&calls, true).iter().map(|s| s.text.as_str()).collect();
+        let text: String = summary_text(&calls, false)
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect();
+        assert_eq!(
+            text,
+            "Searched for 1 pattern, read 1 file, listed 1 directory"
+        );
+        let text: String = summary_text(&calls, true)
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect();
         assert!(text.ends_with('…'), "{text}");
-        let calls = vec![call(1, "ls a"), call(2, "ls b"), call(3, "rg x"), call(4, "rg y")];
-        let text: String = summary_text(&calls, false).iter().map(|s| s.text.as_str()).collect();
+        let calls = vec![
+            call(1, "ls a"),
+            call(2, "ls b"),
+            call(3, "rg x"),
+            call(4, "rg y"),
+        ];
+        let text: String = summary_text(&calls, false)
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect();
         assert_eq!(text, "Searched for 2 patterns, listed 2 directories");
     }
 
@@ -1016,7 +1195,10 @@ mod tests {
     fn commands_and_notices_stay_outside_the_thread() {
         let mut feed = Feed::default();
         feed.push(Item::Command("/help".into()));
-        feed.push(Item::Notice { text: "note".into(), kind: NoticeKind::Note });
+        feed.push(Item::Notice {
+            text: "note".into(),
+            kind: NoticeKind::Note,
+        });
         let lines = plain(&mut feed, 40);
         assert_eq!(lines[0], " › /help");
 
@@ -1032,7 +1214,10 @@ mod tests {
         let lines = plain(&mut feed, 60);
         let header = lines.iter().find(|l| l.contains("$ seq 1 10")).unwrap();
         assert!(header.ends_with("1.2s"), "{header}");
-        assert!(lines.iter().any(|l| l.contains("│    … +2 earlier lines")), "{lines:?}");
+        assert!(
+            lines.iter().any(|l| l.contains("│    … +2 earlier lines")),
+            "{lines:?}"
+        );
     }
     #[test]
     fn diff_summary_counts_files_and_lines() {
@@ -1048,8 +1233,15 @@ mod tests {
 
         let mut lines = Vec::new();
         diff_view(&mut lines, "since your last message, “x”", diff, 80);
-        let text = lines.iter().map(LogLine::plain).collect::<Vec<_>>().join("\n");
-        assert!(text.contains("2 files changed since your last message, “x” · +3 −1"), "{text}");
+        let text = lines
+            .iter()
+            .map(LogLine::plain)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains("2 files changed since your last message, “x” · +3 −1"),
+            "{text}"
+        );
         assert!(text.contains("M a.txt +2 −1"), "{text}");
         assert!(text.contains("A b.txt +1"), "{text}");
         assert!(text.contains("+new"), "{text}");
@@ -1057,12 +1249,18 @@ mod tests {
 
     #[test]
     fn info_aligns_labels_and_values() {
-        let rows = vec![("Model".to_string(), "m · high".to_string()), ("Session".to_string(), "/tmp/s".to_string())];
+        let rows = vec![
+            ("Model".to_string(), "m · high".to_string()),
+            ("Session".to_string(), "/tmp/s".to_string()),
+        ];
         let mut lines = Vec::new();
         info_view(&mut lines, &rows, 60);
-        let text = lines.iter().map(LogLine::plain).collect::<Vec<_>>().join("\n");
+        let text = lines
+            .iter()
+            .map(LogLine::plain)
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(text.contains("  Model     m · high"), "{text}");
         assert!(text.contains("  Session   /tmp/s"), "{text}");
     }
-
 }

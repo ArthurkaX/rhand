@@ -42,7 +42,11 @@ pub struct Editor {
 
 impl Default for Editor {
     fn default() -> Self {
-        Self { lines: vec![String::new()], row: 0, col: 0 }
+        Self {
+            lines: vec![String::new()],
+            row: 0,
+            col: 0,
+        }
     }
 }
 
@@ -211,7 +215,10 @@ impl Editor {
             for ch in line.chars() {
                 let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
                 if used + w > width && used > 0 {
-                    rows.push(Visual { text: std::mem::take(&mut text), cursor });
+                    rows.push(Visual {
+                        text: std::mem::take(&mut text),
+                        cursor,
+                    });
                     cursor = None;
                     used = 0;
                 }
@@ -228,7 +235,10 @@ impl Editor {
             rows.push(Visual { text, cursor });
         }
         if rows.is_empty() {
-            rows.push(Visual { text: String::new(), cursor: Some(0) });
+            rows.push(Visual {
+                text: String::new(),
+                cursor: Some(0),
+            });
         }
         rows
     }
@@ -279,7 +289,8 @@ impl Editor {
 /// The exclusive end of a paste or image placeholder starting at `start`.
 fn placeholder_end(chars: &[char], start: usize) -> Option<usize> {
     let rest: String = chars[start..].iter().collect();
-    let is_paste = rest.starts_with("[Pasted text #") && rest.contains(" +") && rest.contains(" lines]");
+    let is_paste =
+        rest.starts_with("[Pasted text #") && rest.contains(" +") && rest.contains(" lines]");
     let is_image = rest.starts_with("[Image #");
     if !is_paste && !is_image {
         return None;
@@ -293,7 +304,10 @@ fn placeholder_end(chars: &[char], start: usize) -> Option<usize> {
 }
 
 fn byte_index(line: &str, chars: usize) -> usize {
-    line.char_indices().nth(chars).map(|(i, _)| i).unwrap_or(line.len())
+    line.char_indices()
+        .nth(chars)
+        .map(|(i, _)| i)
+        .unwrap_or(line.len())
 }
 
 #[derive(Default)]
@@ -324,7 +338,10 @@ impl History {
             for value in values {
                 match value {
                     serde_json::Value::String(text) => {
-                        entries.push(HistoryEntry { text, cwd: String::new() });
+                        entries.push(HistoryEntry {
+                            text,
+                            cwd: String::new(),
+                        });
                     }
                     serde_json::Value::Object(map) => {
                         if let Some(text) = map.get("text").and_then(|v| v.as_str()) {
@@ -333,14 +350,22 @@ impl History {
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("")
                                 .to_string();
-                            entries.push(HistoryEntry { text: text.to_string(), cwd });
+                            entries.push(HistoryEntry {
+                                text: text.to_string(),
+                                cwd,
+                            });
                         }
                     }
                     _ => {}
                 }
             }
         }
-        Self { entries, at: None, draft: String::new(), cwd: String::new() }
+        Self {
+            entries,
+            at: None,
+            draft: String::new(),
+            cwd: String::new(),
+        }
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
@@ -483,7 +508,11 @@ pub fn complete(line: &str, cursor: usize, files: &[String]) -> Option<Completio
                 desc: (*desc).into(),
             })
             .collect();
-        return (!items.is_empty()).then_some(Completion { start: 0, end: cursor, items });
+        return (!items.is_empty()).then_some(Completion {
+            start: 0,
+            end: cursor,
+            items,
+        });
     }
 
     let chars: Vec<char> = line.chars().collect();
@@ -530,8 +559,16 @@ pub fn complete(line: &str, cursor: usize, files: &[String]) -> Option<Completio
             let folder = path.ends_with('/');
             Suggest {
                 label: path.clone(),
-                insert: if folder { format!("@{path}") } else { format!("@{path} ") },
-                desc: if folder { "folder".to_string() } else { String::new() },
+                insert: if folder {
+                    format!("@{path}")
+                } else {
+                    format!("@{path} ")
+                },
+                desc: if folder {
+                    "folder".to_string()
+                } else {
+                    String::new()
+                },
             }
         })
         .collect();
@@ -707,7 +744,11 @@ mod tests {
         h.push("multi\nline");
         h.save(&path).unwrap();
         let loaded = History::load(&path);
-        let texts: Vec<&str> = loaded.entries.iter().map(|entry| entry.text.as_str()).collect();
+        let texts: Vec<&str> = loaded
+            .entries
+            .iter()
+            .map(|entry| entry.text.as_str())
+            .collect();
         assert_eq!(texts, ["/help", "multi\nline"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -758,6 +799,12 @@ mod tests {
         let cursor = line.chars().count() - " please".chars().count();
         let c = complete(line, cursor, &files).unwrap();
         assert_eq!(c.items[0].insert, "@src/main.rs ");
-        assert_eq!(line.chars().skip(c.start).take(c.end - c.start).collect::<String>(), "@src/ma");
+        assert_eq!(
+            line.chars()
+                .skip(c.start)
+                .take(c.end - c.start)
+                .collect::<String>(),
+            "@src/ma"
+        );
     }
 }

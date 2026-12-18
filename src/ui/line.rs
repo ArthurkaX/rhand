@@ -14,7 +14,10 @@ pub struct Span {
 
 impl Span {
     pub fn new(text: impl Into<String>, style: Style) -> Self {
-        Self { text: text.into(), style }
+        Self {
+            text: text.into(),
+            style,
+        }
     }
 }
 
@@ -25,7 +28,9 @@ pub struct LogLine {
 
 impl LogLine {
     pub fn new(text: impl Into<String>, style: Style) -> Self {
-        Self { spans: vec![Span::new(text, style)] }
+        Self {
+            spans: vec![Span::new(text, style)],
+        }
     }
 
     pub fn from_spans(spans: Vec<Span>) -> Self {
@@ -128,7 +133,9 @@ pub fn clean(text: &str, start: usize) -> String {
 }
 
 pub fn accent() -> Style {
-    Style::new().fg(theme::current().accent).add_modifier(Modifier::BOLD)
+    Style::new()
+        .fg(theme::current().accent)
+        .add_modifier(Modifier::BOLD)
 }
 
 pub fn accent_plain() -> Style {
@@ -144,7 +151,9 @@ pub fn text() -> Style {
 }
 
 pub fn bold() -> Style {
-    Style::new().fg(theme::current().text).add_modifier(Modifier::BOLD)
+    Style::new()
+        .fg(theme::current().text)
+        .add_modifier(Modifier::BOLD)
 }
 
 pub fn dim() -> Style {
@@ -180,7 +189,9 @@ pub fn number() -> Style {
 }
 
 pub fn italic_dim() -> Style {
-    Style::new().fg(theme::current().dim).add_modifier(Modifier::ITALIC)
+    Style::new()
+        .fg(theme::current().dim)
+        .add_modifier(Modifier::ITALIC)
 }
 
 pub fn code() -> Style {
@@ -206,7 +217,10 @@ pub fn shimmer(text: &str, base: Style, phase: f64) -> Vec<Span> {
         .enumerate()
         .map(|(i, ch)| {
             let wave = ((i as f64 * 0.35 - phase * 4.0).sin() * 0.5 + 0.5).powi(3);
-            Span::new(ch.to_string(), Style::new().fg(blend(base_color, accent, wave * 0.8)))
+            Span::new(
+                ch.to_string(),
+                Style::new().fg(blend(base_color, accent, wave * 0.8)),
+            )
         })
         .collect()
 }
@@ -215,7 +229,6 @@ pub fn band() -> Style {
     Style::new().bg(theme::current().band)
 }
 
-
 /// Wraps styled spans to `width` cells, putting `first` on the first line and
 /// `rest` on every continuation line. Words longer than the available space are
 /// broken; tabs become four spaces; explicit newlines force a break.
@@ -223,7 +236,11 @@ pub fn wrap(spans: &[Span], width: usize, first: &[Span], rest: &[Span]) -> Vec<
     let width = width.max(1);
     let first_w = spans_width(first);
     let rest_w = spans_width(rest);
-    let avail = |rows: usize| width.saturating_sub(if rows == 0 { first_w } else { rest_w }).max(1);
+    let avail = |rows: usize| {
+        width
+            .saturating_sub(if rows == 0 { first_w } else { rest_w })
+            .max(1)
+    };
 
     let mut tokens: Vec<Vec<(char, Style)>> = Vec::new();
     let mut word: Vec<(char, Style)> = Vec::new();
@@ -327,13 +344,19 @@ mod tests {
         let spans = [Span::new("hello world", Style::default())];
         let first = [Span::new("> ", Style::default())];
         let rest = [Span::new("  ", Style::default())];
-        assert_eq!(plain(&wrap(&spans, 10, &first, &rest)), ["> hello", "  world"]);
+        assert_eq!(
+            plain(&wrap(&spans, 10, &first, &rest)),
+            ["> hello", "  world"]
+        );
     }
 
     #[test]
     fn breaks_long_words_and_keeps_newlines() {
         let spans = [Span::new("abcdefghij\nx", Style::default())];
-        assert_eq!(plain(&wrap(&spans, 4, &[], &[])), ["abcd", "efgh", "ij", "x"]);
+        assert_eq!(
+            plain(&wrap(&spans, 4, &[], &[])),
+            ["abcd", "efgh", "ij", "x"]
+        );
     }
 
     #[test]
@@ -358,7 +381,10 @@ mod tests {
         );
         let spans = shimmer("Running", Style::new(), 1.0);
         assert_eq!(spans.len(), 7);
-        assert_eq!(spans.iter().map(|s| s.text.as_str()).collect::<String>(), "Running");
+        assert_eq!(
+            spans.iter().map(|s| s.text.as_str()).collect::<String>(),
+            "Running"
+        );
     }
 
     #[test]

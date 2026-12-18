@@ -98,11 +98,16 @@ pub fn base() -> PathBuf {
 }
 
 pub fn id_of(dir: &Path) -> String {
-    dir.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default()
+    dir.file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default()
 }
 
 pub fn now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 pub fn save_meta(dir: &Path, meta: &Meta) -> Result<()> {
@@ -127,7 +132,8 @@ pub fn load_transcript(dir: &Path) -> Result<Vec<Msg>> {
 
 fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
     }
     let bytes = serde_json::to_vec(value).context("serializing the session")?;
     let tmp = path.with_extension("tmp");
@@ -136,7 +142,8 @@ fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
 }
 
 fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
-    let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let text =
+        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))
 }
 
@@ -166,7 +173,12 @@ pub fn list_in(base: &Path, cwd: Option<&Path>) -> Vec<Entry> {
         }
         found.push(Entry { meta, dir });
     }
-    found.sort_by(|a, b| b.meta.updated.cmp(&a.meta.updated).then_with(|| b.meta.id.cmp(&a.meta.id)));
+    found.sort_by(|a, b| {
+        b.meta
+            .updated
+            .cmp(&a.meta.updated)
+            .then_with(|| b.meta.id.cmp(&a.meta.id))
+    });
     found
 }
 
@@ -209,7 +221,9 @@ pub fn rename(dir: &Path, title: &str) -> Result<()> {
 
 /// Moves a session to `<base>/.trash/` so a mistaken delete can come back.
 pub fn trash(dir: &Path) -> Result<PathBuf> {
-    let base = dir.parent().context("the session directory has no parent")?;
+    let base = dir
+        .parent()
+        .context("the session directory has no parent")?;
     let trash = base.join(".trash");
     std::fs::create_dir_all(&trash).with_context(|| format!("creating {}", trash.display()))?;
     let mut target = trash.join(id_of(dir));
@@ -223,7 +237,11 @@ pub fn trash(dir: &Path) -> Result<PathBuf> {
 
 /// The auto-title of a session: the first line of its first task.
 pub fn title_from(task: &str) -> String {
-    let line = task.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or("");
+    let line = task
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
     let words = line.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut title: String = words.chars().take(60).collect();
     if words.chars().count() > 60 {
@@ -246,7 +264,10 @@ pub fn state_home() -> PathBuf {
 
 /// Local timestamp `YYYYMMDD-HHMMSS`.
 pub fn timestamp(t: SystemTime) -> String {
-    let secs = t.duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) as i64;
+    let secs = t
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0) as i64;
     format_fields(civil(secs + local_offset(secs)))
 }
 
@@ -343,15 +364,26 @@ mod tests {
             Msg {
                 role: Role::Assistant,
                 blocks: vec![
-                    Block::Thinking(json!({"type": "thinking", "thinking": "hmm", "signature": "s"})),
+                    Block::Thinking(
+                        json!({"type": "thinking", "thinking": "hmm", "signature": "s"}),
+                    ),
                     Block::Text("running".into()),
-                    Block::ToolUse { id: "tu_1".into(), name: "bash".into(), input: json!({"command": "ls"}) },
+                    Block::ToolUse {
+                        id: "tu_1".into(),
+                        name: "bash".into(),
+                        input: json!({"command": "ls"}),
+                    },
                 ],
             },
             Msg {
                 role: Role::User,
                 blocks: vec![
-                    Block::ToolResult { id: "tu_1".into(), n: 1, content: "#1 exit=0 0.1s\nfile".into(), is_error: false },
+                    Block::ToolResult {
+                        id: "tu_1".into(),
+                        n: 1,
+                        content: "#1 exit=0 0.1s\nfile".into(),
+                        is_error: false,
+                    },
                     Block::Text("[meter] context 1/2".into()),
                 ],
             },
@@ -361,7 +393,12 @@ mod tests {
         assert_eq!(loaded.len(), 3);
         assert_eq!(loaded[0].role, Role::User);
         match &loaded[2].blocks[0] {
-            Block::ToolResult { id, n, content, is_error } => {
+            Block::ToolResult {
+                id,
+                n,
+                content,
+                is_error,
+            } => {
                 assert_eq!((id.as_str(), *n, is_error), ("tu_1", 1, &false));
                 assert!(content.starts_with("#1 exit=0"));
             }
@@ -378,7 +415,11 @@ mod tests {
         meta_with(&base, "20260101-120000", "/two", "elsewhere", 30);
         let empty = base.join("20260101-130000");
         std::fs::create_dir_all(&empty).unwrap();
-        save_meta(&empty, &Meta::fresh("20260101-130000".into(), Path::new("/one"), "m")).unwrap();
+        save_meta(
+            &empty,
+            &Meta::fresh("20260101-130000".into(), Path::new("/one"), "m"),
+        )
+        .unwrap();
         std::fs::create_dir_all(base.join(".trash")).unwrap();
 
         let one = list_in(&base, Some(Path::new("/one")));
@@ -394,11 +435,20 @@ mod tests {
         let base = temp();
         meta_with(&base, "20260101-100000", "/one", "first", 10);
         meta_with(&base, "20260101-110000", "/one", "second", 20);
-        assert_eq!(find_in(&base, "20260101-110000").unwrap().meta.title, "second");
-        assert_eq!(find_in(&base, "20260101-1100").unwrap().meta.title, "second");
+        assert_eq!(
+            find_in(&base, "20260101-110000").unwrap().meta.title,
+            "second"
+        );
+        assert_eq!(
+            find_in(&base, "20260101-1100").unwrap().meta.title,
+            "second"
+        );
         assert!(find_in(&base, "-1000").unwrap().meta.id.ends_with("100000"));
         assert!(find_in(&base, "nope").is_err());
-        assert!(find_in(&base, "0").is_err(), "an ambiguous query must complain");
+        assert!(
+            find_in(&base, "0").is_err(),
+            "an ambiguous query must complain"
+        );
         let _ = std::fs::remove_dir_all(base);
     }
 

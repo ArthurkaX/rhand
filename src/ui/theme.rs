@@ -101,7 +101,11 @@ pub fn detect(setting: Option<&str>) -> Mode {
 /// Background from `COLORFGBG` ("15;0"): the last field is the background.
 pub fn colorfgbg(value: Option<&str>) -> Option<Mode> {
     let bg: i64 = value?.split(';').next_back()?.trim().parse().ok()?;
-    Some(if bg == 7 || bg == 15 { Mode::Light } else { Mode::Dark })
+    Some(if bg == 7 || bg == 15 {
+        Mode::Light
+    } else {
+        Mode::Dark
+    })
 }
 
 /// The background colour from an OSC 11 reply (`rgb:rrrr/gggg/bbbb`).
@@ -113,7 +117,11 @@ pub fn parse_osc11(reply: &str) -> Option<Mode> {
     let g = part(parts.next()?)?;
     let b = part(parts.next()?)?;
     let luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-    Some(if luminance > 0.5 { Mode::Light } else { Mode::Dark })
+    Some(if luminance > 0.5 {
+        Mode::Light
+    } else {
+        Mode::Dark
+    })
 }
 
 fn part(text: &str) -> Option<f64> {
@@ -142,7 +150,10 @@ fn ask_osc11() -> Option<Mode> {
     while Instant::now() < deadline && !ends(&reply) {
         let left = deadline.saturating_duration_since(Instant::now());
         let mut fds = [nix::poll::PollFd::new(fd, nix::poll::PollFlags::POLLIN)];
-        let ready = nix::poll::poll(&mut fds, nix::poll::PollTimeout::try_from(left).unwrap_or(nix::poll::PollTimeout::ZERO));
+        let ready = nix::poll::poll(
+            &mut fds,
+            nix::poll::PollTimeout::try_from(left).unwrap_or(nix::poll::PollTimeout::ZERO),
+        );
         match ready {
             Ok(n) if n > 0 => {
                 let mut buf = [0u8; 64];
@@ -170,8 +181,14 @@ mod tests {
 
     #[test]
     fn reads_a_background_from_an_osc_reply() {
-        assert_eq!(parse_osc11("\x1b]11;rgb:0000/0000/0000\x07"), Some(Mode::Dark));
-        assert_eq!(parse_osc11("\x1b]11;rgb:ffff/ffff/ffff\x1b\\"), Some(Mode::Light));
+        assert_eq!(
+            parse_osc11("\x1b]11;rgb:0000/0000/0000\x07"),
+            Some(Mode::Dark)
+        );
+        assert_eq!(
+            parse_osc11("\x1b]11;rgb:ffff/ffff/ffff\x1b\\"),
+            Some(Mode::Light)
+        );
         assert_eq!(parse_osc11("rgb:f5f5/f5f5/f2f2"), Some(Mode::Light));
         assert_eq!(parse_osc11("rgb:1a1a/1a1a/1e1e"), Some(Mode::Dark));
         assert_eq!(parse_osc11("nothing"), None);
@@ -195,7 +212,13 @@ mod tests {
 
     #[test]
     fn the_palettes_have_truecolor() {
-        assert!(matches!(palette(Mode::Dark).accent, Color::Rgb(0xA4, 0x8B, 0xFF)));
-        assert!(matches!(palette(Mode::Light).band, Color::Rgb(0xE9, 0xE9, 0xE4)));
+        assert!(matches!(
+            palette(Mode::Dark).accent,
+            Color::Rgb(0xA4, 0x8B, 0xFF)
+        ));
+        assert!(matches!(
+            palette(Mode::Light).band,
+            Color::Rgb(0xE9, 0xE9, 0xE4)
+        ));
     }
 }

@@ -45,7 +45,9 @@ impl Anthropic {
         let body = build_body(&self.cfg, system, history, tools);
         let payload = serde_json::to_vec(&body).context("serializing request")?;
         let hdrs = headers(&self.cfg)?;
-        let resp = provider::send_with_retries(&self.client, &url, hdrs, &payload, "Anthropic", progress).await?;
+        let resp =
+            provider::send_with_retries(&self.client, &url, hdrs, &payload, "Anthropic", progress)
+                .await?;
         read_stream(resp, progress).await
     }
 }
@@ -53,7 +55,10 @@ impl Anthropic {
 fn is_official(base_url: &str) -> bool {
     reqwest::Url::parse(base_url)
         .ok()
-        .and_then(|u| u.host_str().map(|h| h.eq_ignore_ascii_case("api.anthropic.com")))
+        .and_then(|u| {
+            u.host_str()
+                .map(|h| h.eq_ignore_ascii_case("api.anthropic.com"))
+        })
         .unwrap_or(false)
 }
 
@@ -64,8 +69,8 @@ fn headers(cfg: &Config) -> Result<HeaderMap> {
             .context("API key is not a valid header value")?;
         h.insert(AUTHORIZATION, v);
     } else {
-        let key = HeaderValue::from_str(&cfg.api_key)
-            .context("API key is not a valid header value")?;
+        let key =
+            HeaderValue::from_str(&cfg.api_key).context("API key is not a valid header value")?;
         h.insert("x-api-key", key);
     }
     h.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
@@ -93,9 +98,15 @@ fn messages_json(history: &[Msg]) -> Vec<Value> {
                 }
                 Block::Thinking(v) => content.push(v.clone()),
                 Block::ToolUse { id, name, input } => {
-                    content.push(json!({"type": "tool_use", "id": id, "name": name, "input": input}));
+                    content
+                        .push(json!({"type": "tool_use", "id": id, "name": name, "input": input}));
                 }
-                Block::ToolResult { id, content: c, is_error, .. } => {
+                Block::ToolResult {
+                    id,
+                    content: c,
+                    is_error,
+                    ..
+                } => {
                     content.push(json!({
                         "type": "tool_result",
                         "tool_use_id": id,
@@ -178,10 +189,17 @@ fn usage_of(v: &Value) -> Usage {
 enum Acc {
     Thinking(Value),
     Text(String),
-    ToolUse { id: String, name: String, json: String },
+    ToolUse {
+        id: String,
+        name: String,
+        json: String,
+    },
 }
 
-async fn read_stream(resp: reqwest::Response, progress: &mut dyn FnMut(provider::Progress<'_>)) -> Result<Reply> {
+async fn read_stream(
+    resp: reqwest::Response,
+    progress: &mut dyn FnMut(provider::Progress<'_>),
+) -> Result<Reply> {
     let mut stream = resp.bytes_stream();
     let mut parser = SseParser::new();
     let mut accs: Vec<Option<Acc>> = Vec::new();
@@ -191,15 +209,37 @@ async fn read_stream(resp: reqwest::Response, progress: &mut dyn FnMut(provider:
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.context("reading response stream")?;
         for ev in parser.push(&chunk) {
-            handle_event(&ev.event, &ev.data, &mut accs, &mut usage, &mut stop_reason, progress)?;
+            handle_event(
+                &ev.event,
+                &ev.data,
+                &mut accs,
+                &mut usage,
+                &mut stop_reason,
+                progress,
+            )?;
         }
     }
     for ev in parser.finish() {
-        handle_event(&ev.event, &ev.data, &mut accs, &mut usage, &mut stop_reason, progress)?;
+        handle_event(
+            &ev.event,
+            &ev.data,
+            &mut accs,
+            &mut usage,
+            &mut stop_reason,
+            progress,
+        )?;
     }
 
-    let blocks = accs.into_iter().flatten().filter_map(finish_block).collect::<Vec<_>>();
-    Ok(Reply { blocks, stop_reason, usage })
+    let blocks = accs
+        .into_iter()
+        .flatten()
+        .filter_map(finish_block)
+        .collect::<Vec<_>>();
+    Ok(Reply {
+        blocks,
+        stop_reason,
+        usage,
+    })
 }
 
 fn finish_block(acc: Acc) -> Option<Block> {
@@ -260,12 +300,22 @@ fn handle_event(
                 }
                 "thinking" | "redacted_thinking" => Acc::Thinking(block.clone()),
                 "tool_use" => Acc::ToolUse {
-                    id: block.get("id").and_then(Value::as_str).unwrap_or_default().to_string(),
-                    name: block.get("name").and_then(Value::as_str).unwrap_or_default().to_string(),
+                    id: block
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    name: block
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
                     json: String::new(),
                 },
                 other => {
-                    progress(provider::Progress::Notice(&format!("ignoring content block type {other:?}")));
+                    progress(provider::Progress::Notice(&format!(
+                        "ignoring content block type {other:?}"
+                    )));
                     if accs.len() <= idx {
                         accs.resize_with(idx + 1, || None);
                     }
@@ -294,7 +344,10 @@ fn handle_event(
                             let piece = delta.get("thinking").and_then(Value::as_str).unwrap_or("");
                             if let Some(obj) = obj {
                                 let cur = obj.get("thinking").and_then(Value::as_str).unwrap_or("");
-                                obj.insert("thinking".into(), Value::String(format!("{cur}{piece}")));
+                                obj.insert(
+                                    "thinking".into(),
+                                    Value::String(format!("{cur}{piece}")),
+                                );
                             }
                         }
                         "signature_delta" => {
@@ -307,7 +360,12 @@ fn handle_event(
                     }
                 }
                 Some(Acc::ToolUse { json, .. }) if ty == "input_json_delta" => {
-                    json.push_str(delta.get("partial_json").and_then(Value::as_str).unwrap_or(""));
+                    json.push_str(
+                        delta
+                            .get("partial_json")
+                            .and_then(Value::as_str)
+                            .unwrap_or(""),
+                    );
                 }
                 _ => {}
             }
@@ -344,9 +402,15 @@ mod tests {
             Msg {
                 role: Role::Assistant,
                 blocks: vec![
-                    Block::Thinking(json!({"type": "thinking", "thinking": "hmm", "signature": "sig"})),
+                    Block::Thinking(
+                        json!({"type": "thinking", "thinking": "hmm", "signature": "sig"}),
+                    ),
                     Block::Text("running".into()),
-                    Block::ToolUse { id: "tu_1".into(), name: "bash".into(), input: json!({"command": "ls"}) },
+                    Block::ToolUse {
+                        id: "tu_1".into(),
+                        name: "bash".into(),
+                        input: json!({"command": "ls"}),
+                    },
                 ],
             },
             Msg {
@@ -385,11 +449,19 @@ mod tests {
     #[test]
     fn configured_headers_are_sent() {
         let mut cfg = crate::config::test_config();
-        cfg.headers.insert("x-custom-session", HeaderValue::from_static("ses_1"));
-        cfg.headers.insert("anthropic-version", HeaderValue::from_static("custom"));
+        cfg.headers
+            .insert("x-custom-session", HeaderValue::from_static("ses_1"));
+        cfg.headers
+            .insert("anthropic-version", HeaderValue::from_static("custom"));
         let hdrs = headers(&cfg).unwrap();
-        assert_eq!(hdrs.get("x-custom-session").unwrap().to_str().unwrap(), "ses_1");
-        assert_eq!(hdrs.get("anthropic-version").unwrap().to_str().unwrap(), "custom");
+        assert_eq!(
+            hdrs.get("x-custom-session").unwrap().to_str().unwrap(),
+            "ses_1"
+        );
+        assert_eq!(
+            hdrs.get("anthropic-version").unwrap().to_str().unwrap(),
+            "custom"
+        );
     }
 
     #[test]
@@ -430,7 +502,12 @@ mod tests {
         assert_eq!(u.prompt(), 1000);
         // Cached tokens are counted once: 100 + 900 + 50, not 1000 + 900 + 50.
         assert_eq!(u.context(), 1050);
-        let price = crate::config::Price { input: 4.0, output: 20.0, cache_read: 0.2, cache_write: 5.0 };
+        let price = crate::config::Price {
+            input: 4.0,
+            output: 20.0,
+            cache_read: 0.2,
+            cache_write: 5.0,
+        };
         let expected = (100.0 * 4.0 + 900.0 * 0.2 + 50.0 * 20.0) / 1_000_000.0;
         assert!((u.cost(&price) - expected).abs() < 1e-12);
     }
@@ -458,25 +535,59 @@ mod tests {
             }
         };
         let evs = [
-            ("message_start", r#"{"message":{"usage":{"input_tokens":10,"cache_read_input_tokens":4}}}"#),
-            ("content_block_start", r#"{"index":0,"content_block":{"type":"thinking","thinking":""}}"#),
-            ("content_block_delta", r#"{"index":0,"delta":{"type":"thinking_delta","thinking":"pondering"}}"#),
-            ("content_block_delta", r#"{"index":0,"delta":{"type":"signature_delta","signature":"abc"}}"#),
+            (
+                "message_start",
+                r#"{"message":{"usage":{"input_tokens":10,"cache_read_input_tokens":4}}}"#,
+            ),
+            (
+                "content_block_start",
+                r#"{"index":0,"content_block":{"type":"thinking","thinking":""}}"#,
+            ),
+            (
+                "content_block_delta",
+                r#"{"index":0,"delta":{"type":"thinking_delta","thinking":"pondering"}}"#,
+            ),
+            (
+                "content_block_delta",
+                r#"{"index":0,"delta":{"type":"signature_delta","signature":"abc"}}"#,
+            ),
             ("content_block_stop", r#"{"index":0}"#),
-            ("content_block_start", r#"{"index":1,"content_block":{"type":"text","text":""}}"#),
-            ("content_block_delta", r#"{"index":1,"delta":{"type":"text_delta","text":"hi"}}"#),
+            (
+                "content_block_start",
+                r#"{"index":1,"content_block":{"type":"text","text":""}}"#,
+            ),
+            (
+                "content_block_delta",
+                r#"{"index":1,"delta":{"type":"text_delta","text":"hi"}}"#,
+            ),
             ("content_block_stop", r#"{"index":1}"#),
-            ("content_block_start", r#"{"index":2,"content_block":{"type":"tool_use","id":"tu_9","name":"bash","input":{}}}"#),
-            ("content_block_delta", r#"{"index":2,"delta":{"type":"input_json_delta","partial_json":"{\"command\":"}}"#),
-            ("content_block_delta", r#"{"index":2,"delta":{"type":"input_json_delta","partial_json":"\"ls\"}"}}"#),
+            (
+                "content_block_start",
+                r#"{"index":2,"content_block":{"type":"tool_use","id":"tu_9","name":"bash","input":{}}}"#,
+            ),
+            (
+                "content_block_delta",
+                r#"{"index":2,"delta":{"type":"input_json_delta","partial_json":"{\"command\":"}}"#,
+            ),
+            (
+                "content_block_delta",
+                r#"{"index":2,"delta":{"type":"input_json_delta","partial_json":"\"ls\"}"}}"#,
+            ),
             ("content_block_stop", r#"{"index":2}"#),
-            ("message_delta", r#"{"delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":7}}"#),
+            (
+                "message_delta",
+                r#"{"delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":7}}"#,
+            ),
         ];
         for (e, d) in evs {
             handle_event(e, d, &mut accs, &mut usage, &mut stop, &mut progress).unwrap();
         }
         let reply = Reply {
-            blocks: accs.into_iter().flatten().filter_map(finish_block).collect(),
+            blocks: accs
+                .into_iter()
+                .flatten()
+                .filter_map(finish_block)
+                .collect(),
             stop_reason: stop,
             usage,
         };

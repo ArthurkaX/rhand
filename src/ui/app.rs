@@ -19,6 +19,7 @@ use crate::history::{Block as MsgBlock, Msg, Role};
 use crate::session::Meta;
 use crate::snapshots::Snapshots;
 use crate::ui::feed::{Feed, Item, NoticeKind, Receipt};
+use crate::ui::format;
 use crate::ui::format::{
     bar_width, code_blocks, duration, label_text, levels_text, send_to_clipboard, tokens_text,
     tool_result,
@@ -27,11 +28,10 @@ use crate::ui::input::{self, Completion, Editor, History};
 use crate::ui::line;
 #[cfg(test)]
 use crate::ui::line::LogLine;
-use crate::ui::format;
 use crate::ui::markdown;
 use crate::ui::overlay::{Outcome, Overlay, Request};
-use crate::ui::theme;
 use crate::ui::repl::{State, Status};
+use crate::ui::theme;
 
 mod nav;
 mod text;
@@ -73,7 +73,11 @@ struct Selection {
 
 impl Selection {
     fn ordered(self) -> ((usize, usize), (usize, usize)) {
-        if self.anchor <= self.head { (self.anchor, self.head) } else { (self.head, self.anchor) }
+        if self.anchor <= self.head {
+            (self.anchor, self.head)
+        } else {
+            (self.head, self.anchor)
+        }
     }
 }
 
@@ -110,7 +114,11 @@ impl Search {
 
     fn older(&mut self) {
         if !self.matches.is_empty() {
-            self.at = if self.at == 0 { self.matches.len() - 1 } else { self.at - 1 };
+            self.at = if self.at == 0 {
+                self.matches.len() - 1
+            } else {
+                self.at - 1
+            };
         }
     }
 
@@ -323,7 +331,10 @@ impl App {
                         Role::Assistant => {
                             if !text.trim().is_empty() {
                                 self.replies.push(text.clone());
-                                self.feed.push(Item::Assistant { text: text.clone(), done: true });
+                                self.feed.push(Item::Assistant {
+                                    text: text.clone(),
+                                    done: true,
+                                });
                             }
                         }
                     },
@@ -333,12 +344,23 @@ impl App {
                         }
                     }
                     MsgBlock::ToolUse { id, input, .. } => {
-                        let command =
-                            input.get("command").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                        let detach = input.get("detach").and_then(|v| v.as_bool()).unwrap_or(false);
+                        let command = input
+                            .get("command")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let detach = input
+                            .get("detach")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
                         pending.insert(id.clone(), (command, detach));
                     }
-                    MsgBlock::ToolResult { id, n, content, is_error } => {
+                    MsgBlock::ToolResult {
+                        id,
+                        n,
+                        content,
+                        is_error,
+                    } => {
                         let (command, detach) = pending.remove(id).unwrap_or_default();
                         let result = tool_result(content, *n, *is_error);
                         self.feed.start_tool(*n, command, detach);
@@ -348,7 +370,10 @@ impl App {
             }
         }
         if in_turn {
-            self.feed.push(Item::Receipt { receipt: Receipt::Done, elapsed: Duration::ZERO });
+            self.feed.push(Item::Receipt {
+                receipt: Receipt::Done,
+                elapsed: Duration::ZERO,
+            });
         }
     }
 
@@ -374,8 +399,10 @@ impl App {
     }
 
     fn notice(&mut self, text: impl Into<String>) {
-        self.feed
-            .push(Item::Notice { text: text.into(), kind: NoticeKind::Note });
+        self.feed.push(Item::Notice {
+            text: text.into(),
+            kind: NoticeKind::Note,
+        });
     }
 
     /// Feedback from the event loop after a session change.
@@ -400,15 +427,24 @@ impl App {
     }
 
     pub(super) fn say(&mut self, text: impl Into<String>) {
-        self.feed.push(Item::Notice { text: text.into(), kind: NoticeKind::Note });
+        self.feed.push(Item::Notice {
+            text: text.into(),
+            kind: NoticeKind::Note,
+        });
     }
 
     pub(super) fn say_ok(&mut self, text: impl Into<String>) {
-        self.feed.push(Item::Notice { text: text.into(), kind: NoticeKind::Ok });
+        self.feed.push(Item::Notice {
+            text: text.into(),
+            kind: NoticeKind::Ok,
+        });
     }
 
     pub(super) fn say_warn(&mut self, text: impl Into<String>) {
-        self.feed.push(Item::Notice { text: text.into(), kind: NoticeKind::Warn });
+        self.feed.push(Item::Notice {
+            text: text.into(),
+            kind: NoticeKind::Warn,
+        });
     }
 
     pub(super) fn clear_flash(&mut self) {
@@ -470,8 +506,15 @@ impl App {
         self.turn_start = Some(Instant::now());
         self.last_event = Instant::now();
         self.live_tail.clear();
-        self.phase = Phase::Running { command: command.to_string(), started: Instant::now() };
-        self.feed.push(Item::Shell { command: command.to_string(), output: String::new(), exit: None });
+        self.phase = Phase::Running {
+            command: command.to_string(),
+            started: Instant::now(),
+        };
+        self.feed.push(Item::Shell {
+            command: command.to_string(),
+            output: String::new(),
+            exit: None,
+        });
         self.scroll = 0;
         self.selection = None;
         self.focused_message = None;
@@ -576,7 +619,8 @@ impl App {
             self.next_paste += 1;
             let n = self.next_paste;
             self.pastes.insert(n, data);
-            self.input.insert_str(&format!("[Pasted text #{n} +{lines} lines] "));
+            self.input
+                .insert_str(&format!("[Pasted text #{n} +{lines} lines] "));
         } else {
             self.input.insert_str(&data);
         }
@@ -597,8 +641,10 @@ impl App {
     }
 
     pub(super) fn show_error(&mut self, text: impl Into<String>) {
-        self.feed
-            .push(Item::Notice { text: text.into(), kind: NoticeKind::Warn });
+        self.feed.push(Item::Notice {
+            text: text.into(),
+            kind: NoticeKind::Warn,
+        });
     }
 
     pub(super) fn open_picker(&mut self, startup: bool) {
@@ -640,7 +686,10 @@ impl App {
     }
 
     pub(super) fn end_turn(&mut self, outcome: &TurnOutcome) {
-        let elapsed = self.turn_start.map(|start| start.elapsed()).unwrap_or_default();
+        let elapsed = self
+            .turn_start
+            .map(|start| start.elapsed())
+            .unwrap_or_default();
         self.turn_start = None;
         self.phase = Phase::Idle;
         self.streamed = 0;
@@ -784,7 +833,10 @@ impl App {
                 self.clear_input_to_history("Cleared");
                 return Action::None;
             }
-            if self.ctrl_c.is_some_and(|at| at.elapsed() < Duration::from_millis(1500)) {
+            if self
+                .ctrl_c
+                .is_some_and(|at| at.elapsed() < Duration::from_millis(1500))
+            {
                 return Action::Quit;
             }
             self.ctrl_c = Some(Instant::now());
@@ -798,7 +850,10 @@ impl App {
                 return Action::None;
             }
             if self.busy() {
-                if self.ctrl_d.is_some_and(|at| at.elapsed() < Duration::from_secs(3)) {
+                if self
+                    .ctrl_d
+                    .is_some_and(|at| at.elapsed() < Duration::from_secs(3))
+                {
                     return Action::Quit;
                 }
                 self.ctrl_d = Some(Instant::now());
@@ -879,14 +934,20 @@ impl App {
                 return Action::Interrupt;
             }
             if !self.input.is_blank() {
-                if self.esc_at.is_some_and(|at| at.elapsed() < Duration::from_secs(1)) {
+                if self
+                    .esc_at
+                    .is_some_and(|at| at.elapsed() < Duration::from_secs(1))
+                {
                     self.clear_input_to_history("Cleared");
                     self.esc_at = None;
                 } else {
                     self.esc_at = Some(Instant::now());
                     self.flash("Esc again to clear the input");
                 }
-            } else if self.esc_at.is_some_and(|at| at.elapsed() < Duration::from_secs(1)) {
+            } else if self
+                .esc_at
+                .is_some_and(|at| at.elapsed() < Duration::from_secs(1))
+            {
                 self.esc_at = None;
                 self.requests.push_back(Request::ListTurns);
             } else {
@@ -958,7 +1019,11 @@ impl App {
             }
             KeyCode::Char('o') if ctrl => {
                 let expanded = self.feed.toggle_expanded();
-                self.flash(if expanded { "every command and its output" } else { "summaries" });
+                self.flash(if expanded {
+                    "every command and its output"
+                } else {
+                    "summaries"
+                });
             }
             KeyCode::Char('a') if ctrl => self.input.home(),
             KeyCode::Char('e') if ctrl => self.input.end(),
@@ -1175,7 +1240,9 @@ impl App {
                 "rename" if arg.is_empty() => {
                     self.overlay = Overlay::prompt_rename_current(&self.title);
                 }
-                "rename" => self.requests.push_back(Request::RenameCurrent(arg.to_string())),
+                "rename" => self
+                    .requests
+                    .push_back(Request::RenameCurrent(arg.to_string())),
                 "diff" => self.show_diff(arg),
                 "undo" => self.preview_undo(),
                 "copy" => self.copy_command(arg),
@@ -1231,11 +1298,17 @@ impl App {
         }
         let entries = snaps.checkpoints();
         let Some(last) = entries.last() else {
-            self.say("Nothing to compare with yet: the files are recorded when you send a message.");
+            self.say(
+                "Nothing to compare with yet: the files are recorded when you send a message.",
+            );
             return;
         };
         let every = arg == "all" || arg.starts_with("all ");
-        let path = if every { arg.strip_prefix("all").unwrap_or("").trim() } else { arg.trim() };
+        let path = if every {
+            arg.strip_prefix("all").unwrap_or("").trim()
+        } else {
+            arg.trim()
+        };
         let base = if every { &entries[0] } else { last };
         let text = match snaps.diff(&base.commit, (!path.is_empty()).then_some(path)) {
             Ok(text) => text,
@@ -1244,13 +1317,21 @@ impl App {
                 return;
             }
         };
-        let which = if every && entries.len() > 1 { "your first message" } else { "your last message" };
+        let which = if every && entries.len() > 1 {
+            "your first message"
+        } else {
+            "your last message"
+        };
         let mut since = format!("since {which}, “{}”", label_text(&base.label));
         if !every && entries.len() > 1 {
             since.push_str(" (/diff all: the whole session)");
         }
         if text.trim().is_empty() {
-            let where_ = if path.is_empty() { String::new() } else { format!(" in {path}") };
+            let where_ = if path.is_empty() {
+                String::new()
+            } else {
+                format!(" in {path}")
+            };
             self.say(format!("No file changes {since}{where_}."));
         } else {
             self.feed.push(Item::Diff { since, text });
@@ -1298,7 +1379,10 @@ impl App {
         if changes.len() > 30 {
             listing.push_str(&format!("\n  … {} more", changes.len() - 30));
         }
-        self.feed.push(Item::Notice { text: listing, kind: NoticeKind::Note });
+        self.feed.push(Item::Notice {
+            text: listing,
+            kind: NoticeKind::Note,
+        });
         self.overlay = Overlay::confirm_undo(&label, &last.commit);
     }
 
@@ -1314,7 +1398,11 @@ impl App {
             self.say_warn("Use /copy, /copy N (the Nth reply from the end) or /copy code.");
             return;
         }
-        let n = if nth.is_empty() { 1 } else { nth.parse::<usize>().unwrap_or(0) };
+        let n = if nth.is_empty() {
+            1
+        } else {
+            nth.parse::<usize>().unwrap_or(0)
+        };
         if self.replies.is_empty() {
             self.say("No reply to copy yet.");
             return;
@@ -1329,7 +1417,11 @@ impl App {
             return;
         }
         let text = self.replies[self.replies.len() - n].clone();
-        let which = if n == 1 { "last reply".to_string() } else { format!("reply {n} from the end") };
+        let which = if n == 1 {
+            "last reply".to_string()
+        } else {
+            format!("reply {n} from the end")
+        };
         if code {
             let blocks = code_blocks(&text);
             if blocks.is_empty() {
@@ -1369,13 +1461,20 @@ impl App {
         if EFFORTS.contains(&arg) {
             self.requests.push_back(Request::SetEffort(arg.to_string()));
         } else {
-            self.say_warn(format!("{} takes the effort {}", self.model, levels_text(&EFFORTS)));
+            self.say_warn(format!(
+                "{} takes the effort {}",
+                self.model,
+                levels_text(&EFFORTS)
+            ));
         }
     }
 
     fn show_status(&mut self) {
         let pct = if self.window > 0 {
-            format!(" ({:.0}%)", self.context as f64 / self.window as f64 * 100.0)
+            format!(
+                " ({:.0}%)",
+                self.context as f64 / self.window as f64 * 100.0
+            )
         } else {
             String::new()
         };
@@ -1389,16 +1488,29 @@ impl App {
             Some(reason) => reason.to_string(),
             None => {
                 let count = snaps.checkpoints().len();
-                format!("{count} checkpoint{} · /diff, /undo", if count == 1 { "" } else { "s" })
+                format!(
+                    "{count} checkpoint{} · /diff, /undo",
+                    if count == 1 { "" } else { "s" }
+                )
             }
         };
         let effort = self.effort.as_deref().unwrap_or("default");
-        let provider = if self.provider.is_empty() { "?" } else { &self.provider };
+        let provider = if self.provider.is_empty() {
+            "?"
+        } else {
+            &self.provider
+        };
         let rows = vec![
-            ("Model".to_string(), format!("{} · {effort} · {provider}", self.model)),
+            (
+                "Model".to_string(),
+                format!("{} · {effort} · {provider}", self.model),
+            ),
             ("Endpoint".to_string(), self.host.clone()),
             ("Context".to_string(), context),
-            ("Session".to_string(), self.current_session.display().to_string()),
+            (
+                "Session".to_string(),
+                self.current_session.display().to_string(),
+            ),
             ("Folder".to_string(), self.cwd.display().to_string()),
             ("Turns".to_string(), self.turn.to_string()),
             ("Snapshots".to_string(), snapshots),
@@ -1417,7 +1529,9 @@ impl App {
 
     /// True when what is typed already is the selected completion (`/exit`, not `/e`).
     fn flash_active(&self) -> bool {
-        self.flash.as_ref().is_some_and(|(_, until)| Instant::now() < *until)
+        self.flash
+            .as_ref()
+            .is_some_and(|(_, until)| Instant::now() < *until)
     }
 
     fn move_menu(&mut self, step: isize) {
@@ -1431,7 +1545,10 @@ impl App {
 
     fn menu_insert(&self) -> Option<String> {
         let menu = self.menu.as_ref()?;
-        menu.completion.items.get(menu.at).map(|item| item.insert.clone())
+        menu.completion
+            .items
+            .get(menu.at)
+            .map(|item| item.insert.clone())
     }
 
     fn accept_menu(&mut self) {
@@ -1442,7 +1559,8 @@ impl App {
             return;
         };
         let folder = item.insert.ends_with('/');
-        self.input.replace_range(menu.completion.start, menu.completion.end, &item.insert);
+        self.input
+            .replace_range(menu.completion.start, menu.completion.end, &item.insert);
         self.menu = None;
         if folder {
             self.refresh_menu();
@@ -1533,10 +1651,16 @@ impl App {
         let height = self.feed_area.height as usize;
         let selection = self.selection.map(Selection::ordered);
         let (matches, current, query_len) = match &self.search {
-            Some(search) => (search.matches.clone(), search.current(), search.query.chars().count()),
+            Some(search) => (
+                search.matches.clone(),
+                search.current(),
+                search.query.chars().count(),
+            ),
             None => (Vec::new(), None, 0),
         };
-        let band = self.focused_message.and_then(|index| self.feed.user_band_at(index));
+        let band = self
+            .focused_message
+            .and_then(|index| self.feed.user_band_at(index));
         let lines = self.feed.lines(width);
         let total = lines.len();
         self.scroll = self.scroll.min(total.saturating_sub(height));
@@ -1556,14 +1680,13 @@ impl App {
             .map(|(offset, line)| {
                 let index = start + offset;
                 let focused = band.is_some_and(|(first, last)| index >= first && index < last);
-                to_text_line(line, selection, index, &matches, query_len, current, focused)
+                to_text_line(
+                    line, selection, index, &matches, query_len, current, focused,
+                )
             })
             .collect();
         if self.scroll > 0 && !out.is_empty() {
-            let hint = format!(
-                "  ↓ {} newer lines · PgDn or Ctrl-End",
-                self.scroll
-            );
+            let hint = format!("  ↓ {} newer lines · PgDn or Ctrl-End", self.scroll);
             *out.last_mut().expect("a visible line") =
                 TextLine::from(TextSpan::styled(line::cut(&hint, width), line::dim()));
         }
@@ -1571,14 +1694,19 @@ impl App {
     }
 
     fn render_search(&mut self, frame: &mut Frame, area: Rect) {
-        let search = self.search.as_ref().expect("the search row is only drawn while searching");
+        let search = self
+            .search
+            .as_ref()
+            .expect("the search row is only drawn while searching");
         let line = TextLine::from(vec![
             TextSpan::styled("⌕ ", line::accent()),
             TextSpan::styled("search: ", line::dim()),
             TextSpan::styled(search.query.clone(), Style::default()),
         ]);
         frame.render_widget(Paragraph::new(line), area);
-        let x = area.x + (2 + 8 + line::width(&search.query)).min(area.width.saturating_sub(1) as usize) as u16;
+        let x = area.x
+            + (2 + 8 + line::width(&search.query)).min(area.width.saturating_sub(1) as usize)
+                as u16;
         frame.set_cursor_position((x, area.y));
     }
 
@@ -1651,10 +1779,18 @@ impl App {
         let items = &menu.completion.items;
         let total = items.len();
         let count = total.min(8);
-        let start = menu.at.saturating_sub(count / 2).min(total.saturating_sub(count));
-        let label_w = (items.iter().map(|i| line::width(&i.label)).max().unwrap_or(0) + 3)
-            .min(40)
-            .min(width.saturating_sub(4).max(10));
+        let start = menu
+            .at
+            .saturating_sub(count / 2)
+            .min(total.saturating_sub(count));
+        let label_w = (items
+            .iter()
+            .map(|i| line::width(&i.label))
+            .max()
+            .unwrap_or(0)
+            + 3)
+        .min(40)
+        .min(width.saturating_sub(4).max(10));
         let mut lines: Vec<TextLine<'static>> = items
             .iter()
             .enumerate()
@@ -1667,7 +1803,11 @@ impl App {
                     line::accent_plain(),
                 ));
                 let label = line::cut(&item.label, label_w.saturating_sub(1).max(1));
-                let style = if selected { line::accent() } else { Style::default() };
+                let style = if selected {
+                    line::accent()
+                } else {
+                    Style::default()
+                };
                 line.push_span(TextSpan::styled(
                     format!("{label:<width$}", width = label_w),
                     style,
@@ -1675,7 +1815,11 @@ impl App {
                 if !item.desc.is_empty() && width.saturating_sub(label_w + 4) >= 12 {
                     line.push_span(TextSpan::styled(
                         line::cut(&item.desc, width.saturating_sub(label_w + 4)),
-                        if selected { line::accent_plain() } else { line::dim() },
+                        if selected {
+                            line::accent_plain()
+                        } else {
+                            line::dim()
+                        },
                     ));
                 }
                 line
@@ -1713,10 +1857,17 @@ impl App {
 
     fn activity(&self, width: usize) -> Vec<TextLine<'static>> {
         let now = Instant::now();
-        let elapsed = self.turn_start.map(|start| start.elapsed()).unwrap_or_default();
+        let elapsed = self
+            .turn_start
+            .map(|start| start.elapsed())
+            .unwrap_or_default();
         let phase = elapsed.as_secs_f64();
         let pulse = 0.5 + 0.5 * (phase * std::f64::consts::TAU / 2.6).sin();
-        let dot = line::blend(line::dim().fg.unwrap_or(theme::current().text), theme::current().accent, 0.35 + 0.65 * pulse);
+        let dot = line::blend(
+            line::dim().fg.unwrap_or(theme::current().text),
+            theme::current().accent,
+            0.35 + 0.65 * pulse,
+        );
         let (doing, tail_extra) = match &self.phase {
             Phase::Retrying { until, text } => {
                 let left = until.saturating_duration_since(now).as_secs();
@@ -1726,7 +1877,11 @@ impl App {
             Phase::Writing => ("Writing".to_string(), None),
             Phase::Thinking => {
                 if self.last_event.elapsed() > Duration::from_secs(5) {
-                    let host = if self.host.is_empty() { "the model".to_string() } else { self.host.clone() };
+                    let host = if self.host.is_empty() {
+                        "the model".to_string()
+                    } else {
+                        self.host.clone()
+                    };
                     (format!("Waiting for {host} to answer"), None)
                 } else {
                     ("Thinking".to_string(), None)
@@ -1734,9 +1889,7 @@ impl App {
             }
             Phase::Idle => return Vec::new(),
         };
-        let mut spans = vec![
-            TextSpan::styled(" ● ", Style::new().fg(dot)),
-        ];
+        let mut spans = vec![TextSpan::styled(" ● ", Style::new().fg(dot))];
         for span in line::shimmer(&format!("{doing}…"), line::text(), phase) {
             spans.push(TextSpan::styled(span.text, span.style));
         }
@@ -1758,10 +1911,7 @@ impl App {
             let line = TextLine::from(vec![
                 TextSpan::styled(" │  ", line::rule()),
                 TextSpan::styled("$ ", line::shell()),
-                TextSpan::styled(
-                    line::cut(first, width.saturating_sub(12)),
-                    Style::default(),
-                ),
+                TextSpan::styled(line::cut(first, width.saturating_sub(12)), Style::default()),
                 TextSpan::styled(format!(" · {}", duration(started)), line::dim()),
             ]);
             lines.push(line);
@@ -1863,7 +2013,8 @@ impl App {
         let right_w: usize = right.iter().map(|(text, _)| line::width(text)).sum();
         let with_hint = !hint.is_empty();
         let fits = |hint: bool, right: bool| {
-            left_w + 3 + if hint { hint_w } else { 0 } + if right { right_w } else { 0 } + 2 <= width
+            left_w + 3 + if hint { hint_w } else { 0 } + if right { right_w } else { 0 } + 2
+                <= width
         };
         let (show_hint, show_right) = if fits(with_hint, true) {
             (with_hint, true)
@@ -1896,7 +2047,6 @@ pub(super) enum TurnOutcome {
     Done(Result<String>),
     Interrupted,
 }
-
 
 #[cfg(test)]
 mod tests;

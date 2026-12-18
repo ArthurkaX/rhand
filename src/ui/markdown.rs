@@ -124,7 +124,8 @@ impl Renderer {
             }
             Event::Code(text) => self.inline.push(Span::new(text.to_string(), line::code())),
             Event::InlineMath(text) | Event::DisplayMath(text) => {
-                self.inline.push(Span::new(format!(" ${text}$ "), line::code()));
+                self.inline
+                    .push(Span::new(format!(" ${text}$ "), line::code()));
             }
             Event::SoftBreak => self.inline.push(Span::new(" ", Style::default())),
             Event::HardBreak => self.inline.push(Span::new("\n", Style::default())),
@@ -134,7 +135,8 @@ impl Renderer {
                 self.gap();
             }
             Event::TaskListMarker(done) => {
-                self.inline.push(Span::new(if done { "☑ " } else { "☐ " }, line::dim()));
+                self.inline
+                    .push(Span::new(if done { "☑ " } else { "☐ " }, line::dim()));
             }
             Event::Html(_) | Event::InlineHtml(_) | Event::FootnoteReference(_) => {}
         }
@@ -163,7 +165,12 @@ impl Renderer {
             }
             Tag::List(start) => {
                 self.flush_paragraph();
-                let last = self.lasts.get(self.at).copied().flatten().unwrap_or(start.unwrap_or(1));
+                let last = self
+                    .lasts
+                    .get(self.at)
+                    .copied()
+                    .flatten()
+                    .unwrap_or(start.unwrap_or(1));
                 self.lists.push(start.map(|next| ListState { next, last }));
             }
             Tag::Item => {
@@ -180,10 +187,7 @@ impl Renderer {
                 };
                 let indent = "  ".repeat(depth);
                 let lead = self.quote_spans(indent.clone(), &marker);
-                let rest = self.quote_spans(
-                    "  ".repeat(depth),
-                    &" ".repeat(line::width(&marker)),
-                );
+                let rest = self.quote_spans("  ".repeat(depth), &" ".repeat(line::width(&marker)));
                 self.item = Some(Item { lead, rest });
             }
             Tag::Emphasis => self.fmt.emphasis = true,
@@ -195,7 +199,10 @@ impl Renderer {
             }
             Tag::Table(aligns) => {
                 self.flush_paragraph();
-                self.table = Some(Table { aligns, ..Table::default() });
+                self.table = Some(Table {
+                    aligns,
+                    ..Table::default()
+                });
             }
             Tag::TableHead | Tag::TableRow => {
                 if let Some(table) = &mut self.table {
@@ -216,7 +223,9 @@ impl Renderer {
                 if level == HeadingLevel::H1 {
                     style = style.add_modifier(Modifier::ITALIC | Modifier::UNDERLINED);
                 }
-                self.inline.iter_mut().for_each(|s| s.style = s.style.patch(style));
+                self.inline
+                    .iter_mut()
+                    .for_each(|s| s.style = s.style.patch(style));
                 self.flush_paragraph();
                 self.gap();
             }
@@ -243,7 +252,8 @@ impl Renderer {
             TagEnd::Link => {
                 self.fmt.link = false;
                 if let Some(url) = self.links.pop() {
-                    self.inline.push(Span::new(format!(" ({url})"), line::dim()));
+                    self.inline
+                        .push(Span::new(format!(" ({url})"), line::dim()));
                 }
             }
             TagEnd::TableCell => {
@@ -289,7 +299,11 @@ impl Renderer {
         if text.is_empty() {
             return;
         }
-        let mut style = if self.quote > 0 { line::italic_dim() } else { line::text() };
+        let mut style = if self.quote > 0 {
+            line::italic_dim()
+        } else {
+            line::text()
+        };
         if self.fmt.strong {
             style = style.add_modifier(Modifier::BOLD);
         }
@@ -300,7 +314,9 @@ impl Renderer {
             style = style.add_modifier(Modifier::CROSSED_OUT);
         }
         if self.fmt.link {
-            style = style.fg(line::accent_color()).add_modifier(Modifier::UNDERLINED);
+            style = style
+                .fg(line::accent_color())
+                .add_modifier(Modifier::UNDERLINED);
         }
         self.inline.push(Span::new(text, style));
     }
@@ -395,24 +411,96 @@ fn comment_marker(lang: &str) -> Option<&'static str> {
 fn keywords(lang: &str) -> &'static [&'static str] {
     match lang {
         "rust" | "rs" => &[
-            "fn", "let", "mut", "pub", "struct", "enum", "impl", "trait", "for", "while", "if",
-            "else", "match", "return", "use", "mod", "const", "static", "async", "await", "move",
-            "where", "Self", "self", "crate", "super", "in", "as", "loop", "break", "continue",
-            "true", "false", "Some", "None", "Ok", "Err", "type", "ref", "dyn", "unsafe",
-            "extern", "macro_rules",
+            "fn",
+            "let",
+            "mut",
+            "pub",
+            "struct",
+            "enum",
+            "impl",
+            "trait",
+            "for",
+            "while",
+            "if",
+            "else",
+            "match",
+            "return",
+            "use",
+            "mod",
+            "const",
+            "static",
+            "async",
+            "await",
+            "move",
+            "where",
+            "Self",
+            "self",
+            "crate",
+            "super",
+            "in",
+            "as",
+            "loop",
+            "break",
+            "continue",
+            "true",
+            "false",
+            "Some",
+            "None",
+            "Ok",
+            "Err",
+            "type",
+            "ref",
+            "dyn",
+            "unsafe",
+            "extern",
+            "macro_rules",
         ],
         "python" | "py" => &[
-            "def", "class", "import", "from", "lambda", "with", "try", "except", "finally",
-            "pass", "and", "or", "not", "is", "elif", "raise", "yield", "return", "if", "else",
-            "for", "while", "in", "as", "True", "False", "None", "async", "await", "global",
-            "nonlocal", "assert", "del",
+            "def", "class", "import", "from", "lambda", "with", "try", "except", "finally", "pass",
+            "and", "or", "not", "is", "elif", "raise", "yield", "return", "if", "else", "for",
+            "while", "in", "as", "True", "False", "None", "async", "await", "global", "nonlocal",
+            "assert", "del",
         ],
         "js" | "javascript" | "ts" | "typescript" => &[
-            "function", "const", "let", "var", "new", "this", "typeof", "instanceof", "return",
-            "if", "else", "for", "while", "do", "switch", "case", "break", "continue", "class",
-            "extends", "import", "export", "from", "async", "await", "try", "catch", "finally",
-            "throw", "true", "false", "null", "undefined", "interface", "type", "enum", "public",
-            "private", "readonly",
+            "function",
+            "const",
+            "let",
+            "var",
+            "new",
+            "this",
+            "typeof",
+            "instanceof",
+            "return",
+            "if",
+            "else",
+            "for",
+            "while",
+            "do",
+            "switch",
+            "case",
+            "break",
+            "continue",
+            "class",
+            "extends",
+            "import",
+            "export",
+            "from",
+            "async",
+            "await",
+            "try",
+            "catch",
+            "finally",
+            "throw",
+            "true",
+            "false",
+            "null",
+            "undefined",
+            "interface",
+            "type",
+            "enum",
+            "public",
+            "private",
+            "readonly",
         ],
         "sh" | "bash" | "shell" | "zsh" => &[
             "if", "then", "else", "elif", "fi", "for", "while", "do", "done", "case", "esac",
@@ -420,9 +508,31 @@ fn keywords(lang: &str) -> &'static [&'static str] {
             "printf",
         ],
         "go" => &[
-            "func", "package", "import", "var", "const", "type", "struct", "interface", "for",
-            "if", "else", "switch", "case", "return", "go", "defer", "select", "chan", "map",
-            "range", "break", "continue", "true", "false", "nil",
+            "func",
+            "package",
+            "import",
+            "var",
+            "const",
+            "type",
+            "struct",
+            "interface",
+            "for",
+            "if",
+            "else",
+            "switch",
+            "case",
+            "return",
+            "go",
+            "defer",
+            "select",
+            "chan",
+            "map",
+            "range",
+            "break",
+            "continue",
+            "true",
+            "false",
+            "nil",
         ],
         _ => &[],
     }
@@ -620,7 +730,11 @@ fn row_line(row: &[LogLine], widths: &[usize], aligns: &[Alignment], head: bool)
         let cell = row.get(i).cloned().unwrap_or_default();
         let cell = fit(&cell, *width);
         let pad = width.saturating_sub(cell.width());
-        let align = if head { Some(Alignment::Center) } else { aligns.get(i).copied() };
+        let align = if head {
+            Some(Alignment::Center)
+        } else {
+            aligns.get(i).copied()
+        };
         let (before, after) = match align {
             Some(Alignment::Right) => (pad, 0),
             Some(Alignment::Center) => (pad / 2, pad - pad / 2),
@@ -629,7 +743,11 @@ fn row_line(row: &[LogLine], widths: &[usize], aligns: &[Alignment], head: bool)
         out.push(" ", Style::default());
         out.push(" ".repeat(before), Style::default());
         for span in cell.spans {
-            let style = if head { span.style.add_modifier(Modifier::BOLD) } else { span.style };
+            let style = if head {
+                span.style.add_modifier(Modifier::BOLD)
+            } else {
+                span.style
+            };
             out.push(span.text, style);
         }
         out.push(" ".repeat(after), Style::default());
@@ -681,7 +799,14 @@ pub fn thinking_parts(text: &str) -> (Option<String>, String) {
     };
     let title = clean_title(first, 100);
     let body = lines.collect::<Vec<_>>().join("\n");
-    (if title.is_empty() { None } else { Some(past_tense(&title)) }, body)
+    (
+        if title.is_empty() {
+            None
+        } else {
+            Some(past_tense(&title))
+        },
+        body,
+    )
 }
 
 fn clean_title(text: &str, limit: usize) -> String {
@@ -700,8 +825,18 @@ fn clean_title(text: &str, limit: usize) -> String {
 }
 
 const NOT_VERBS: [&str; 12] = [
-    "anything", "billing", "ceiling", "evening", "everything", "morning", "nothing", "pricing",
-    "something", "spring", "string", "things",
+    "anything",
+    "billing",
+    "ceiling",
+    "evening",
+    "everything",
+    "morning",
+    "nothing",
+    "pricing",
+    "something",
+    "spring",
+    "string",
+    "things",
 ];
 
 /// "Clarifying the task" -> "Clarified the task": only a leading -ing word
@@ -733,21 +868,63 @@ fn past(word: &str) -> Option<String> {
         return None;
     }
     let irregular = [
-        ("being", "was"), ("beginning", "began"), ("breaking", "broke"), ("bringing", "brought"),
-        ("building", "built"), ("buying", "bought"), ("catching", "caught"), ("choosing", "chose"),
-        ("coming", "came"), ("cutting", "cut"), ("dealing", "dealt"), ("digging", "dug"),
-        ("doing", "did"), ("drawing", "drew"), ("feeling", "felt"), ("finding", "found"),
-        ("getting", "got"), ("giving", "gave"), ("going", "went"), ("having", "had"),
-        ("hitting", "hit"), ("holding", "held"), ("keeping", "kept"), ("knowing", "knew"),
-        ("laying", "laid"), ("leading", "led"), ("leaving", "left"), ("letting", "let"),
-        ("losing", "lost"), ("making", "made"), ("meaning", "meant"), ("meeting", "met"),
-        ("paying", "paid"), ("putting", "put"), ("reading", "read"), ("running", "ran"),
-        ("saying", "said"), ("seeing", "saw"), ("seeking", "sought"), ("selling", "sold"),
-        ("sending", "sent"), ("setting", "set"), ("shooting", "shot"), ("showing", "showed"),
-        ("sitting", "sat"), ("speaking", "spoke"), ("spending", "spent"), ("splitting", "split"),
-        ("standing", "stood"), ("sticking", "stuck"), ("taking", "took"), ("teaching", "taught"),
-        ("telling", "told"), ("thinking", "thought"), ("understanding", "understood"),
-        ("winning", "won"), ("writing", "wrote"),
+        ("being", "was"),
+        ("beginning", "began"),
+        ("breaking", "broke"),
+        ("bringing", "brought"),
+        ("building", "built"),
+        ("buying", "bought"),
+        ("catching", "caught"),
+        ("choosing", "chose"),
+        ("coming", "came"),
+        ("cutting", "cut"),
+        ("dealing", "dealt"),
+        ("digging", "dug"),
+        ("doing", "did"),
+        ("drawing", "drew"),
+        ("feeling", "felt"),
+        ("finding", "found"),
+        ("getting", "got"),
+        ("giving", "gave"),
+        ("going", "went"),
+        ("having", "had"),
+        ("hitting", "hit"),
+        ("holding", "held"),
+        ("keeping", "kept"),
+        ("knowing", "knew"),
+        ("laying", "laid"),
+        ("leading", "led"),
+        ("leaving", "left"),
+        ("letting", "let"),
+        ("losing", "lost"),
+        ("making", "made"),
+        ("meaning", "meant"),
+        ("meeting", "met"),
+        ("paying", "paid"),
+        ("putting", "put"),
+        ("reading", "read"),
+        ("running", "ran"),
+        ("saying", "said"),
+        ("seeing", "saw"),
+        ("seeking", "sought"),
+        ("selling", "sold"),
+        ("sending", "sent"),
+        ("setting", "set"),
+        ("shooting", "shot"),
+        ("showing", "showed"),
+        ("sitting", "sat"),
+        ("speaking", "spoke"),
+        ("spending", "spent"),
+        ("splitting", "split"),
+        ("standing", "stood"),
+        ("sticking", "stuck"),
+        ("taking", "took"),
+        ("teaching", "taught"),
+        ("telling", "told"),
+        ("thinking", "thought"),
+        ("understanding", "understood"),
+        ("winning", "won"),
+        ("writing", "wrote"),
     ];
     let done = if let Some((_, done)) = irregular.iter().find(|(ing, _)| *ing == low) {
         (*done).to_string()
@@ -798,11 +975,25 @@ mod tests {
 
     #[test]
     fn thinking_titles_are_past_tense() {
-        assert_eq!(thinking_parts("**Clarifying the task**\n\nThe request is vague.").0.as_deref(), Some("Clarified the task"));
-        assert_eq!(thinking_parts("**Running the tests**").0.as_deref(), Some("Ran the tests"));
-        assert_eq!(thinking_parts("Checking and fixing").0.as_deref(), Some("Checked and fixed"));
+        assert_eq!(
+            thinking_parts("**Clarifying the task**\n\nThe request is vague.")
+                .0
+                .as_deref(),
+            Some("Clarified the task")
+        );
+        assert_eq!(
+            thinking_parts("**Running the tests**").0.as_deref(),
+            Some("Ran the tests")
+        );
+        assert_eq!(
+            thinking_parts("Checking and fixing").0.as_deref(),
+            Some("Checked and fixed")
+        );
         assert_eq!(thinking_parts("\n\n  ").0, None);
-        assert_eq!(thinking_parts("Reading the file").0.as_deref(), Some("Read the file"));
+        assert_eq!(
+            thinking_parts("Reading the file").0.as_deref(),
+            Some("Read the file")
+        );
     }
 
     #[test]
@@ -818,12 +1009,18 @@ mod tests {
 
     #[test]
     fn ordered_numbers_align_to_the_last_one() {
-        let text = (1..=10).map(|n| format!("{n}. item")).collect::<Vec<_>>().join("\n");
+        let text = (1..=10)
+            .map(|n| format!("{n}. item"))
+            .collect::<Vec<_>>()
+            .join("\n");
         let lines = render(&text, 40);
         let shown = plain(&lines);
         assert_eq!(shown[0], "1.  item");
         assert_eq!(shown[9], "10. item");
-        let second = (1..=2).map(|n| format!("{n}. next")).collect::<Vec<_>>().join("\n");
+        let second = (1..=2)
+            .map(|n| format!("{n}. next"))
+            .collect::<Vec<_>>()
+            .join("\n");
         let lines = render(&format!("{text}\n\nbetween\n\n{second}"), 40);
         let shown = plain(&lines);
         let first = shown.iter().find(|l| l.contains("item")).unwrap();
@@ -871,7 +1068,10 @@ mod tests {
     #[test]
     fn links_keep_their_url() {
         let text = plain(&render("see [the docs](https://example.com/x)", 60));
-        assert!(text.iter().any(|l| l.contains("(https://example.com/x)")), "{text:?}");
+        assert!(
+            text.iter().any(|l| l.contains("(https://example.com/x)")),
+            "{text:?}"
+        );
     }
 
     #[test]
@@ -897,7 +1097,11 @@ mod tests {
     #[test]
     fn inline_markup_loses_its_marks() {
         let lines = render("a **bold** and `code` and ~~gone~~", 60);
-        let joined = lines.iter().map(LogLine::plain).collect::<Vec<_>>().join(" ");
+        let joined = lines
+            .iter()
+            .map(LogLine::plain)
+            .collect::<Vec<_>>()
+            .join(" ");
         assert!(joined.contains("a bold and"), "{joined}");
         assert!(joined.contains("code"), "{joined}");
         assert!(!joined.contains("**"), "{joined}");
@@ -912,8 +1116,15 @@ mod tests {
         let text = plain(&lines);
         assert!(text[0].starts_with('┌'), "{text:?}");
         assert!(text.last().unwrap().starts_with('└'), "{text:?}");
-        assert!(text.iter().any(|l| l.contains("name") && l.contains('│') && l.contains("id")), "{text:?}");
-        assert!(text.iter().any(|l| l.starts_with('├') && l.contains('┼')), "{text:?}");
+        assert!(
+            text.iter()
+                .any(|l| l.contains("name") && l.contains('│') && l.contains("id")),
+            "{text:?}"
+        );
+        assert!(
+            text.iter().any(|l| l.starts_with('├') && l.contains('┼')),
+            "{text:?}"
+        );
         let width = lines[0].width();
         assert!(width <= 40, "{width}");
         assert!(lines.iter().all(|l| l.width() == width), "{text:?}");

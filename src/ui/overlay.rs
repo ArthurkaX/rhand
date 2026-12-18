@@ -1163,6 +1163,7 @@ mod tests {
                 updated: 20,
                 turns: 3,
                 context: 500,
+                usage: Default::default(),
             },
             dir: PathBuf::from(format!("/sessions/{id}")),
         }

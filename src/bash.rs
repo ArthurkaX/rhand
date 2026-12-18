@@ -1,4 +1,4 @@
-//! The single `bash` tool: fresh `bash -c` in a PTY, optional detached jobs.
+//! The single `bash` tool: fresh `bash -lc` in a PTY, optional detached jobs.
 
 use anyhow::{Context, Result, bail};
 use nix::errno::Errno;
@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
-use crate::text::{strip_ansi, truncate_middle};
+use crate::text::strip_ansi;
 
 nix::ioctl_write_ptr_bad!(set_controlling_tty, nix::libc::TIOCSCTTY, nix::libc::c_int);
 
@@ -35,12 +35,8 @@ const WINSIZE: nix::pty::Winsize = nix::pty::Winsize {
 };
 
 pub struct RunOutcome {
-    /// Stripped and possibly truncated output.
+    /// Stripped combined stdout+stderr, before any truncation for history.
     pub output: String,
-    /// Stripped output as produced, before truncation.
-    pub full: String,
-    /// Length of the full stripped output in characters.
-    pub full_chars: usize,
     pub exit_code: Option<i32>,
     pub timed_out: bool,
     /// Killed because `cancelled()` said so (Ctrl-C) rather than by the timeout.
@@ -55,7 +51,6 @@ pub fn run_in_pty(
     command: &str,
     cwd: &Path,
     timeout: Duration,
-    output_limit: usize,
     cancelled: &dyn Fn() -> bool,
     on_output: &dyn Fn(&str),
 ) -> Result<RunOutcome> {
@@ -64,7 +59,7 @@ pub fn run_in_pty(
     let slave = pty.slave;
 
     let mut cmd = Command::new("bash");
-    cmd.arg("-c")
+    cmd.arg("-lc")
         .arg(command)
         .current_dir(cwd)
         .stdin(Stdio::from(slave.try_clone()?))
@@ -191,14 +186,10 @@ pub fn run_in_pty(
         .or_else(|| status.and_then(|s| s.signal().map(|sig| 128 + sig)));
 
     let raw = String::from_utf8_lossy(&out);
-    let text = strip_ansi(&raw);
-    let full_chars = text.chars().count();
-    let (output, _cut) = truncate_middle(&text, output_limit);
+    let output = strip_ansi(&raw);
 
     Ok(RunOutcome {
         output,
-        full: text,
-        full_chars,
         exit_code,
         timed_out,
         cancelled: was_cancelled,
@@ -236,7 +227,7 @@ pub fn spawn_detached(command: &str, cwd: &Path, log: &Path) -> Result<Detached>
     }
     let file = std::fs::File::create(log).with_context(|| format!("creating {}", log.display()))?;
     let mut cmd = Command::new("bash");
-    cmd.arg("-c")
+    cmd.arg("-lc")
         .arg(command)
         .current_dir(cwd)
         .stdin(Stdio::null())
@@ -262,16 +253,6 @@ fn set_nonblocking(file: &std::fs::File) -> Result<()> {
     let flags = OFlag::from_bits_truncate(flags);
     fcntl(file, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK)).context("fcntl F_SETFL")?;
     Ok(())
-}
-
-/// Header line for a tool result, e.g. `#3 exit=0 1.2s`.
-pub fn header(n: u32, out: &RunOutcome) -> String {
-    let code = match (out.timed_out, out.exit_code) {
-        (true, _) => "timeout".to_string(),
-        (false, Some(c)) => format!("exit={c}"),
-        (false, None) => "exit=?".to_string(),
-    };
-    format!("#{n} {code} {:.1}s", out.elapsed.as_secs_f64())
 }
 
 pub fn ensure_cwd(cwd: &Path) -> Result<()> {
@@ -301,7 +282,6 @@ mod tests {
             "echo hello; exit 3",
             dir(),
             Duration::from_secs(10),
-            20_000,
             &never,
             &quiet,
         )
@@ -318,7 +298,6 @@ mod tests {
             "X=1; cd /tmp",
             dir(),
             Duration::from_secs(5),
-            1000,
             &never,
             &quiet,
         )
@@ -327,7 +306,6 @@ mod tests {
             "echo \"X=${X-unset}\"; pwd",
             dir(),
             Duration::from_secs(5),
-            1000,
             &never,
             &quiet,
         )
@@ -343,7 +321,6 @@ mod tests {
             "echo before; sleep 30",
             dir(),
             Duration::from_millis(400),
-            10_000,
             &never,
             &quiet,
         )
@@ -366,7 +343,6 @@ mod tests {
             "echo before; sleep 30",
             dir(),
             Duration::from_secs(60),
-            10_000,
             &|| flag.load(std::sync::atomic::Ordering::SeqCst),
             &quiet,
         )
@@ -383,7 +359,6 @@ mod tests {
             "printf '\\033[31mred\\033[0m\\r\\n'",
             dir(),
             Duration::from_secs(5),
-            1000,
             &never,
             &quiet,
         )
@@ -411,18 +386,16 @@ mod tests {
     }
 
     #[test]
-    fn truncates_long_output() {
+    fn keeps_the_whole_output_for_the_caller_to_truncate() {
         let out = run_in_pty(
             "seq 1 20000",
             dir(),
             Duration::from_secs(10),
-            200,
             &never,
             &quiet,
         )
         .unwrap();
-        assert!(out.full_chars > 200);
-        assert!(out.output.contains("chars cut"));
+        assert!(out.output.chars().count() > 40000);
         assert!(out.output.starts_with("1\n2\n"));
         assert!(out.output.trim_end().ends_with("20000"));
     }

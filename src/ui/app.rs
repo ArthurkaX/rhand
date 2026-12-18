@@ -302,14 +302,15 @@ impl App {
     pub(super) fn replay(&mut self, history: &[Msg]) {
         self.replies.clear();
         self.current_reply.clear();
-        let mut pending: HashMap<String, (String, bool)> = HashMap::new();
+        let mut pending: HashMap<String, (String, Option<String>, bool)> = HashMap::new();
         let mut in_turn = false;
         for msg in history {
             for block in &msg.blocks {
                 match block {
                     MsgBlock::Text(text) => match msg.role {
                         Role::User => {
-                            if text.starts_with("[meter] ")
+                            if crate::session::is_context_block(text)
+                                || text.starts_with("[meter] ")
                                 || text.starts_with("[harness] ")
                                 || text.starts_with("Your last reply was cut off")
                             {
@@ -349,11 +350,17 @@ impl App {
                             .and_then(|v| v.as_str())
                             .unwrap_or("")
                             .to_string();
+                        let description = input
+                            .get("description")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
                         let detach = input
                             .get("detach")
                             .and_then(|v| v.as_bool())
                             .unwrap_or(false);
-                        pending.insert(id.clone(), (command, detach));
+                        pending.insert(id.clone(), (command, description, detach));
                     }
                     MsgBlock::ToolResult {
                         id,
@@ -361,9 +368,9 @@ impl App {
                         content,
                         is_error,
                     } => {
-                        let (command, detach) = pending.remove(id).unwrap_or_default();
+                        let (command, description, detach) = pending.remove(id).unwrap_or_default();
                         let result = tool_result(content, *n, *is_error);
-                        self.feed.start_tool(*n, command, detach);
+                        self.feed.start_tool(*n, command, description, detach);
                         self.feed.finish_tool(*n, result);
                     }
                 }
@@ -740,11 +747,16 @@ impl App {
                 self.feed.end_text();
             }
             Event::Thinking(text) => self.add_thinking(&text),
-            Event::ToolStart { n, command, detach } => {
+            Event::ToolStart {
+                n,
+                command,
+                description,
+                detach,
+            } => {
                 self.phase = Phase::Running { command: command.clone(), started: Instant::now() };
                 // A detached job gets its own line when it starts; it never finishes.
                 if !detach {
-                    self.feed.start_tool(n, command, detach);
+                    self.feed.start_tool(n, command, description, detach);
                 }
             }
             Event::ToolOutput { n, output } => {

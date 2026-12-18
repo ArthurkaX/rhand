@@ -366,7 +366,7 @@ fn a_busy_turn_shows_the_activity_and_the_queue() {
         started: Instant::now(),
     };
     app.queue.push_back("second".into());
-    app.feed.start_tool(1, "cargo test".into(), false);
+    app.feed.start_tool(1, "cargo test".into(), None, false);
     let mut terminal = Terminal::new(TestBackend::new(70, 18)).unwrap();
     terminal.draw(|frame| app.render(frame)).unwrap();
     let screen = screen_text(&terminal).join("\n");
@@ -493,6 +493,7 @@ fn sample_meta(id: &str, title: &str) -> Meta {
         updated: 20,
         turns: 3,
         context: 500,
+        usage: Default::default(),
     }
 }
 

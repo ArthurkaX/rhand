@@ -11,21 +11,24 @@ use crate::meter;
 /// What the footer shows after a reply.
 #[derive(Clone, Copy, Debug)]
 pub struct Meter {
+    /// Context size after the reply, for the footer and the stored session.
     pub context: u64,
+    /// Prompt tokens of the last request, the `context` freehand shows the model.
+    pub prompt: u64,
     pub window: u64,
-    pub last: Usage,
+    pub total: Usage,
     pub cost: Option<f64>,
     pub elapsed: Duration,
     pub turn: u32,
 }
 
 impl Meter {
-    /// The one-line meter appended to the tool results and echoed to stderr.
+    /// The one-line status appended to the tool results and echoed to stderr.
     pub fn line(&self) -> String {
         meter::line(
-            self.context,
+            self.prompt,
             self.window,
-            self.last,
+            self.total,
             self.cost,
             self.elapsed,
             self.turn,
@@ -37,7 +40,7 @@ impl Meter {
 #[derive(Clone, Debug)]
 pub struct ToolResult {
     pub n: u32,
-    /// `#3 exit=0 1.2s`, or `#3 failed to run: …`.
+    /// The status tail the model gets (`[exit 0, 1.2s]`), or the reason a call failed.
     pub head: String,
     pub exit: Option<i32>,
     pub timed_out: bool,
@@ -70,6 +73,7 @@ pub enum Event {
     ToolStart {
         n: u32,
         command: String,
+        description: Option<String>,
         detach: bool,
     },
     /// The tail of a running command's output, for the activity line.
@@ -168,18 +172,23 @@ impl Sink for Headless {
             }
             // Headless never showed the reasoning; keep it that way.
             Event::Thinking(_) => {}
-            Event::ToolStart { n, command, detach } => {
+            Event::ToolStart {
+                n,
+                command,
+                description: _,
+                detach,
+            } => {
                 eprintln!("#{n} $ {command}{}", if detach { " [detach]" } else { "" });
             }
             Event::ToolOutput { .. } => {}
             Event::Retry { text, .. } => eprintln!("[rh] {text}"),
             Event::ToolDone(t) => {
-                eprintln!("{}", t.head);
                 if t.error.is_none() {
                     for line in preview(&t.output) {
                         eprintln!("  {line}");
                     }
                 }
+                eprintln!("{}", t.head);
                 if let Some(report) = t.forget {
                     eprintln!("#{} prune: {report}", t.n);
                 }

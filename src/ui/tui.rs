@@ -460,7 +460,6 @@ async fn run_shell(
             &command,
             &cwd,
             Duration::from_secs(600),
-            30_000,
             &cancelled,
             &|_| {},
         )

@@ -6,9 +6,11 @@ use anyhow::{Context, Result, bail};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::history::Msg;
+use crate::llm::provider::Usage;
 
 pub const META_FILE: &str = "session.json";
 pub const TRANSCRIPT_FILE: &str = "transcript.json";
@@ -50,6 +52,8 @@ pub struct Meta {
     pub turns: u32,
     /// Context size measured at the last reply.
     pub context: u64,
+    /// Token usage of the whole session, carried across resumes.
+    pub usage: Usage,
 }
 
 impl Meta {
@@ -64,6 +68,7 @@ impl Meta {
             updated: now,
             turns: 0,
             context: 0,
+            usage: Usage::default(),
         }
     }
 }
@@ -104,6 +109,10 @@ impl Session {
 
     pub fn id(&self) -> String {
         id_of(&self.dir)
+    }
+
+    pub fn transcript_path(&self) -> PathBuf {
+        self.dir.join(TRANSCRIPT_FILE)
     }
 
     pub fn output_path(&self, n: u32) -> PathBuf {
@@ -293,6 +302,130 @@ pub fn trash(dir: &Path) -> Result<PathBuf> {
     std::fs::rename(dir, &target)
         .with_context(|| format!("moving {} to {}", dir.display(), target.display()))?;
     Ok(target)
+}
+
+/// Whether a text block is the session's `<context>` preamble.
+pub fn is_context_block(text: &str) -> bool {
+    text.starts_with("<context>\n")
+}
+
+/// Environment and project instructions sent once in the first message of a session.
+pub fn context_block(cwd: &Path) -> String {
+    let mut parts = vec![format!(
+        "<environment>\n{}\n</environment>",
+        environment(cwd)
+    )];
+    for file in project_files(cwd) {
+        let raw = std::fs::read(&file).unwrap_or_default();
+        let mut text = String::from_utf8_lossy(&raw).into_owned();
+        if text.chars().count() > 40_000 {
+            let cut: String = text.chars().take(40_000).collect();
+            text = format!("{cut}\n…[truncated; full file: {}]", file.display());
+        }
+        parts.push(format!(
+            "<project_instructions path=\"{}\">\n{}\n</project_instructions>",
+            file.display(),
+            text.trim()
+        ));
+    }
+    format!("<context>\n{}\n</context>\n\n", parts.join("\n"))
+}
+
+fn environment(cwd: &Path) -> String {
+    let mut lines = vec![
+        format!("cwd: {}", cwd.display()),
+        format!("os: {}", os_name()),
+        format!("shell: {} (commands run in bash -lc)", shell_name()),
+        format!("date: {}", date()),
+    ];
+    if let Some(root) = git_root(cwd) {
+        lines.push(format!("git repository: {}", root.display()));
+    }
+    lines.join("\n")
+}
+
+fn os_name() -> String {
+    unsafe {
+        let mut uts: nix::libc::utsname = std::mem::zeroed();
+        if nix::libc::uname(&mut uts) == 0 {
+            let field = |bytes: &[nix::libc::c_char]| {
+                std::ffi::CStr::from_ptr(bytes.as_ptr())
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            return format!(
+                "{} {} ({})",
+                field(&uts.sysname),
+                field(&uts.release),
+                field(&uts.machine)
+            );
+        }
+    }
+    format!("{} ({})", std::env::consts::OS, std::env::consts::ARCH)
+}
+
+fn shell_name() -> String {
+    std::env::var_os("SHELL")
+        .filter(|value| !value.is_empty())
+        .and_then(|value| {
+            PathBuf::from(value)
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        })
+        .unwrap_or_else(|| "sh".to_string())
+}
+
+fn date() -> String {
+    stamp(now()).chars().take(10).collect()
+}
+
+fn git_root(cwd: &Path) -> Option<PathBuf> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args(["rev-parse", "--show-toplevel"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let root = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!root.is_empty()).then(|| PathBuf::from(root))
+}
+
+/// AGENTS.md (or CLAUDE.md) from the repository root down to cwd, outermost first.
+fn project_files(cwd: &Path) -> Vec<PathBuf> {
+    const NAMES: [&str; 2] = ["AGENTS.md", "CLAUDE.md"];
+    let cwd = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+    let root = git_root(&cwd).unwrap_or_else(|| cwd.clone());
+    let mut dirs = Vec::new();
+    let mut cur = Some(cwd.as_path());
+    let mut reaches_root = false;
+    while let Some(dir) = cur {
+        dirs.push(dir.to_path_buf());
+        if dir == root {
+            reaches_root = true;
+            break;
+        }
+        cur = dir.parent();
+    }
+    if !reaches_root {
+        dirs.truncate(1);
+    }
+    dirs.reverse();
+    let mut found = Vec::new();
+    for dir in dirs {
+        for name in NAMES {
+            let file = dir.join(name);
+            if file.is_file() {
+                found.push(file);
+                break;
+            }
+        }
+    }
+    found
 }
 
 /// The auto-title of a session: the first line of its first task.
@@ -572,6 +705,66 @@ mod tests {
 
         assert!(remember_effort_in(&path, Some("huge")).is_err());
         assert!(remember_model_in(&path, "  ").is_err());
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn context_block_has_environment_and_project_instructions() {
+        let base = temp();
+        let work = base.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(work.join("AGENTS.md"), "  follow the rules\n").unwrap();
+        let text = context_block(&work);
+        assert!(
+            text.starts_with("<context>\n<environment>\ncwd: "),
+            "{text}"
+        );
+        assert!(text.contains("os: Linux "), "{text}");
+        assert!(text.contains("shell: "), "{text}");
+        assert!(text.contains("date: 20"), "{text}");
+        assert!(text.ends_with("</context>\n\n"), "{text:?}");
+        assert!(
+            text.contains(&format!(
+                "<project_instructions path=\"{}\">\nfollow the rules\n</project_instructions>",
+                work.join("AGENTS.md").display()
+            )),
+            "{text}"
+        );
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn context_block_truncates_long_instructions_and_walks_git_root() {
+        let base = temp();
+        let work = base.join("repo/sub/dir");
+        std::fs::create_dir_all(&work).unwrap();
+        let git = Command::new("git")
+            .arg("-C")
+            .arg(base.join("repo"))
+            .args(["init", "-q"])
+            .status();
+        if git.map(|s| s.success()).unwrap_or(false) {
+            std::fs::write(base.join("repo/AGENTS.md"), "root rules").unwrap();
+            std::fs::write(base.join("repo/sub/CLAUDE.md"), "sub rules").unwrap();
+            std::fs::write(work.join("AGENTS.md"), "x".repeat(40_005)).unwrap();
+            let text = context_block(&work);
+            let root_pos = text.find("root rules").unwrap();
+            let sub_pos = text.find("sub rules").unwrap();
+            let long_pos = text
+                .find("40…")
+                .unwrap_or_else(|| text.find("xxx").unwrap());
+            assert!(root_pos < sub_pos && sub_pos < long_pos, "{text}");
+            assert!(text.contains("…[truncated; full file: "), "{text}");
+            assert!(
+                text.contains(&format!(
+                    "git repository: {}",
+                    base.join("repo").canonicalize().unwrap().display()
+                )),
+                "{text}"
+            );
+        } else {
+            eprintln!("git is unavailable; skipping the repository clause");
+        }
         let _ = std::fs::remove_dir_all(base);
     }
 

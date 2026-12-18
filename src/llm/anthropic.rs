@@ -25,11 +25,12 @@ impl Provider for Anthropic {
     fn complete<'a>(
         &'a self,
         system: &'a str,
+        tool_description: &'a str,
         history: &'a [Msg],
         tools: ToolChoice,
         progress: &'a mut dyn FnMut(provider::Progress<'_>),
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Reply>> + 'a>> {
-        Box::pin(self.complete_inner(system, history, tools, progress))
+        Box::pin(self.complete_inner(system, tool_description, history, tools, progress))
     }
 }
 
@@ -37,12 +38,13 @@ impl Anthropic {
     async fn complete_inner(
         &self,
         system: &str,
+        tool_description: &str,
         history: &[Msg],
         tools: ToolChoice,
         progress: &mut dyn FnMut(provider::Progress<'_>),
     ) -> Result<Reply> {
         let url = format!("{}/v1/messages", self.cfg.base_url);
-        let body = build_body(&self.cfg, system, history, tools);
+        let body = build_body(&self.cfg, system, tool_description, history, tools);
         let payload = serde_json::to_vec(&body).context("serializing request")?;
         let hdrs = headers(&self.cfg)?;
         let resp =
@@ -146,7 +148,13 @@ fn messages_json(history: &[Msg]) -> Vec<Value> {
     out
 }
 
-pub fn build_body(cfg: &Config, system: &str, history: &[Msg], tools: ToolChoice) -> Value {
+pub fn build_body(
+    cfg: &Config,
+    system: &str,
+    tool_description: &str,
+    history: &[Msg],
+    tools: ToolChoice,
+) -> Value {
     let mut body = json!({
         "model": cfg.model,
         "max_tokens": cfg.max_tokens,
@@ -158,7 +166,7 @@ pub fn build_body(cfg: &Config, system: &str, history: &[Msg], tools: ToolChoice
         "messages": messages_json(history),
         "tools": [{
             "name": "bash",
-            "description": provider::tool_description(),
+            "description": tool_description,
             "input_schema": provider::tool_parameters(),
         }],
         "stream": true,
@@ -476,7 +484,13 @@ mod tests {
     fn body_has_no_sampling_params_and_has_fallbacks_only_for_official() {
         let mut cfg = crate::config::test_config();
         cfg.base_url = "https://api.anthropic.com".into();
-        let body = build_body(&cfg, "sys", &[Msg::user_text("hi")], ToolChoice::Auto);
+        let body = build_body(
+            &cfg,
+            "sys",
+            "bash tool",
+            &[Msg::user_text("hi")],
+            ToolChoice::Auto,
+        );
         assert!(body.get("temperature").is_none());
         assert!(body.get("top_p").is_none());
         assert_eq!(body["fallbacks"], "default");
@@ -487,7 +501,13 @@ mod tests {
         assert_eq!(body["tools"][0]["input_schema"]["required"][0], "command");
 
         cfg.base_url = "https://proxy.example.com".into();
-        let body = build_body(&cfg, "sys", &[Msg::user_text("hi")], ToolChoice::Auto);
+        let body = build_body(
+            &cfg,
+            "sys",
+            "bash tool",
+            &[Msg::user_text("hi")],
+            ToolChoice::Auto,
+        );
         assert!(body.get("fallbacks").is_none());
     }
 

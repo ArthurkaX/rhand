@@ -13,7 +13,8 @@ use crate::history::{Block, Msg};
 
 /// Token usage normalized to disjoint buckets: `input` never includes cached tokens,
 /// so adding the fields never counts a cached token twice.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Usage {
     pub input: u64,
     pub output: u64,
@@ -109,14 +110,30 @@ pub trait Provider: Send + Sync {
     fn complete<'a>(
         &'a self,
         system: &'a str,
+        tool_description: &'a str,
         history: &'a [Msg],
         tools: ToolChoice,
         progress: &'a mut dyn FnMut(Progress<'_>),
     ) -> Pin<Box<dyn Future<Output = Result<Reply>> + 'a>>;
 }
 
-pub fn tool_description() -> &'static str {
-    "Run a bash command in a fresh PTY. The shell state does not persist between calls."
+/// The description shown to the model for the bash tool.
+pub fn tool_description(user: &str, cwd: &std::path::Path, default_timeout: u64) -> String {
+    format!(
+        "Run a bash command (bash -lc) as {user} in {}. Returns combined stdout+stderr and the \
+         exit code; the process group is killed after timeout_s seconds (default {default_timeout}s, \
+         set by default_timeout in the rh config). For a job that should keep running, start it \
+         detached and log to a file: nohup CMD > LOG 2>&1 &  then read LOG later.",
+        cwd.display()
+    )
+}
+
+/// The user commands run as (`$USER`).
+pub fn current_user() -> String {
+    std::env::var("USER")
+        .ok()
+        .filter(|user| !user.is_empty())
+        .unwrap_or_else(|| "user".to_string())
 }
 
 /// JSON Schema of the `bash` tool input, shared by both request formats.
@@ -124,60 +141,31 @@ pub fn tool_parameters() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "command": {
-                "type": "string",
-                "description": "Command line passed to `bash -c`. May be empty when the call only prunes history with forget or note."
-            },
-            "forget": {
-                "type": "array",
-                "items": {"type": "integer"},
-                "description": "Call ids whose results are replaced with `[#N forgotten]`."
-            },
-            "note": {
-                "type": "string",
-                "description": "A short line kept in place of the first forgotten result; on its own it becomes this call's result."
-            },
-            "timeout": {
+            "command": {"type": "string"},
+            "timeout_s": {
                 "type": "integer",
-                "description": "Seconds before the process group is killed with SIGKILL. Defaults to the configured 120."
+                "description": "seconds before the command is killed"
             },
-            "detach": {
-                "type": "boolean",
-                "description": "Start the command in its own session with output in a log file and return immediately (jobs, servers, long builds)."
+            "description": {
+                "type": "string",
+                "description": "Required: a clear, concise description of what this command does, in active voice and in the person's language. Never use words like 'complex' or 'risk'; just describe what it does. Use plain words, not internal reasoning. Do not echo the command's text, flags or file paths: the person often reads this description without seeing the command. For simple commands (git, npm, standard CLI tools), keep it brief (about 5–10 English words, or similarly concise in the person's language): ls → 'List files in current directory'; git status → 'Show working tree status'; npm install → 'Install package dependencies'. For commands harder to parse at a glance (pipes, obscure flags, etc.), add enough context to clarify what they do: find . -name '*.tmp' -delete → 'Find and delete temporary files recursively'; git reset --hard origin/main → 'Discard all local changes and match remote main'; curl -s url | jq '.data[]' → 'Fetch JSON from URL and extract data array elements'."
             }
         },
-        "required": ["command"]
+        "required": ["command", "description"],
+        "additionalProperties": false
     })
 }
 
-pub fn system_prompt(cwd: &str, os: &str) -> String {
+pub fn system_prompt(transcript_path: &std::path::Path) -> String {
     format!(
-        "You are rh, a coding agent working in {cwd} on {os}.\n\
+        "You are a coding agent. You run inside a minimal framework: one loop that sends this conversation to you, executes the tools you call, and appends their results. Nothing else is decided for you. How you approach the task, how you use your context, and so on are all yours to manage. We do not restrict how you complete the task; your goal is to complete it as efficiently and accurately as possible, giving it your best effort.\n\
          \n\
-         You act on the machine through one tool, bash. Every call is a fresh bash in a PTY whose \
-         working directory is {cwd}: the shell state (environment changes, cd, functions) does not \
-         carry over between calls.\n\
+         Tool: bash.\n\
          \n\
-         You choose the timeout for every command. When it expires the process group is killed with \
-         SIGKILL and you get whatever had been printed. For servers and long builds use detach=true: \
-         the command starts in its own session with output in a log file, and you get back a job id, \
-         a pid and the log path, which you can follow with ordinary commands such as tail, ps or kill.\n\
+         Your editable context is stored in {}. The framework writes it after every turn. You can edit it to remove, shorten or reorganize anything; if the file changes, your version is what gets sent next. Good context management should reduce overhead and remove irrelevant information from the context so you can stay more focused and do better work.\n\
          \n\
-         Every result starts with a header like `#3 exit=0 1.2s`, where #3 is the call id. Long output \
-         is cut in the middle (head and tail kept) and the full text is saved in a file whose path is shown.\n\
-         \n\
-         After every turn a line beginning with `[meter]` is appended to the history: the context size \
-         against the window, the tokens of the last reply, the cost so far, the time elapsed and the turn \
-         number. It tells you how much room is left before the window fills.\n\
-         \n\
-         The history is yours to manage, and the meter is your gauge. Calling bash with `forget: [3, 7]` \
-         replaces the output of those calls with `[#N forgotten]`, and `note` puts a short line in place of \
-         the first forgotten output so that the conclusion outlives the raw text. `command` may be empty \
-         when the call only prunes. Prune as you go — investigations that are over, build logs you have \
-         already read — instead of waiting for the window to fill; compaction near the limit is the fallback, \
-         not the plan.\n\
-         \n\
-         When the task is done, answer without calling the tool. That answer is the final reply the user sees."
+         After each turn the framework appends one line with the turn number, the current context size, tokens and cost so far, and elapsed time. When the task is done, reply without calling a tool: that reply ends the task, so say what was produced and where.\n",
+        transcript_path.display()
     )
 }
 
@@ -263,26 +251,59 @@ mod tests {
     }
 
     #[test]
-    fn tool_parameters_require_command() {
+    fn tool_schema_matches_freehand() {
         let p = tool_parameters();
-        assert_eq!(p["required"][0], "command");
-        assert_eq!(p["properties"]["timeout"]["type"], "integer");
-        assert_eq!(p["properties"]["detach"]["type"], "boolean");
-        assert_eq!(p["properties"]["forget"]["type"], "array");
-        assert_eq!(p["properties"]["forget"]["items"]["type"], "integer");
-        assert_eq!(p["properties"]["note"]["type"], "string");
+        assert_eq!(p["required"], json!(["command", "description"]));
+        assert_eq!(p["additionalProperties"], false);
+        assert_eq!(p["properties"]["command"]["type"], "string");
+        assert_eq!(p["properties"]["timeout_s"]["type"], "integer");
+        assert_eq!(
+            p["properties"]["timeout_s"]["description"],
+            "seconds before the command is killed"
+        );
+        let description = p["properties"]["description"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(
+            description.starts_with("Required: a clear, concise description"),
+            "{description}"
+        );
+        assert!(
+            description.contains("ls → 'List files in current directory'"),
+            "{description}"
+        );
+        assert!(p["properties"].get("forget").is_none());
+        assert!(p["properties"].get("note").is_none());
+        assert!(p["properties"].get("detach").is_none());
+        assert!(p["properties"].get("timeout").is_none());
     }
 
     #[test]
-    fn the_prompt_explains_the_meter_and_pruning() {
-        let p = system_prompt("/work", "linux");
-        assert!(p.contains("`[meter]`"), "{p}");
-        assert!(p.contains("forget: [3, 7]"), "{p}");
-        assert!(p.contains("`[#N forgotten]`"), "{p}");
-        assert!(p.contains("`note`"), "{p}");
-        assert!(p.contains("`command` may be empty"), "{p}");
-        assert!(p.contains("compaction"), "{p}");
-        assert!(p.contains("/work"), "{p}");
+    fn tool_description_names_user_folder_and_rh_setting() {
+        let d = tool_description("artur", std::path::Path::new("/work/repo"), 120);
+        assert!(
+            d.contains("Run a bash command (bash -lc) as artur in /work/repo."),
+            "{d}"
+        );
+        assert!(d.contains("default 120s"), "{d}");
+        assert!(d.contains("default_timeout in the rh config"), "{d}");
+        assert!(
+            d.contains("nohup CMD > LOG 2>&1 &  then read LOG later."),
+            "{d}"
+        );
+    }
+
+    #[test]
+    fn the_prompt_is_freehand_with_the_transcript_path() {
+        let p = system_prompt(std::path::Path::new("/tmp/session/transcript.json"));
+        assert!(p.contains("Your editable context is stored in /tmp/session/transcript.json."));
+        assert!(p.contains("The framework writes it after every turn."));
+        assert!(p.contains("After each turn the framework appends one line"));
+        assert!(!p.contains("{transcript_path}"), "{p}");
+        assert!(!p.contains("image"), "{p}");
+        assert!(!p.contains("forget"), "{p}");
+        assert!(!p.contains("detach"), "{p}");
+        assert!(!p.contains("[meter]"), "{p}");
     }
 
     #[test]

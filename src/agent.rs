@@ -16,6 +16,7 @@ use crate::llm::provider::{self, Progress, Provider, Reply, ToolChoice, Usage};
 use crate::llm::providers;
 use crate::session::{self, Meta, Session};
 use crate::snapshots::Snapshots;
+use crate::text;
 
 const COMPACT_PROMPT: &str = "Summarize the work so far for a fresh context: the task, what has been done, \
 the current state of the machine and files, and the next steps. Be brief and specific; answer with the \
@@ -25,12 +26,15 @@ summary only.";
 struct BashInput {
     #[serde(default)]
     command: String,
+    timeout_s: Option<u64>,
+    /// Legacy sessions used `timeout`; keep understanding it.
     timeout: Option<u64>,
+    description: Option<String>,
     detach: Option<bool>,
-    /// Call ids whose results should be forgotten.
+    /// Call ids whose results should be forgotten (legacy sessions).
     #[serde(default)]
     forget: Vec<u32>,
-    /// Replaces the first forgotten result (or, alone, becomes this call's result).
+    /// Replaces the first forgotten result (legacy sessions).
     note: Option<String>,
 }
 
@@ -113,12 +117,10 @@ impl Agent {
         mut sink: Box<dyn Sink>,
     ) -> Result<Self> {
         bash::ensure_cwd(&cwd)?;
-        let system = provider::system_prompt(&cwd.display().to_string(), std::env::consts::OS);
-        let schema = format!(
-            "{}{}",
-            provider::tool_description(),
-            provider::tool_parameters()
-        );
+        let system = system_prompt(&session);
+        let tool_description =
+            provider::tool_description(&provider::current_user(), &cwd, cfg.default_timeout);
+        let schema = format!("{}{}", tool_description, provider::tool_parameters());
         let size = est_tokens(&system) + est_tokens(&schema);
         sink.emit(Event::Startup {
             tokens: size,
@@ -142,6 +144,7 @@ impl Agent {
         let last_context = meta.context;
         let measured_at = history.len();
         let turns_done = meta.turns;
+        let total = meta.usage;
         let mut agent = Self {
             cfg,
             client,
@@ -157,7 +160,7 @@ impl Agent {
             jobs: Vec::new(),
             last_context,
             measured_at,
-            total: Usage::default(),
+            total,
             started: Instant::now(),
             cancel: Arc::new(AtomicBool::new(false)),
             sink: Arc::new(Mutex::new(sink)),
@@ -175,11 +178,22 @@ impl Agent {
         if self.meta.title.is_empty() {
             self.meta.title = session::title_from(&task);
         }
+        let first_message = self.history.is_empty();
         if !self.notes.is_empty() {
             let notes = std::mem::take(&mut self.notes).join("\n");
             self.history.push(Msg::user_text(notes));
         }
-        self.history.push(Msg::user_text(task));
+        if first_message {
+            self.history.push(Msg {
+                role: Role::User,
+                blocks: vec![
+                    Block::Text(session::context_block(&self.cwd)),
+                    Block::Text(task),
+                ],
+            });
+        } else {
+            self.history.push(Msg::user_text(task));
+        }
         self.persist();
 
         for _ in 1..=self.cfg.max_turns {
@@ -237,8 +251,9 @@ impl Agent {
 
             let meter = Meter {
                 context: self.last_context,
+                prompt: reply.usage.prompt(),
                 window: self.cfg.context_window,
-                last: reply.usage,
+                total: self.total,
                 cost: self.cfg.price.as_ref().map(|p| self.total.cost(p)),
                 elapsed: self.started.elapsed(),
                 turn: self.turns_done,
@@ -287,10 +302,16 @@ impl Agent {
     async fn complete(&mut self, tools: ToolChoice) -> Result<Reply> {
         let mut printed = false;
         let sink = Arc::clone(&self.sink);
+        let tool_description = provider::tool_description(
+            &provider::current_user(),
+            &self.cwd,
+            self.cfg.default_timeout,
+        );
         let provider: &dyn Provider = &*self.provider;
         let result = provider
             .complete(
                 &self.system,
+                &tool_description,
                 &self.history,
                 tools,
                 &mut |event: Progress<'_>| {
@@ -363,23 +384,22 @@ impl Agent {
 
     /// A call that never ran: the model gets the reason, the feed a failed tool line.
     fn failed(&mut self, id: &str, n: u32, message: String) -> Block {
-        let head = format!("#{n} {message}");
         self.emit(Event::ToolDone(ToolResult {
             n,
-            head: head.clone(),
+            head: message.clone(),
             exit: None,
             timed_out: false,
             cancelled: false,
             elapsed: Duration::ZERO,
             output: String::new(),
             full: None,
-            error: Some(message),
+            error: Some(message.clone()),
             forget: None,
         }));
         Block::ToolResult {
             id: id.to_string(),
             n,
-            content: head,
+            content: message,
             is_error: true,
         }
     }
@@ -394,6 +414,7 @@ impl Agent {
             self.emit(Event::ToolStart {
                 n,
                 command: parsed.command.clone(),
+                description: parsed.description.clone(),
                 detach: true,
             });
             let job_id = self.jobs.len() as u32 + 1;
@@ -443,16 +464,15 @@ impl Agent {
         self.emit(Event::ToolStart {
             n,
             command: parsed.command.clone(),
+            description: parsed.description.clone(),
             detach: false,
         });
-        let timeout = match parsed.timeout {
+        let timeout = match parsed.timeout_s.or(parsed.timeout) {
             Some(0) | None => self.cfg.default_timeout,
             Some(t) => t,
         };
         let command = parsed.command.clone();
         let cwd = self.cwd.clone();
-        let limit = self.cfg.output_limit;
-        let full_path = self.session.output_path(n);
         // A fresh flag per command: an interrupted turn can only stop its own command.
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel = cancel.clone();
@@ -471,7 +491,6 @@ impl Agent {
                 &command,
                 &cwd,
                 Duration::from_secs(timeout),
-                limit,
                 &cancelled,
                 &on_output,
             )
@@ -487,41 +506,53 @@ impl Agent {
             }
         };
 
-        let head = bash::header(n, &outcome);
-        let mut content = String::new();
-        content.push_str(&head);
-        content.push('\n');
-        let truncated = outcome.output.chars().count() < outcome.full_chars;
+        let limit = self.cfg.output_limit;
+        let full_path = self.session.output_path(n);
+        let full_text = outcome.output;
+        let (shown, dropped) =
+            text::truncate_middle(&full_text, limit, Some(&full_path.display().to_string()));
+        let truncated = dropped > 0;
         let mut full = None;
         if truncated {
             // The full text is kept for the session; history only sees head+tail.
-            content.push_str(&outcome.output);
-            content.push('\n');
-            content.push_str(&format!("full output: {}", full_path.display()));
-            if let Err(e) = session::write_full(&full_path, &outcome.full) {
+            if let Err(e) = session::write_full(&full_path, &full_text) {
                 self.emit(Event::Notice(format!("warning: {e:#}")));
             }
             full = Some(full_path);
+        }
+        let tail = if outcome.cancelled {
+            "[killed by the user]".to_string()
+        } else if outcome.timed_out {
+            format!("[killed after {timeout}s timeout]")
         } else {
-            content.push_str(&outcome.output);
+            let code = outcome
+                .exit_code
+                .map(|code| code.to_string())
+                .unwrap_or_else(|| "?".to_string());
+            format!("[exit {code}, {:.1}s]", outcome.elapsed.as_secs_f64())
+        };
+        let mut content = String::new();
+        if !shown.trim().is_empty() {
+            content.push_str(shown.trim_end_matches('\n'));
+            content.push('\n');
         }
-        if outcome.timed_out {
-            content.push_str(&format!("\n[killed by timeout after {timeout}s]"));
-        }
-        if outcome.cancelled {
-            content.push_str("\n[killed by the user]");
-        }
+        content.push_str(&tail);
+        let display_output = if truncated {
+            text::without_truncation_marker(&shown)
+        } else {
+            shown
+        };
 
         self.reap_jobs();
 
         let tool = ToolResult {
             n,
-            head,
+            head: tail,
             exit: outcome.exit_code,
             timed_out: outcome.timed_out,
             cancelled: outcome.cancelled,
             elapsed: outcome.elapsed,
-            output: outcome.output,
+            output: display_output,
             full,
             error: None,
             forget: None,
@@ -629,10 +660,16 @@ impl Agent {
             let mut probe = self.history.clone();
             probe.push(Msg::user_text(COMPACT_PROMPT));
             let sink = Arc::clone(&self.sink);
+            let tool_description = provider::tool_description(
+                &provider::current_user(),
+                &self.cwd,
+                self.cfg.default_timeout,
+            );
             match self
                 .provider
                 .complete(
                     &self.system,
+                    &tool_description,
                     &probe,
                     ToolChoice::None,
                     &mut |event: Progress<'_>| {
@@ -889,10 +926,12 @@ impl Agent {
         self.turns_done = 0;
         self.last_context = 0;
         self.measured_at = 0;
+        self.total = Usage::default();
         self.task.clear();
         self.jobs.clear();
         self.notes.clear();
         self.snap_warned = false;
+        self.system = system_prompt(&self.session);
         self.persist();
         Ok(())
     }
@@ -907,12 +946,14 @@ impl Agent {
         };
         meta.turns = self.turns_done;
         meta.context = self.last_context;
+        meta.usage = self.total;
         session::save_meta(&session.dir, &meta)?;
         session::save_transcript(&session.dir, &self.history)?;
         self.session = session;
         self.meta = meta;
         self.jobs.clear();
         self.notes.clear();
+        self.system = system_prompt(&self.session);
         Ok(self.session.dir.clone())
     }
 
@@ -925,7 +966,9 @@ impl Agent {
             }
             for block in &msg.blocks {
                 if let Block::Text(text) = block
+                    && !session::is_context_block(text)
                     && !text.starts_with("[meter] ")
+                    && !text.starts_with("[harness] ")
                     && !text.starts_with("Summary of the work so far:")
                     && !text.starts_with("Your last reply was cut off")
                 {
@@ -973,13 +1016,12 @@ impl Agent {
         let history = session::load_transcript(dir)?;
         if meta.cwd.is_dir() && meta.cwd != self.cwd {
             self.cwd = meta.cwd.clone();
-            self.system =
-                provider::system_prompt(&self.cwd.display().to_string(), std::env::consts::OS);
             self.emit(Event::Notice(format!("working in {}", self.cwd.display())));
         }
         self.session = Session {
             dir: dir.to_path_buf(),
         };
+        self.system = system_prompt(&self.session);
         self.turns_done = meta.turns;
         self.last_context = meta.context;
         self.measured_at = history.len();
@@ -987,6 +1029,7 @@ impl Agent {
         self.task = first_task(&history);
         self.history = history;
         meta.updated = session::now();
+        self.total = meta.usage;
         self.meta = meta;
         self.jobs.clear();
         self.notes.clear();
@@ -1010,6 +1053,7 @@ impl Agent {
     fn persist(&mut self) {
         self.meta.context = self.last_context;
         self.meta.turns = self.turns_done;
+        self.meta.usage = self.total;
         self.meta.model = self.cfg.model.clone();
         self.meta.updated = session::now();
         let saved = session::save_meta(&self.session.dir, &self.meta)
@@ -1086,6 +1130,11 @@ fn efforts_text(levels: &[&str]) -> String {
     }
 }
 
+/// The system prompt names this session's transcript, so it is rebuilt on every session change.
+fn system_prompt(session: &Session) -> String {
+    provider::system_prompt(&session.transcript_path())
+}
+
 /// The first task of a history, which compaction keeps as its anchor.
 fn first_task(history: &[Msg]) -> String {
     for msg in history {
@@ -1094,6 +1143,7 @@ fn first_task(history: &[Msg]) -> String {
         }
         for block in &msg.blocks {
             if let Block::Text(text) = block
+                && !session::is_context_block(text)
                 && !text.starts_with("[meter] ")
                 && !text.starts_with("[harness] ")
                 && !text.starts_with("Summary of the work so far:")

@@ -25,11 +25,12 @@ impl Provider for OpenAi {
     fn complete<'a>(
         &'a self,
         system: &'a str,
+        tool_description: &'a str,
         history: &'a [Msg],
         tools: ToolChoice,
         progress: &'a mut dyn FnMut(provider::Progress<'_>),
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Reply>> + 'a>> {
-        Box::pin(self.complete_inner(system, history, tools, progress))
+        Box::pin(self.complete_inner(system, tool_description, history, tools, progress))
     }
 }
 
@@ -37,12 +38,13 @@ impl OpenAi {
     async fn complete_inner(
         &self,
         system: &str,
+        tool_description: &str,
         history: &[Msg],
         tools: ToolChoice,
         progress: &mut dyn FnMut(provider::Progress<'_>),
     ) -> Result<Reply> {
         let url = format!("{}/chat/completions", self.cfg.base_url);
-        let body = build_body(&self.cfg, system, history, tools);
+        let body = build_body(&self.cfg, system, tool_description, history, tools);
         let payload = serde_json::to_vec(&body).context("serializing request")?;
         let hdrs = headers(&self.cfg)?;
         let resp =
@@ -63,15 +65,18 @@ fn headers(cfg: &Config) -> Result<HeaderMap> {
 }
 
 fn join_text(blocks: &[Block]) -> String {
-    let mut parts = Vec::new();
+    let mut out = String::new();
     for b in blocks {
         if let Block::Text(t) = b
             && !t.is_empty()
         {
-            parts.push(t.as_str());
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str(t);
         }
     }
-    parts.join("\n")
+    out
 }
 
 /// Whether earlier `reasoning_content` goes back to the model, and whether an assistant
@@ -228,7 +233,7 @@ fn messages_json(history: &[Msg], reasoning: Reasoning) -> Vec<Value> {
                 let mut m = if !tool_calls.is_empty() {
                     json!({
                         "role": "assistant",
-                        "content": if text.is_empty() { Value::Null } else { Value::String(text) },
+                        "content": text,
                         "tool_calls": tool_calls,
                     })
                 } else if !text.is_empty() {
@@ -250,7 +255,13 @@ fn messages_json(history: &[Msg], reasoning: Reasoning) -> Vec<Value> {
     out
 }
 
-pub fn build_body(cfg: &Config, system: &str, history: &[Msg], tools: ToolChoice) -> Value {
+pub fn build_body(
+    cfg: &Config,
+    system: &str,
+    tool_description: &str,
+    history: &[Msg],
+    tools: ToolChoice,
+) -> Value {
     let mut messages = vec![json!({"role": "system", "content": system})];
     messages.extend(messages_json(
         history,
@@ -263,7 +274,7 @@ pub fn build_body(cfg: &Config, system: &str, history: &[Msg], tools: ToolChoice
             "type": "function",
             "function": {
                 "name": "bash",
-                "description": provider::tool_description(),
+                "description": tool_description,
                 "parameters": provider::tool_parameters(),
             },
         }],
@@ -560,6 +571,22 @@ mod tests {
     }
 
     #[test]
+    fn context_block_and_task_keep_the_freehand_spacing() {
+        let blocks = vec![
+            Block::Text("<context>\n<environment>\n</environment>\n</context>\n\n".into()),
+            Block::Text("do it".into()),
+        ];
+        assert_eq!(
+            join_text(&blocks),
+            "<context>\n<environment>\n</environment>\n</context>\n\ndo it"
+        );
+        assert_eq!(
+            join_text(&[Block::Text("a".into()), Block::Text("b".into())]),
+            "a\nb"
+        );
+    }
+
+    #[test]
     fn converts_history_to_openai_messages() {
         let msgs = messages_json(&sample_history(), Reasoning::default());
         assert_eq!(msgs.len(), 4);
@@ -589,7 +616,13 @@ mod tests {
     #[test]
     fn body_uses_function_tools_and_include_usage() {
         let cfg = crate::config::test_config();
-        let body = build_body(&cfg, "sys", &[Msg::user_text("hi")], ToolChoice::Auto);
+        let body = build_body(
+            &cfg,
+            "sys",
+            "bash tool",
+            &[Msg::user_text("hi")],
+            ToolChoice::Auto,
+        );
         assert_eq!(body["messages"][0]["role"], "system");
         assert_eq!(body["messages"][0]["content"], "sys");
         assert_eq!(body["messages"][1]["content"], "hi");
@@ -605,7 +638,13 @@ mod tests {
         assert_eq!(body["reasoning_effort"], "high");
         let mut no_effort = cfg.clone();
         no_effort.effort = None;
-        let body = build_body(&no_effort, "sys", &[Msg::user_text("hi")], ToolChoice::Auto);
+        let body = build_body(
+            &no_effort,
+            "sys",
+            "bash tool",
+            &[Msg::user_text("hi")],
+            ToolChoice::Auto,
+        );
         assert!(body.get("reasoning_effort").is_none());
     }
 

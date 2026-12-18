@@ -88,10 +88,133 @@ pub(super) fn bar_width(columns: usize) -> usize {
     }
 }
 
-/// Rebuilds what the feed needs from a stored tool result: its header, exit,
-/// output and the markers the agent appends (full output, timeout, prune).
+/// Rebuilds what the feed needs from a stored tool result. Understands the
+/// current `output\n[exit N, X.Xs]` format and the older `#N exit=…` one.
 pub(super) fn tool_result(content: &str, n: u32, is_error: bool) -> ToolResult {
-    let mut lines: Vec<&str> = content.lines().map(str::trim_end).collect();
+    let lines: Vec<&str> = content.lines().map(str::trim_end).collect();
+    let old_header = format!("#{n} ");
+    if lines
+        .first()
+        .is_some_and(|line| line.starts_with(&old_header))
+    {
+        return old_tool_result(&lines, n, is_error);
+    }
+    let mut lines = lines;
+    let mut forget = None;
+    while let Some(last) = lines.last().copied() {
+        if forget.is_none() && is_forget_line(last) {
+            forget = Some(last.to_string());
+            lines.pop();
+        } else {
+            break;
+        }
+    }
+    if is_error {
+        let message = content.trim().to_string();
+        return ToolResult {
+            n,
+            head: message.clone(),
+            exit: None,
+            timed_out: false,
+            cancelled: false,
+            elapsed: Duration::ZERO,
+            output: String::new(),
+            full: None,
+            error: Some(message),
+            forget,
+        };
+    }
+    let mut exit = None;
+    let mut timed_out = false;
+    let mut cancelled = false;
+    let mut elapsed = Duration::ZERO;
+    let mut has_tail = false;
+    if let Some(last) = lines.last().copied() {
+        if let Some((code, dur)) = parse_exit_line(last) {
+            exit = code;
+            elapsed = dur;
+            has_tail = true;
+            lines.pop();
+        } else if let Some(secs) = parse_timeout_line(last) {
+            timed_out = true;
+            elapsed = Duration::from_secs(secs);
+            has_tail = true;
+            lines.pop();
+        } else if last == "[killed by the user]" {
+            cancelled = true;
+            has_tail = true;
+            lines.pop();
+        }
+    }
+    let mut full = None;
+    let mut kept = Vec::new();
+    for line in lines {
+        if let Some((_, path)) = crate::text::parse_truncation_marker(line) {
+            if let Some(path) = path {
+                full = Some(PathBuf::from(path));
+            }
+        } else {
+            kept.push(line);
+        }
+    }
+    let output = kept.join("\n");
+    let status = if cancelled {
+        "cancelled".to_string()
+    } else if timed_out {
+        format!("timeout {:.1}s", elapsed.as_secs_f64())
+    } else {
+        let code = exit
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "?".to_string());
+        format!("exit={code} {:.1}s", elapsed.as_secs_f64())
+    };
+    let head = format!("#{n} {status}");
+    let error = (!has_tail).then(|| content.trim().to_string());
+    ToolResult {
+        n,
+        head,
+        exit,
+        timed_out,
+        cancelled,
+        elapsed,
+        output: if error.is_some() {
+            String::new()
+        } else {
+            output
+        },
+        full: if error.is_some() { None } else { full },
+        error,
+        forget,
+    }
+}
+
+fn is_forget_line(line: &str) -> bool {
+    line.starts_with("forgot ")
+        || line.starts_with("nothing forgotten")
+        || line.starts_with("note: ")
+}
+
+fn parse_exit_line(line: &str) -> Option<(Option<i32>, Duration)> {
+    let inner = line.strip_prefix("[exit ")?.strip_suffix(']')?;
+    let (code, duration) = inner.split_once(", ")?;
+    let exit = if code == "?" {
+        None
+    } else {
+        Some(code.parse::<i32>().ok()?)
+    };
+    let secs = duration.strip_suffix('s')?.parse::<f64>().ok()?;
+    Some((exit, Duration::from_secs_f64(secs)))
+}
+
+fn parse_timeout_line(line: &str) -> Option<u64> {
+    line.strip_prefix("[killed after ")?
+        .strip_suffix("s timeout]")?
+        .parse()
+        .ok()
+}
+
+fn old_tool_result(lines: &[&str], n: u32, is_error: bool) -> ToolResult {
+    let mut lines: Vec<&str> = lines.to_vec();
     let head = lines.first().copied().unwrap_or("").to_string();
     if !head.starts_with('#') {
         return ToolResult {
@@ -315,6 +438,48 @@ mod tests {
         );
         assert!(stopped.error.is_some());
         assert!(stopped.output.is_empty());
+    }
+
+    #[test]
+    fn parses_the_new_result_format() {
+        let ok = tool_result("hello\n[exit 0, 0.2s]", 1, false);
+        assert_eq!(ok.exit, Some(0));
+        assert_eq!(ok.elapsed, Duration::from_millis(200));
+        assert_eq!(ok.output, "hello");
+        assert!(ok.error.is_none());
+
+        let empty = tool_result("[exit 3, 1.5s]", 2, false);
+        assert_eq!(empty.exit, Some(3));
+        assert_eq!(empty.output, "");
+        assert_eq!(empty.elapsed, Duration::from_millis(1500));
+
+        let shown =
+            "head\n…[100 chars truncated; full output: /tmp/out.txt]…\ntail\n[exit 0, 2.0s]";
+        let cut = tool_result(shown, 3, false);
+        assert_eq!(cut.full, Some(PathBuf::from("/tmp/out.txt")));
+        assert_eq!(cut.output, "head\ntail");
+        assert_eq!(cut.exit, Some(0));
+
+        let timed = tool_result("slow\n[killed after 5s timeout]", 4, false);
+        assert!(timed.timed_out);
+        assert_eq!(timed.exit, None);
+        assert_eq!(timed.output, "slow");
+
+        let stopped = tool_result("before\n[killed by the user]", 5, false);
+        assert!(stopped.cancelled);
+        assert_eq!(stopped.output, "before");
+
+        let failed = tool_result("invalid bash input: bad json", 7, true);
+        assert_eq!(
+            failed.error.as_deref(),
+            Some("invalid bash input: bad json")
+        );
+        assert!(failed.output.is_empty());
+
+        let hash = tool_result("# hello\n[exit 0, 0.1s]", 8, false);
+        assert_eq!(hash.output, "# hello");
+        assert_eq!(hash.exit, Some(0));
+        assert!(hash.error.is_none());
     }
 
     #[test]

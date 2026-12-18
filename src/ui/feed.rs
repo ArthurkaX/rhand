@@ -22,6 +22,7 @@ const USER_LINES: usize = 12;
 pub struct Call {
     pub n: u32,
     pub command: String,
+    pub description: Option<String>,
     pub detach: bool,
     pub result: Option<ToolResult>,
 }
@@ -178,10 +179,17 @@ impl Feed {
         self.push(Item::Thinking { title, body });
     }
 
-    pub fn start_tool(&mut self, n: u32, command: String, detach: bool) {
+    pub fn start_tool(
+        &mut self,
+        n: u32,
+        command: String,
+        description: Option<String>,
+        detach: bool,
+    ) {
         let call = Call {
             n,
             command,
+            description,
             detach,
             result: None,
         };
@@ -793,12 +801,45 @@ fn call_header(lines: &mut Vec<LogLine>, call: &Call, width: usize) {
         Some(result) if call.detach => ("detached".to_string(), line::dim()),
         Some(result) => status_text(result),
     };
+    let marker = if call.detach { " · detached" } else { "" };
+    let edge = width.min(110);
+    if let Some(description) = call
+        .description
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+    {
+        let room = edge.saturating_sub(4 + line::width(&status.0) + marker.len() + 2);
+        let mut head = LogLine::new(" ├─ ", line::rule());
+        head.push("$ ", line::shell());
+        head.push(
+            line::cut(&line::clean(description, 0), room.max(8)),
+            Style::default(),
+        );
+        head.push(marker.to_string(), line::dim());
+        let used = head.width() + status.0.len();
+        head.push(
+            " ".repeat(edge.saturating_sub(used).max(1)),
+            Style::default(),
+        );
+        head.push(status.0, status.1);
+        lines.push(head);
+
+        let mut command = LogLine::new(" │    ", line::rule());
+        command.push("$ ", line::dim());
+        command.push(
+            line::cut(
+                &line::clean(&one_line(&call.command), 0),
+                edge.saturating_sub(6).max(8),
+            ),
+            line::dim(),
+        );
+        lines.push(command);
+        return;
+    }
     let first = call.command.lines().next().unwrap_or("");
     let more = call.command.lines().nth(1).is_some();
-    let marker = if call.detach { " · detached" } else { "" };
-    let room = width
-        .min(110)
-        .saturating_sub(4 + line::width(&status.0) + marker.len() + 2);
+    let room = edge.saturating_sub(4 + line::width(&status.0) + marker.len() + 2);
     let mut shown = line::cut(&line::clean(first, 0), room.max(8));
     if more {
         shown.push_str(" …");
@@ -807,7 +848,6 @@ fn call_header(lines: &mut Vec<LogLine>, call: &Call, width: usize) {
     head.push("$ ", line::shell());
     head.push(shown, Style::default());
     head.push(marker.to_string(), line::dim());
-    let edge = width.min(110);
     let used = head.width() + status.0.len();
     if used < edge {
         head.push(" ".repeat(edge - used), Style::default());
@@ -818,30 +858,70 @@ fn call_header(lines: &mut Vec<LogLine>, call: &Call, width: usize) {
     lines.push(head);
 }
 
+fn one_line(text: &str) -> String {
+    let mut lines = text.lines();
+    let first = lines.next().unwrap_or("");
+    if lines.next().is_some() {
+        format!("{first} …")
+    } else {
+        first.to_string()
+    }
+}
+
 fn call_failure(lines: &mut Vec<LogLine>, call: &Call, width: usize) {
     let Some(result) = &call.result else {
         return;
     };
     let status = status_text(result);
-    let first = call.command.lines().next().unwrap_or("");
-    let room = width
-        .min(110)
-        .saturating_sub(8 + line::width(&status.0) + 2);
-    let mut head = LogLine::new(" │    ", line::rule());
-    head.push("$ ", line::shell());
-    head.push(
-        line::cut(&line::clean(first, 0), room.max(8)),
-        Style::default(),
-    );
-    if call.command.lines().nth(1).is_some() {
-        head.push(" …", line::dim());
+    let edge = width.min(110);
+    if let Some(description) = call
+        .description
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+    {
+        let room = edge.saturating_sub(8 + line::width(&status.0) + 2);
+        let mut head = LogLine::new(" │    ", line::rule());
+        head.push("$ ", line::shell());
+        head.push(
+            line::cut(&line::clean(description, 0), room.max(8)),
+            Style::default(),
+        );
+        let used = head.width() + status.0.len();
+        if used + 2 < edge {
+            head.push(" ".repeat(edge - used - 1), Style::default());
+        }
+        head.push(status.0, status.1);
+        lines.push(head);
+        let mut command = LogLine::new(" │    ", line::rule());
+        command.push("$ ", line::dim());
+        command.push(
+            line::cut(
+                &line::clean(&one_line(&call.command), 0),
+                edge.saturating_sub(6).max(8),
+            ),
+            line::dim(),
+        );
+        lines.push(command);
+    } else {
+        let first = call.command.lines().next().unwrap_or("");
+        let room = edge.saturating_sub(8 + line::width(&status.0) + 2);
+        let mut head = LogLine::new(" │    ", line::rule());
+        head.push("$ ", line::shell());
+        head.push(
+            line::cut(&line::clean(first, 0), room.max(8)),
+            Style::default(),
+        );
+        if call.command.lines().nth(1).is_some() {
+            head.push(" …", line::dim());
+        }
+        let used = head.width() + status.0.len();
+        if used + 2 < edge {
+            head.push(" ".repeat(edge - used - 1), Style::default());
+        }
+        head.push(status.0, status.1);
+        lines.push(head);
     }
-    let used = head.width() + status.0.len();
-    if used + 2 < width.min(110) {
-        head.push(" ".repeat(width.min(110) - used - 1), Style::default());
-    }
-    head.push(status.0, status.1);
-    lines.push(head);
     call_output(lines, result, width, FAILED_LINES, false, true);
 }
 
@@ -1074,6 +1154,7 @@ mod tests {
         Call {
             n,
             command: command.into(),
+            description: None,
             detach: false,
             result: None,
         }
@@ -1135,8 +1216,8 @@ mod tests {
     fn failures_are_expanded_under_the_summary() {
         let mut feed = Feed::default();
         feed.push(Item::User("go".into()));
-        feed.start_tool(1, "cargo test".into(), false);
-        feed.start_tool(2, "cargo clippy".into(), false);
+        feed.start_tool(1, "cargo test".into(), None, false);
+        feed.start_tool(2, "cargo clippy".into(), None, false);
         let mut failed = result("error[E0308]\nboom", Some(1));
         failed.n = 2;
         feed.finish_tool(1, result("ok", Some(0)));
@@ -1206,10 +1287,33 @@ mod tests {
     }
 
     #[test]
+    fn a_description_sits_above_the_command() {
+        let mut feed = Feed::default();
+        feed.push(Item::User("go".into()));
+        feed.start_tool(
+            1,
+            "git status --short".into(),
+            Some("Show working tree status".into()),
+            false,
+        );
+        feed.finish_tool(1, result(" M src/main.rs", Some(0)));
+        let lines = plain(&mut feed, 80);
+        let head = lines
+            .iter()
+            .find(|l| l.contains("$ Show working tree status"))
+            .expect("the description in the header");
+        assert!(head.contains("1.2s"), "{head}");
+        assert!(
+            lines.iter().any(|l| l.contains("$ git status --short")),
+            "the command is not lost: {lines:?}"
+        );
+    }
+
+    #[test]
     fn a_single_tool_call_keeps_its_command_and_time() {
         let mut feed = Feed::default();
         feed.push(Item::User("go".into()));
-        feed.start_tool(1, "seq 1 10".into(), false);
+        feed.start_tool(1, "seq 1 10".into(), None, false);
         feed.finish_tool(1, result("1\n2\n3\n4\n5\n", Some(0)));
         let lines = plain(&mut feed, 60);
         let header = lines.iter().find(|l| l.contains("$ seq 1 10")).unwrap();

@@ -351,6 +351,11 @@ pub fn current_user() -> String {
         .unwrap_or_else(|| "user".to_string())
 }
 
+/// The description shown to the model for the `edit` tool.
+pub fn edit_description() -> &'static str {
+    "use edit to change or create files; old must match exactly once; use bash for everything else"
+}
+
 /// JSON Schema of the `bash` tool input, shared by both request formats.
 pub fn tool_parameters() -> Value {
     json!({
@@ -379,9 +384,34 @@ pub fn tool_parameters() -> Value {
     })
 }
 
+/// JSON Schema of the `edit` tool input, shared by both request formats.
+pub fn edit_parameters() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "path": {
+                "type": "string",
+                "description": "file path, absolute or relative to the working directory"
+            },
+            "old": {
+                "type": "string",
+                "description": "exact text to replace; must match exactly once; empty to create a new file"
+            },
+            "new": {
+                "type": "string",
+                "description": "replacement text, or the contents of a new file when old is empty"
+            }
+        },
+        "required": ["path", "old", "new"],
+        "additionalProperties": false
+    })
+}
+
 pub fn system_prompt(transcript_path: &std::path::Path) -> String {
     format!(
         "You are a coding agent. You run inside a minimal framework: one loop that sends this conversation to you, executes the tools you call, and appends their results. Nothing else is decided for you. How you approach the task, how you use your context, and so on are all yours to manage. We do not restrict how you complete the task; your goal is to complete it as efficiently and accurately as possible, giving it your best effort.\n\
+         \n\
+         Tools: bash and edit — use edit to change or create files; old must match exactly once; use bash for everything else.\n\
          \n\
          Tool: bash. Use background: true for long-running servers, watchers and parallel builds; a background loop is acceptable only with background: true (add wake_on_output: true to be woken by its new output). Never run an infinite loop in the foreground.\n\
          \n\
@@ -609,6 +639,9 @@ mod tests {
         assert!(p.contains("Your editable context is stored in /tmp/session/transcript.json."));
         assert!(p.contains("The framework writes it after every turn."));
         assert!(p.contains("After each turn the framework appends one line"));
+        assert!(p.contains(
+            "use edit to change or create files; old must match exactly once; use bash for everything else"
+        ));
         assert!(p.contains("background: true"));
         assert!(p.contains("Never run an infinite loop in the foreground"));
         assert!(!p.contains("{transcript_path}"), "{p}");
@@ -616,6 +649,23 @@ mod tests {
         assert!(!p.contains("forget"), "{p}");
         assert!(!p.contains("detach"), "{p}");
         assert!(!p.contains("[meter]"), "{p}");
+    }
+
+    #[test]
+    fn edit_schema_has_path_old_and_new() {
+        let p = edit_parameters();
+        assert_eq!(p["type"], "object");
+        assert_eq!(p["required"], json!(["path", "old", "new"]));
+        assert_eq!(p["additionalProperties"], false);
+        assert_eq!(p["properties"]["path"]["type"], "string");
+        assert_eq!(p["properties"]["old"]["type"], "string");
+        assert_eq!(p["properties"]["new"]["type"], "string");
+        assert_eq!(p["properties"].as_object().unwrap().len(), 3);
+        let d = edit_description();
+        assert!(
+            d.contains("use edit to change or create files; old must match exactly once; use bash for everything else"),
+            "{d}"
+        );
     }
 
     #[test]

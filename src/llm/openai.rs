@@ -291,14 +291,24 @@ pub fn build_body(
         reasoning_policy(&cfg.base_url, &cfg.model),
     ));
     let tools = if options.include_tools {
-        json!([{
-            "type": "function",
-            "function": {
-                "name": "bash",
-                "description": tool_description,
-                "parameters": provider::tool_parameters(),
+        json!([
+            {
+                "type": "function",
+                "function": {
+                    "name": "bash",
+                    "description": tool_description,
+                    "parameters": provider::tool_parameters(),
+                },
             },
-        }])
+            {
+                "type": "function",
+                "function": {
+                    "name": "edit",
+                    "description": provider::edit_description(),
+                    "parameters": provider::edit_parameters(),
+                },
+            },
+        ])
     } else {
         json!([])
     };
@@ -712,6 +722,17 @@ mod tests {
             "description"
         );
         assert!(body["tools"][0]["function"]["parameters"]["properties"]["command"].is_object());
+        assert_eq!(body["tools"][1]["type"], "function");
+        assert_eq!(body["tools"][1]["function"]["name"], "edit");
+        assert_eq!(
+            body["tools"][1]["function"]["description"],
+            provider::edit_description()
+        );
+        assert_eq!(
+            body["tools"][1]["function"]["parameters"]["required"],
+            json!(["path", "old", "new"])
+        );
+        assert!(body["tools"][1]["function"]["parameters"]["properties"]["new"].is_object());
         assert_eq!(body["stream"], true);
         assert_eq!(body["stream_options"]["include_usage"], true);
         assert!(body.get("temperature").is_none());

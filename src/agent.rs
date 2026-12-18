@@ -61,6 +61,13 @@ struct ToolOutput {
     full_path: Option<PathBuf>,
 }
 
+/// A turn started by harness events, optionally together with a user message.
+#[derive(Clone, Debug)]
+pub struct HarnessTurn {
+    pub notes: String,
+    pub user: Option<String>,
+}
+
 enum JobKind {
     Legacy(Detached),
     Pty(bash::PtyRun),
@@ -315,27 +322,44 @@ impl Agent {
     }
 
     pub async fn run(&mut self, task: String) -> Result<String> {
+        let blocks = vec![Block::Text(task.clone())];
+        self.run_input(task, blocks).await
+    }
+
+    /// Runs a new turn with harness notes (and an optional queued user message).
+    pub async fn run_harness(&mut self, turn: HarnessTurn) -> Result<String> {
+        let label = turn.user.clone().unwrap_or_else(|| turn.notes.clone());
+        let mut blocks = Vec::new();
+        if !turn.notes.is_empty() {
+            blocks.push(Block::Text(turn.notes));
+        }
+        if let Some(user) = turn.user {
+            blocks.push(Block::Text(user));
+        }
+        if blocks.is_empty() {
+            blocks.push(Block::Text(String::new()));
+        }
+        self.run_input(label, blocks).await
+    }
+
+    async fn run_input(&mut self, label: String, mut blocks: Vec<Block>) -> Result<String> {
         self.load_transcript_if_edited("between turns");
-        self.checkpoint_turn(&task);
-        self.task = task.clone();
+        self.checkpoint_turn(&label);
+        self.task = label.clone();
         if self.meta.title.is_empty() {
-            self.meta.title = session::title_from(&task);
+            self.meta.title = session::title_from(&label);
         }
         let first_message = self.history.is_empty();
         if !self.notes.is_empty() {
             self.flush_notes();
         }
         if first_message {
-            self.history.push(Msg {
-                role: Role::User,
-                blocks: vec![
-                    Block::Text(session::context_block(&self.cwd)),
-                    Block::Text(task),
-                ],
-            });
-        } else {
-            self.history.push(Msg::user_text(task));
+            blocks.insert(0, Block::Text(session::context_block(&self.cwd)));
         }
+        self.history.push(Msg {
+            role: Role::User,
+            blocks,
+        });
         self.persist();
 
         let mut overflow_compacted = false;
@@ -1831,6 +1855,59 @@ impl Agent {
     /// Polls background jobs without printing legacy "still running" lines.
     pub fn poll_jobs(&mut self) {
         self.detect_job_finishes(None);
+    }
+
+    /// Whether a background job event is waiting for the model.
+    pub fn has_pending_events(&self) -> bool {
+        !self.job_notices.is_empty()
+    }
+
+    /// Whether any PTY background job is still alive.
+    pub fn has_running_jobs(&self) -> bool {
+        self.jobs.iter().any(|job| match &job.kind {
+            JobKind::Pty(pty) => pty.finish_info().is_none(),
+            JobKind::Legacy(_) => false,
+        })
+    }
+
+    /// How long headless waits for background events without any.
+    pub fn background_timeout(&self) -> Duration {
+        Duration::from_secs(self.cfg.watch_max)
+    }
+
+    /// Takes the waiting harness events as the next turn; `user` joins them.
+    pub fn take_harness_turn(&mut self, user: Option<String>) -> Option<HarnessTurn> {
+        if self.job_notices.is_empty() {
+            return None;
+        }
+        let notes = std::mem::take(&mut self.job_notices).join("\n");
+        let notes = if notes.starts_with("[harness]") {
+            notes
+        } else {
+            format!("[harness] {notes}")
+        };
+        let user = user.filter(|text| !text.trim().is_empty());
+        Some(HarnessTurn { notes, user })
+    }
+
+    /// Waits for a background event (polling `timeout` at most). Returns false
+    /// when there are no events and either no jobs remain or the time is up.
+    pub async fn wait_for_job_event(&mut self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            self.poll_jobs();
+            if self.has_pending_events() {
+                return true;
+            }
+            if !self.has_running_jobs() {
+                return false;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            tokio::time::sleep((deadline - now).min(Duration::from_millis(100))).await;
+        }
     }
 
     /// After a cancelled turn, answers every dangling `tool_use` of the last
@@ -4721,6 +4798,68 @@ mod tests {
         a.shutdown_jobs();
         drop(a);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn idle_event_starts_a_harness_turn() {
+        let (mut a, root) = temp_agent("wake-turn");
+        a.cfg.watch = false;
+        a.cfg.check_interval = 60;
+        let (content, err) = bash_call(
+            &mut a,
+            1,
+            serde_json::json!({
+                "command": "echo idle-hi; sleep 30",
+                "description": "background watcher",
+                "background": true,
+                "wake_on_output": true
+            }),
+        )
+        .await;
+        assert!(!err, "{content}");
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let turn = loop {
+            a.poll_jobs();
+            if let Some(turn) = a.take_harness_turn(None) {
+                break turn;
+            }
+            assert!(Instant::now() < deadline, "no idle harness event");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        assert!(
+            turn.notes.starts_with("[harness] job 1 output:\n"),
+            "{}",
+            turn.notes
+        );
+        assert!(turn.notes.contains("idle-hi"), "{}", turn.notes);
+        assert!(turn.user.is_none());
+        assert!(a.take_harness_turn(None).is_none());
+
+        let (provider, calls) = ScriptedProvider::new(vec![text_reply("resumed by event")]);
+        a.provider = Box::new(provider);
+        let answer = a.run_harness(turn).await.unwrap();
+        assert_eq!(answer, "resumed by event");
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        let text = all_text(&calls[0]);
+        assert!(text.contains("[harness] job 1 output:"), "{text}");
+        assert!(text.contains("idle-hi"), "{text}");
+        a.shutdown_jobs();
+        drop(a);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn harness_turn_carries_the_user_message_in_the_same_turn() {
+        let mut a = agent();
+        a.job_notices.push("[harness] job 1 exit 0 after 1s".into());
+        let turn = a
+            .take_harness_turn(Some("please check it".into()))
+            .expect("a harness turn");
+        assert_eq!(turn.notes, "[harness] job 1 exit 0 after 1s");
+        assert_eq!(turn.user.as_deref(), Some("please check it"));
+        assert!(!a.has_pending_events());
+        assert!(a.take_harness_turn(Some("later".into())).is_none());
     }
 
     #[tokio::test]

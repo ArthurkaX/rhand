@@ -367,7 +367,6 @@ impl Agent {
             self.last_context = reply_context;
             self.measured_at = self.history.len();
 
-            let jobs = self.running_jobs_summary();
             let meter = Meter {
                 context: reply_context,
                 prompt: reply.usage.prompt(),
@@ -376,7 +375,6 @@ impl Agent {
                 cost: self.cfg.price.as_ref().map(|p| self.total.cost(p)),
                 elapsed: self.started.elapsed(),
                 turn: self.turns_done,
-                jobs,
             };
             let meter_line = meter.line();
 
@@ -561,6 +559,20 @@ impl Agent {
         }
         if let Block::ToolResult { content, .. } = &mut block {
             self.prepend_job_notices(content);
+        }
+        let running_blocks = if job_id.is_none() {
+            let exclude = result.as_ref().and_then(|tool| tool.job);
+            self.running_job_blocks(exclude)
+        } else {
+            None
+        };
+        if let Some(blocks) = running_blocks
+            && let Block::ToolResult { content, .. } = &mut block
+        {
+            if !content.is_empty() {
+                content.push('\n');
+            }
+            content.push_str(&blocks);
         }
         if let Some(tool) = result {
             self.emit(Event::ToolDone(tool));
@@ -947,20 +959,6 @@ impl Agent {
         )
     }
 
-    /// Short status of still-running background jobs for the `[harness]` line.
-    fn running_jobs_summary(&mut self) -> Option<String> {
-        let mut items = Vec::new();
-        for job in &mut self.jobs {
-            if job.poll_finish().is_some() {
-                continue;
-            }
-            if matches!(job.kind, JobKind::Pty(_)) {
-                items.push((job.id, job.started.elapsed(), job.expected_s));
-            }
-        }
-        (!items.is_empty()).then(|| jobs_summary_text(&items))
-    }
-
     fn next_job_id(&self) -> u32 {
         self.jobs.iter().map(|job| job.id).max().unwrap_or(0) + 1
     }
@@ -1011,6 +1009,32 @@ impl Agent {
         } else {
             *content = format!("{notes}\n{content}");
         }
+    }
+
+    /// Status blocks for every still-running background job, with the last
+    /// three lines of its log. Used for ordinary bash results while other
+    /// jobs keep running; a `job=N` wait result does not get these blocks.
+    fn running_job_blocks(&mut self, exclude: Option<u32>) -> Option<String> {
+        let mut blocks = Vec::new();
+        for job in &mut self.jobs {
+            if Some(job.id) == exclude {
+                continue;
+            }
+            if job.poll_finish().is_some() {
+                continue;
+            }
+            if !matches!(job.kind, JobKind::Pty(_)) {
+                continue;
+            }
+            let mut block = job_block_header(job.id, job.started.elapsed(), job.expected_s);
+            let tail = job_log_tail(&job.log, 3);
+            if !tail.is_empty() {
+                block.push('\n');
+                block.push_str(&tail);
+            }
+            blocks.push(block);
+        }
+        (!blocks.is_empty()).then(|| blocks.join("\n"))
     }
 
     /// Kills every still-running background job of this session and returns
@@ -1932,19 +1956,6 @@ fn format_expected(secs: u64) -> String {
     }
 }
 
-fn format_short(d: Duration) -> String {
-    let s = d.as_secs();
-    if s < 60 {
-        format!("{s}s")
-    } else if s < 3600 {
-        format!("{}m", s / 60)
-    } else if s.is_multiple_of(3600) {
-        format!("{}h", s / 3600)
-    } else {
-        format!("{}h{}m", s / 3600, (s % 3600) / 60)
-    }
-}
-
 fn overdue(elapsed: Duration, expected_s: u64) -> Option<Duration> {
     if expected_s == 0 {
         return None;
@@ -1954,29 +1965,26 @@ fn overdue(elapsed: Duration, expected_s: u64) -> Option<Duration> {
 }
 
 fn running_line(job: u32, pid: u32, elapsed: Duration, expected_s: u64) -> String {
-    let mut timing = format!(
-        "{} of expected {}",
-        format_elapsed(elapsed),
-        format_expected(expected_s)
-    );
-    if let Some(over) = overdue(elapsed, expected_s) {
-        timing.push_str(&format!(", {} over", format_elapsed(over)));
-    }
+    let timing = timing_text(elapsed, expected_s);
     format!(
         "[running {timing}; job {job}, pgid {pid}; call bash with job={job} to wait, or kill -- -{pid}]"
     )
 }
 
-fn jobs_summary_text(items: &[(u32, Duration, u64)]) -> String {
-    let mut parts = Vec::new();
-    for (id, elapsed, expected_s) in items {
-        let mut part = format!("{id} running {}", format_short(*elapsed));
-        if let Some(over) = overdue(*elapsed, *expected_s) {
-            part.push_str(&format!(" ({} over)", format_short(over)));
-        }
-        parts.push(part);
+fn timing_text(elapsed: Duration, expected_s: u64) -> String {
+    let mut text = format!(
+        "{} of expected {}",
+        format_elapsed(elapsed),
+        format_expected(expected_s)
+    );
+    if let Some(over) = overdue(elapsed, expected_s) {
+        text.push_str(&format!(", {} over", format_elapsed(over)));
     }
-    format!("jobs: {}", parts.join(", "))
+    text
+}
+
+fn job_block_header(job: u32, elapsed: Duration, expected_s: u64) -> String {
+    format!("[job {job} running {}]", timing_text(elapsed, expected_s))
 }
 
 fn job_notice(id: u32, finish: &JobFinish) -> String {
@@ -3506,35 +3514,74 @@ mod tests {
     }
 
     #[test]
-    fn jobs_summary_lists_running_and_overdue() {
-        let summary = jobs_summary_text(&[
-            (3, Duration::from_secs(12 * 60 + 3), 600),
-            (5, Duration::from_secs(40), 600),
-        ]);
-        assert_eq!(summary, "jobs: 3 running 12m (2m over), 5 running 40s");
+    fn job_block_header_shows_expected_and_overdue() {
+        assert_eq!(
+            job_block_header(3, Duration::from_secs(12 * 60 + 3), 600),
+            "[job 3 running 12m03s of expected 10m, 2m03s over]"
+        );
+        assert_eq!(
+            job_block_header(3, Duration::from_secs(40), 600),
+            "[job 3 running 40s of expected 10m]"
+        );
+    }
+
+    #[test]
+    fn job_log_tail_keeps_three_lines_and_cuts_long_ones() {
+        let path = std::env::temp_dir().join(format!("rh-job-tail-{}", std::process::id()));
+        let long = "y".repeat(300);
+        std::fs::write(&path, format!("l1\nl2\nl3\n<{long}>\n")).unwrap();
+        let tail = job_log_tail(&path, 3);
+        let lines: Vec<&str> = tail.lines().collect();
+        assert_eq!(lines.len(), 3, "{tail}");
+        assert_eq!(lines[0], "l2");
+        assert_eq!(lines[1], "l3");
+        assert!(lines[2].starts_with("<yyy"), "{}", lines[2]);
+        assert_eq!(lines[2].chars().count(), 201, "{}", lines[2]);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[tokio::test]
-    async fn meter_line_lists_running_background_jobs() {
-        let (mut a, root) = temp_agent("bg-meter");
+    async fn ordinary_bash_result_lists_running_jobs_with_log_tail() {
+        let (mut a, root) = temp_agent("bg-step-blocks");
         let (content, _) = bash_call(
             &mut a,
             1,
-            serde_json::json!({"command": "sleep 30", "check_s": 1, "description": "background"}),
+            serde_json::json!({
+                "command": "printf 'l1\nl2\nl3\nl4\n'; sleep 30",
+                "check_s": 1,
+                "description": "background job with lines"
+            }),
         )
         .await;
         assert!(content.contains("[running "), "{content}");
-        let (provider, _calls) = ScriptedProvider::new(vec![text_reply("answer")]);
-        a.provider = Box::new(provider);
-        assert_eq!(a.run("say hi".into()).await.unwrap(), "answer");
-        let found = a.history.iter().flat_map(|m| &m.blocks).any(|block| {
-            matches!(
-                block,
-                Block::Text(text)
-                    if text.starts_with("[harness] turn") && text.contains("jobs: 1 running")
-            )
-        });
-        assert!(found, "{:?}", a.history);
+        let (content2, err2) = bash_call(
+            &mut a,
+            2,
+            serde_json::json!({"command": "echo next", "check_s": 5, "description": "ordinary step"}),
+        )
+        .await;
+        assert!(!err2, "{content2}");
+        assert!(content2.contains("next"), "{content2}");
+        let pos = content2
+            .find("[job 1 running ")
+            .unwrap_or_else(|| panic!("no job block in {content2}"));
+        let block = &content2[pos..];
+        assert!(block.contains("of expected 2m"), "{block}");
+        assert!(block.contains("l2\nl3\nl4"), "{block}");
+        assert!(!block.contains("l1"), "{block}");
+
+        let (content3, err3) = bash_call(
+            &mut a,
+            3,
+            serde_json::json!({"job": 1, "check_s": 1, "description": "wait briefly"}),
+        )
+        .await;
+        assert!(!err3, "{content3}");
+        assert!(content3.contains("[running "), "{content3}");
+        assert!(
+            !content3.contains("[job 1 running "),
+            "wait results must not carry job blocks: {content3}"
+        );
         a.shutdown_jobs();
         drop(a);
         let _ = std::fs::remove_dir_all(root);

@@ -234,6 +234,10 @@ async fn apply_requests(
                     let snapshot = agent.snapshot();
                     app.set_cwd(&snapshot.cwd);
                     app.set_provider(agent.provider_name());
+                    let (model, effort, autocompact) = agent.choices();
+                    app.set_model(&model);
+                    app.set_effort(effort.as_deref());
+                    app.set_autocompact(autocompact);
                     app.load(&snapshot.dir, &snapshot.meta, &snapshot.history);
                     app.banner();
                 }

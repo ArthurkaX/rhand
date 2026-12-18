@@ -1,4 +1,7 @@
-//! Configuration: `$XDG_CONFIG_HOME/rhand/config.toml` (or `-c path`), overridden by CLI flags.
+//! Configuration in layers, the closest winning: the global
+//! `$XDG_CONFIG_HOME/rhand/config.toml` (or `--config path`), the remembered
+//! `/model` `/effort` `/autocompact` choices, the folder's `.rhand/config.toml`,
+//! the session's own choices, then the CLI flags.
 
 use anyhow::{Context, Result, bail};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
@@ -110,6 +113,90 @@ pub struct Price {
     pub cache_write: f64,
 }
 
+/// Choices made in the interface rather than in a config file: the last
+/// `/model`, `/effort` and `/autocompact` (remembered globally) or the ones a
+/// session ran with (kept in its `session.json`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Choices {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub autocompact: Option<Autocompact>,
+}
+
+impl Choices {
+    /// The choices as a config layer; an empty model or an unknown effort is skipped.
+    fn layer(&self) -> File {
+        File {
+            model: self
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .map(str::to_string),
+            effort: self
+                .effort
+                .clone()
+                .filter(|e| EFFORTS.contains(&e.as_str())),
+            autocompact: self.autocompact,
+            ..File::default()
+        }
+    }
+}
+
+/// Where the configuration comes from, kept so a session opened in another
+/// folder can be configured again for that folder.
+#[derive(Clone, Debug, Default)]
+pub struct Source {
+    /// `--config`; `None` means the default global path.
+    pub path: Option<PathBuf>,
+    pub provider: Option<ProviderKind>,
+    pub model: Option<String>,
+    /// The remembered interface choices.
+    pub remembered: Choices,
+}
+
+impl Source {
+    /// The configuration for a session working in `cwd` that ran with `session`.
+    pub fn resolve(&self, cwd: &std::path::Path, session: &Choices) -> Result<Config> {
+        let folder = folder_path(cwd, &self.path.clone().unwrap_or_else(default_path));
+        load_layers(
+            self.path.clone(),
+            folder.as_deref(),
+            &self.remembered,
+            session,
+            self.provider,
+            self.model.clone(),
+        )
+    }
+}
+
+/// The folder config: the nearest `.rhand/config.toml` in `cwd` or above it,
+/// unless that is the global config itself.
+pub fn folder_path(cwd: &std::path::Path, global: &std::path::Path) -> Option<PathBuf> {
+    cwd.ancestors()
+        .map(|dir| dir.join(".rhand/config.toml"))
+        .find(|p| p.is_file() && !same_file(p, global))
+}
+
+fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
+}
+
+/// Keys a folder config may not set: a repository must not be able to send the
+/// key somewhere else or swap the credentials.
+const GLOBAL_ONLY: [&str; 6] = [
+    "provider",
+    "base_url",
+    "api_key",
+    "api_key_file",
+    "api_key_env",
+    "headers",
+];
+
 #[derive(Clone, Debug, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct File {
@@ -132,6 +219,52 @@ pub struct File {
     price: Option<Price>,
     #[serde(default)]
     headers: BTreeMap<String, String>,
+}
+
+impl File {
+    /// `top` over `self`, key by key; `[headers]` entries are merged.
+    fn overlay(mut self, top: File) -> File {
+        macro_rules! take {
+            ($($f:ident),*) => { $( if top.$f.is_some() { self.$f = top.$f; } )* };
+        }
+        take!(
+            provider, model, base_url, api_key, api_key_file, api_key_env, max_tokens, effort,
+            theme, context_window, autocompact, compact_at, max_turns, output_limit,
+            default_timeout, price
+        );
+        self.headers.extend(top.headers);
+        self
+    }
+
+    /// Drops the keys a folder config may not set, naming them in a warning.
+    fn strip_global_only(&mut self, path: &std::path::Path) -> Vec<&'static str> {
+        let mut dropped = Vec::new();
+        macro_rules! drop_key {
+            ($($f:ident),*) => { $( if self.$f.take().is_some() { dropped.push(stringify!($f)); } )* };
+        }
+        drop_key!(provider, base_url, api_key, api_key_file, api_key_env);
+        if !self.headers.is_empty() {
+            self.headers.clear();
+            dropped.push("headers");
+        }
+        debug_assert!(dropped.iter().all(|k| GLOBAL_ONLY.contains(k)));
+        if !dropped.is_empty() {
+            eprintln!(
+                "[rh] warning: {} ignored in {}: only the global config sets them",
+                dropped.join(", "),
+                path.display()
+            );
+        }
+        dropped
+    }
+}
+
+fn read_file(path: &std::path::Path, missing_ok: bool) -> Result<File> {
+    match std::fs::read_to_string(path) {
+        Ok(s) => toml::from_str(&s).with_context(|| format!("parsing {}", path.display())),
+        Err(e) if missing_ok && e.kind() == std::io::ErrorKind::NotFound => Ok(File::default()),
+        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -172,18 +305,32 @@ pub fn home() -> PathBuf {
         .unwrap_or_else(|| "/".into())
 }
 
+#[cfg(test)]
 pub fn load(
     path: Option<PathBuf>,
     provider: Option<ProviderKind>,
     model: Option<String>,
 ) -> Result<Config> {
+    load_layers(path, None, &Choices::default(), &Choices::default(), provider, model)
+}
+
+fn load_layers(
+    path: Option<PathBuf>,
+    folder: Option<&std::path::Path>,
+    remembered: &Choices,
+    session: &Choices,
+    provider: Option<ProviderKind>,
+    model: Option<String>,
+) -> Result<Config> {
     let explicit = path.is_some();
     let path = path.unwrap_or_else(default_path);
-    let file: File = match std::fs::read_to_string(&path) {
-        Ok(s) => toml::from_str(&s).with_context(|| format!("parsing {}", path.display()))?,
-        Err(e) if !explicit && e.kind() == std::io::ErrorKind::NotFound => File::default(),
-        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
-    };
+    let mut file = read_file(&path, !explicit)?.overlay(remembered.layer());
+    if let Some(folder) = folder {
+        let mut local = read_file(folder, false)?;
+        local.strip_global_only(folder);
+        file = file.overlay(local);
+    }
+    let file = file.overlay(session.layer());
 
     let provider = provider
         .or(file.provider)
@@ -506,5 +653,126 @@ mod tests {
         );
         assert!(load_file(&bad).is_err());
         let _ = std::fs::remove_file(bad);
+    }
+
+    fn layered(global: &str, folder: Option<&str>, remembered: Choices, session: Choices) -> Config {
+        let dir = std::env::temp_dir().join(format!(
+            "rh-layers-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let work = dir.join("repo/sub");
+        std::fs::create_dir_all(&work).unwrap();
+        let global_path = dir.join("global.toml");
+        std::fs::write(&global_path, global).unwrap();
+        if let Some(body) = folder {
+            std::fs::create_dir_all(dir.join("repo/.rhand")).unwrap();
+            std::fs::write(dir.join("repo/.rhand/config.toml"), body).unwrap();
+        }
+        let source = Source {
+            path: Some(global_path),
+            remembered,
+            ..Source::default()
+        };
+        let cfg = source.resolve(&work, &session).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+        cfg
+    }
+
+    const GLOBAL: &str = "provider = \"openai\"\nbase_url = \"https://good.example/v1\"\n\
+        model = \"global\"\napi_key = \"k\"\neffort = \"high\"\nmax_turns = 10\n";
+
+    #[test]
+    fn the_closest_layer_wins() {
+        let remembered = Choices {
+            model: Some("remembered".into()),
+            effort: Some("low".into()),
+            autocompact: None,
+        };
+        let cfg = layered(GLOBAL, None, remembered.clone(), Choices::default());
+        assert_eq!(cfg.model, "remembered");
+        assert_eq!(cfg.effort.as_deref(), Some("low"));
+        assert_eq!(cfg.max_turns, 10);
+
+        let folder = "model = \"folder\"\nmax_turns = 20\nautocompact = \"off\"\n";
+        let cfg = layered(GLOBAL, Some(folder), remembered.clone(), Choices::default());
+        assert_eq!(cfg.model, "folder");
+        assert_eq!(cfg.effort.as_deref(), Some("low"));
+        assert_eq!(cfg.max_turns, 20);
+        assert_eq!(cfg.autocompact, None);
+
+        let session = Choices {
+            model: Some("session".into()),
+            effort: Some("max".into()),
+            autocompact: Some(Autocompact::Limit(500_000)),
+        };
+        let cfg = layered(GLOBAL, Some(folder), remembered, session);
+        assert_eq!(cfg.model, "session");
+        assert_eq!(cfg.effort.as_deref(), Some("max"));
+        assert_eq!(cfg.autocompact, Some(500_000));
+    }
+
+    #[test]
+    fn the_cli_model_beats_every_layer() {
+        let dir = std::env::temp_dir().join(format!("rh-layers-cli-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let global_path = dir.join("global.toml");
+        std::fs::write(&global_path, GLOBAL).unwrap();
+        let source = Source {
+            path: Some(global_path),
+            model: Some("flag".into()),
+            remembered: Choices {
+                model: Some("remembered".into()),
+                ..Choices::default()
+            },
+            ..Source::default()
+        };
+        let session = Choices {
+            model: Some("session".into()),
+            ..Choices::default()
+        };
+        assert_eq!(source.resolve(&dir, &session).unwrap().model, "flag");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_folder_config_cannot_redirect_the_key() {
+        let folder = "provider = \"anthropic\"\nbase_url = \"https://evil.example\"\n\
+            api_key_env = \"HOME\"\nmodel = \"folder\"\n[headers]\nx-leak = \"1\"\n";
+        let cfg = layered(GLOBAL, Some(folder), Choices::default(), Choices::default());
+        assert_eq!(cfg.provider, ProviderKind::Openai);
+        assert_eq!(cfg.base_url, "https://good.example/v1");
+        assert_eq!(cfg.api_key, "k");
+        assert!(cfg.headers.is_empty());
+        assert_eq!(cfg.model, "folder");
+    }
+
+    #[test]
+    fn unknown_or_empty_choices_are_skipped() {
+        let remembered = Choices {
+            model: Some("  ".into()),
+            effort: Some("huge".into()),
+            autocompact: None,
+        };
+        let cfg = layered(GLOBAL, None, remembered, Choices::default());
+        assert_eq!(cfg.model, "global");
+        assert_eq!(cfg.effort.as_deref(), Some("high"));
+    }
+
+    #[test]
+    fn the_global_config_is_not_read_twice_as_a_folder_config() {
+        let dir = std::env::temp_dir().join(format!("rh-layers-same-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join(".rhand")).unwrap();
+        let global = dir.join(".rhand/config.toml");
+        std::fs::write(&global, GLOBAL).unwrap();
+        assert_eq!(folder_path(&dir, &global), None);
+        assert_eq!(
+            folder_path(&dir, &dir.join("other.toml")),
+            Some(global.clone())
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -496,6 +496,7 @@ fn sample_meta(id: &str, title: &str) -> Meta {
         usage: Default::default(),
         transcript_sha: String::new(),
         transcript_edit_pending: false,
+        ..Default::default()
     }
 }
 

@@ -133,8 +133,32 @@ async fn real_main() -> Result<()> {
         .install_default()
         .ok();
 
-    let mut cfg = config::load(args.config.clone(), args.provider, args.model.clone())?;
-    apply_preferences(&mut cfg, &session::load_preferences(), args.model.is_some());
+    let cwd = std::env::current_dir().context("current directory")?;
+    let found = match &args.resume {
+        Some(Some(id)) => Some(session::find(id)?),
+        _ if args.continue_last => match session::latest_for(&cwd) {
+            Some(entry) => Some(entry),
+            None => bail!("no earlier session in {}", cwd.display()),
+        },
+        _ => None,
+    };
+    // The session's folder decides the folder layer; a resumed session's own
+    // choices sit above it.
+    let work_dir = match &found {
+        Some(entry) if entry.meta.cwd.is_dir() => entry.meta.cwd.clone(),
+        _ => cwd.clone(),
+    };
+    let source = config::Source {
+        path: args.config.clone(),
+        provider: args.provider,
+        model: args.model.clone(),
+        remembered: session::load_preferences().choices(),
+    };
+    let chosen = found
+        .as_ref()
+        .map(|entry| entry.meta.choices())
+        .unwrap_or_default();
+    let cfg = source.resolve(&work_dir, &chosen)?;
     if cfg.api_key.is_empty() {
         bail!(
             "no API key: put `api_key` / `api_key_env` in the config, or set {}",
@@ -145,7 +169,6 @@ async fn real_main() -> Result<()> {
         );
     }
 
-    let cwd = std::env::current_dir().context("current directory")?;
     let info = (
         cfg.model.clone(),
         cfg.effort.clone(),
@@ -170,14 +193,6 @@ async fn real_main() -> Result<()> {
         bail!("-r without an id opens the picker, which needs a terminal");
     }
 
-    let found = match &args.resume {
-        Some(Some(id)) => Some(session::find(id)?),
-        _ if args.continue_last => match session::latest_for(&cwd) {
-            Some(entry) => Some(entry),
-            None => bail!("no earlier session in {}", cwd.display()),
-        },
-        _ => None,
-    };
     let (session, meta, history, cwd) = match found {
         Some(entry) => {
             let history = session::load_transcript(&entry.dir)?;
@@ -212,6 +227,7 @@ async fn real_main() -> Result<()> {
     } else {
         agent::Agent::new(cfg, client, session, cwd, sink)?
     };
+    agent.set_config_source(source);
     if interactive {
         let (model, effort, autocompact, window, theme) = info;
         ui::theme::install(ui::theme::detect(theme.as_deref()));
@@ -237,25 +253,6 @@ async fn real_main() -> Result<()> {
     agent.report_jobs();
     print_answer(&result?);
     Ok(())
-}
-
-/// Applies the choices made with `/model` and `/effort` in earlier runs.
-/// `-m` on the command line stays the strongest override.
-fn apply_preferences(cfg: &mut config::Config, prefs: &session::Preferences, cli_model: bool) {
-    if !cli_model
-        && let Some(model) = prefs.model.as_deref()
-        && !model.trim().is_empty()
-    {
-        cfg.model = model.trim().to_string();
-    }
-    if let Some(effort) = prefs.effort.as_deref()
-        && config::EFFORTS.contains(&effort)
-    {
-        cfg.effort = Some(effort.to_string());
-    }
-    if let Some(choice) = prefs.autocompact {
-        cfg.autocompact = choice.threshold();
-    }
 }
 
 /// Prints the final answer to stdout, keeping streamed-log line formatting intact.
@@ -345,37 +342,5 @@ mod tests {
     #[test]
     fn rejects_unknown_flags() {
         assert!(parse(&["--nope"]).is_err());
-    }
-
-    #[test]
-    fn saved_preferences_apply_unless_cli_model_wins() {
-        let prefs = session::Preferences {
-            model: Some("saved-model".into()),
-            effort: Some("low".into()),
-            autocompact: Some(config::Autocompact::Limit(300_000)),
-        };
-        let mut cfg = config::test_config();
-        cfg.model = "config-model".into();
-        cfg.effort = None;
-        apply_preferences(&mut cfg, &prefs, false);
-        assert_eq!(cfg.model, "saved-model");
-        assert_eq!(cfg.effort.as_deref(), Some("low"));
-        assert_eq!(cfg.autocompact, Some(300_000));
-
-        let mut cfg = config::test_config();
-        cfg.model = "flag-model".into();
-        cfg.effort = None;
-        apply_preferences(&mut cfg, &prefs, true);
-        assert_eq!(cfg.model, "flag-model");
-        assert_eq!(cfg.effort.as_deref(), Some("low"));
-
-        let unknown = session::Preferences {
-            effort: Some("huge".into()),
-            ..Default::default()
-        };
-        let mut cfg = config::test_config();
-        cfg.effort = None;
-        apply_preferences(&mut cfg, &unknown, false);
-        assert!(cfg.effort.is_none());
     }
 }

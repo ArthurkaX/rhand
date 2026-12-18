@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::config::Autocompact;
+use crate::config::{Autocompact, Choices};
 use crate::history::Msg;
 use crate::llm::provider::Usage;
 
@@ -38,6 +38,14 @@ impl Preferences {
     pub fn save_to(&self, path: &Path) -> Result<()> {
         write_json(path, self)
     }
+
+    pub fn choices(&self) -> Choices {
+        Choices {
+            model: self.model.clone(),
+            effort: self.effort.clone(),
+            autocompact: self.autocompact,
+        }
+    }
 }
 
 /// What a session remembers about itself.
@@ -61,6 +69,23 @@ pub struct Meta {
     pub transcript_sha: String,
     /// Whether an edited transcript has not yet been accepted by the API.
     pub transcript_edit_pending: bool,
+    /// Reasoning effort the session runs with (absent in older sessions).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// Autocompact setting the session runs with (absent in older sessions).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub autocompact: Option<Autocompact>,
+}
+
+impl Meta {
+    /// What the session chose, the "chat" layer of the configuration.
+    pub fn choices(&self) -> Choices {
+        Choices {
+            model: Some(self.model.clone()),
+            effort: self.effort.clone(),
+            autocompact: self.autocompact,
+        }
+    }
 }
 
 impl Meta {
@@ -78,6 +103,8 @@ impl Meta {
             usage: Usage::default(),
             transcript_sha: String::new(),
             transcript_edit_pending: false,
+            effort: None,
+            autocompact: None,
         }
     }
 }

@@ -2,7 +2,7 @@
 
 A coding agent in Rust built on the [Freehand](https://github.com/microsoft/FreeHand) approach: one `bash` tool, a short prompt, a meter after every turn, and the model manages its own context. A few ideas come from [a0lite](https://github.com/agent0ai/a0lite).
 
-Status: the MVP from [PLAN.md](PLAN.md) except layered settings (folder and chat on top of the global config), plus per-turn undo.
+Status: the MVP from [PLAN.md](PLAN.md) plus per-turn undo.
 
 ## Build and run
 
@@ -110,7 +110,7 @@ The interactive interface reports its state to Herdr with `ESC ] 7501;state=<idl
 
 ## Configuration
 
-`$XDG_CONFIG_HOME/rhand/config.toml` (default `~/.config/rhand/config.toml`), overridden by flags:
+Layers, the closest winning: the global `$XDG_CONFIG_HOME/rhand/config.toml` (default `~/.config/rhand/config.toml`, or `--config`), the last `/model` `/effort` `/autocompact` choices, the nearest `.rhand/config.toml` in the working folder or above it, the session's own model, effort and autocompact (kept in `session.json`, restored by `-c`, `-r` and `/resume`), then `-m`/`-p`. A folder config cannot set `provider`, `base_url`, `api_key*` or `[headers]`; they are ignored with a warning.
 
 ```toml
 # Anthropic Messages API
@@ -130,7 +130,7 @@ model = "gpt-5"
 api_key_env = "OPENAI_API_KEY"     # or api_key = "..."
 ```
 
-Other keys: `theme = "auto" | "dark" | "light"` (the terminal background decides when it is `auto`), `api_key_file = "~/.config/rhand/key"` (the key is read from the file and trimmed; priority is `api_key` > `api_key_file` > `api_key_env`), `context_window`, `autocompact = 300000` (or `"off"`; a `/autocompact` choice is remembered and wins over the config, like `/model`; the old `compact_at` is ignored with a warning), `max_turns` (300), `output_limit` (40000 chars), `default_timeout` (120 s), `price = { input = 4.0, output = 20.0, cache_read = 0.2, cache_write = 5.0 }` in USD per million tokens.
+Other keys: `theme = "auto" | "dark" | "light"` (the terminal background decides when it is `auto`), `api_key_file = "~/.config/rhand/key"` (the key is read from the file and trimmed; priority is `api_key` > `api_key_file` > `api_key_env`), `context_window`, `autocompact = 300000` (or `"off"`; the old `compact_at` is ignored with a warning), `max_turns` (300), `output_limit` (40000 chars), `default_timeout` (120 s), `price = { input = 4.0, output = 20.0, cache_read = 0.2, cache_write = 5.0 }` in USD per million tokens.
 
 `[headers]` is a table of arbitrary HTTP headers sent by every provider with every request, including `GET /models` (for example custom session headers):
 

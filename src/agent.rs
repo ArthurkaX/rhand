@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use crate::bash::{self, Detached, RunOutcome};
 use crate::compaction::{self, Prepared, Settings};
-use crate::config::{Config, EFFORTS, ProviderKind};
+use crate::config::{self, Autocompact, Config, EFFORTS, ProviderKind};
 use crate::events::{Event, Meter, Sink, ToolResult};
 use crate::history::{Block, Msg, Role, est_msg_tokens, est_tokens};
 use crate::llm::provider::{self, Progress, Provider, Reply, RequestOptions, ToolChoice, Usage};
@@ -44,6 +44,8 @@ struct Job {
 
 pub struct Agent {
     cfg: Config,
+    /// How `cfg` was made, so `/resume` into another folder re-reads its layers.
+    source: Option<config::Source>,
     client: reqwest::Client,
     provider: Box<dyn Provider>,
     session: Session,
@@ -160,6 +162,7 @@ impl Agent {
         let edited_pending = meta.transcript_edit_pending;
         let mut agent = Self {
             cfg,
+            source: None,
             client,
             provider,
             session,
@@ -1021,6 +1024,9 @@ impl Agent {
         self.cfg.model = model.to_string();
         self.provider = providers::build(&self.cfg, self.client.clone());
         self.meta.model = self.cfg.model.clone();
+        if let Some(source) = &mut self.source {
+            source.remembered.model = Some(self.cfg.model.clone());
+        }
         self.persist();
         Ok(())
     }
@@ -1038,6 +1044,9 @@ impl Agent {
         }
         self.cfg.effort = effort.map(str::to_string);
         self.provider = providers::build(&self.cfg, self.client.clone());
+        if let Some(source) = &mut self.source {
+            source.remembered.effort = self.cfg.effort.clone();
+        }
         self.persist();
         Ok(())
     }
@@ -1045,6 +1054,60 @@ impl Agent {
     /// Sets the rolling compaction threshold (`None` disables it).
     pub fn set_autocompact(&mut self, threshold: Option<u64>) {
         self.cfg.autocompact = threshold;
+        if let Some(source) = &mut self.source {
+            source.remembered.autocompact = Some(match threshold {
+                Some(tokens) => Autocompact::Limit(tokens),
+                None => Autocompact::Off,
+            });
+        }
+        self.save_meta_only();
+    }
+
+    /// Lets `/resume` configure a session from another folder for that folder.
+    pub fn set_config_source(&mut self, source: config::Source) {
+        self.source = Some(source);
+    }
+
+    /// The model, effort and autocompact the session runs with go to `session.json`.
+    fn record_choices(&mut self) {
+        self.meta.model = self.cfg.model.clone();
+        self.meta.effort = self.cfg.effort.clone();
+        self.meta.autocompact = Some(match self.cfg.autocompact {
+            Some(tokens) => Autocompact::Limit(tokens),
+            None => Autocompact::Off,
+        });
+    }
+
+    /// The configuration of an opened session: its folder's layers and its own choices.
+    fn configure_for(&mut self, cwd: &std::path::Path, meta: &Meta) -> Result<()> {
+        let cfg = match &self.source {
+            Some(source) => source.resolve(cwd, &meta.choices())?,
+            None => {
+                let mut cfg = self.cfg.clone();
+                if !meta.model.trim().is_empty() {
+                    cfg.model = meta.model.trim().to_string();
+                }
+                if let Some(effort) = meta.effort.as_deref().filter(|e| EFFORTS.contains(e)) {
+                    cfg.effort = Some(effort.to_string());
+                }
+                if let Some(choice) = meta.autocompact {
+                    cfg.autocompact = choice.threshold();
+                }
+                cfg
+            }
+        };
+        self.cfg = cfg;
+        self.provider = providers::build(&self.cfg, self.client.clone());
+        Ok(())
+    }
+
+    /// Model, effort and autocompact in use, for the interface after `/resume`.
+    pub fn choices(&self) -> (String, Option<String>, Option<u64>) {
+        (
+            self.cfg.model.clone(),
+            self.cfg.effort.clone(),
+            self.cfg.autocompact,
+        )
     }
 
     /// Queues a harness note for the model; it goes before the next user message.
@@ -1302,8 +1365,14 @@ impl Agent {
     pub fn open_session(&mut self, dir: &std::path::Path) -> Result<()> {
         let mut meta = session::load_meta(dir)?;
         let history = session::load_transcript(dir)?;
-        if meta.cwd.is_dir() && meta.cwd != self.cwd {
-            self.cwd = meta.cwd.clone();
+        let cwd = if meta.cwd.is_dir() {
+            meta.cwd.clone()
+        } else {
+            self.cwd.clone()
+        };
+        self.configure_for(&cwd, &meta)?;
+        if cwd != self.cwd {
+            self.cwd = cwd;
             self.emit(Event::Notice(format!("working in {}", self.cwd.display())));
         }
         self.session = Session {
@@ -1355,7 +1424,7 @@ impl Agent {
         self.meta.context = self.last_context;
         self.meta.turns = self.turns_done;
         self.meta.usage = self.total;
-        self.meta.model = self.cfg.model.clone();
+        self.record_choices();
         self.meta.updated = session::now();
         self.meta.transcript_edit_pending = self.edited_pending;
         let saved = session::save_transcript(&self.session.dir, &self.history).and_then(|sha| {
@@ -1376,7 +1445,7 @@ impl Agent {
         self.meta.context = self.last_context;
         self.meta.turns = self.turns_done;
         self.meta.usage = self.total;
-        self.meta.model = self.cfg.model.clone();
+        self.record_choices();
         self.meta.updated = session::now();
         self.meta.transcript_sha = self.transcript_sha.clone();
         self.meta.transcript_edit_pending = self.edited_pending;
@@ -1538,6 +1607,7 @@ mod tests {
             provider: providers::build(&cfg, reqwest::Client::new()),
             client: reqwest::Client::new(),
             cfg,
+            source: None,
             session: Session {
                 dir: std::env::temp_dir(),
             },
@@ -1919,6 +1989,8 @@ mod tests {
         meta.title = "earlier".into();
         meta.turns = 4;
         meta.context = 777;
+        meta.effort = Some("low".into());
+        meta.autocompact = Some(Autocompact::Limit(400_000));
         session::save_meta(&session.dir, &meta).unwrap();
         let history = vec![
             Msg::user_text("the first task"),
@@ -1954,6 +2026,14 @@ mod tests {
         assert_eq!(a.calls, 7);
         assert_eq!(snapshot.cwd, folder);
         assert_eq!(snapshot.dir, session.dir);
+        // The session's own choices come back with it and stay recorded.
+        assert_eq!(
+            a.choices(),
+            ("test-model".into(), Some("low".into()), Some(400_000))
+        );
+        let saved = session::load_meta(&session.dir).unwrap();
+        assert_eq!(saved.effort.as_deref(), Some("low"));
+        assert_eq!(saved.autocompact, Some(Autocompact::Limit(400_000)));
         let _ = std::fs::remove_dir_all(&base);
     }
 

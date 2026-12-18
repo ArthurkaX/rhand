@@ -28,6 +28,34 @@ pub(super) fn tokens_text(n: u64) -> String {
     }
 }
 
+/// The nearest candidate to `word`, within two edits.
+pub(super) fn closest<'a>(word: &str, candidates: &[&'a str]) -> Option<&'a str> {
+    let mut best: Option<(usize, &'a str)> = None;
+    for candidate in candidates {
+        let distance = edit_distance(word, candidate);
+        if distance <= 2 && best.is_none_or(|(best, _)| distance < best) {
+            best = Some((distance, candidate));
+        }
+    }
+    best.map(|(_, candidate)| candidate)
+}
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut previous: Vec<usize> = (0..=b.len()).collect();
+    let mut current = vec![0; b.len() + 1];
+    for i in 1..=a.len() {
+        current[0] = i;
+        for j in 1..=b.len() {
+            let change = previous[j - 1] + usize::from(a[i - 1] != b[j - 1]);
+            current[j] = change.min(previous[j] + 1).min(current[j - 1] + 1);
+        }
+        std::mem::swap(&mut previous, &mut current);
+    }
+    previous[b.len()]
+}
+
 /// A path with the home directory written as `~`.
 pub(super) fn short_path(path: &std::path::Path) -> String {
     let home = std::env::var_os("HOME").map(PathBuf::from);
@@ -216,6 +244,14 @@ pub(super) fn code_blocks(text: &str) -> Vec<(String, String)> {
 mod tests {
     use super::short_path;
     use std::path::Path;
+
+    #[test]
+    fn suggests_the_nearest_command() {
+        let commands = ["/help", "/resume", "/rename", "/new"];
+        assert_eq!(closest("/hepl", &commands), Some("/help"));
+        assert_eq!(closest("/resum", &commands), Some("/resume"));
+        assert_eq!(closest("/zzz", &commands), None);
+    }
 
     #[test]
     fn shortens_the_home_directory() {

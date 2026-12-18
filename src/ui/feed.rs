@@ -43,8 +43,8 @@ pub enum Item {
     /// A slash command as it was typed, outside any turn.
     Command(String),
     Assistant { text: String, done: bool },
-    /// A reasoning step's title, as `◇` in the thread.
-    Thinking(String),
+    /// A reasoning step: its `◇` title and, in full mode, the body.
+    Thinking { title: String, body: Option<String> },
     ToolRun(Vec<Call>),
     Detached { n: u32, job: u32, pid: u32, log: PathBuf },
     Prune { n: u32, report: String },
@@ -101,8 +101,8 @@ impl Feed {
         }
     }
 
-    pub fn thinking(&mut self, title: String) {
-        self.push(Item::Thinking(title));
+    pub fn thinking(&mut self, title: String, body: Option<String>) {
+        self.push(Item::Thinking { title, body });
     }
 
     pub fn start_tool(&mut self, n: u32, command: String, detach: bool) {
@@ -250,10 +250,26 @@ fn branch_lines(lines: &mut Vec<LogLine>, item: &Item, width: usize, expanded: b
         Item::Assistant { text, done } => {
             markdown::render_streaming(text, width.saturating_sub(4), *done)
         }
-        Item::Thinking(title) => {
+        Item::Thinking { title, body } => {
             let mut line = LogLine::new(" ◇ ", line::text());
             line.push(line::cut(title, width.saturating_sub(4)), line::text());
             lines.push(line);
+            if let Some(body) = body {
+                for text in body.lines().filter(|line| !line.trim().is_empty()).take(40) {
+                    for line in line::wrap(
+                        &[Span::new(text.to_string(), line::italic_dim())],
+                        width.saturating_sub(4),
+                        &[],
+                        &[],
+                    ) {
+                        let mut out = LogLine::new(" │   ", line::rule());
+                        for span in line.spans {
+                            out.push(span.text, span.style);
+                        }
+                        lines.push(out);
+                    }
+                }
+            }
             return;
         }
         Item::Notice { text, kind } => {

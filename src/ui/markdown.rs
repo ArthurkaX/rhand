@@ -662,21 +662,25 @@ fn fit(cell: &LogLine, width: usize) -> LogLine {
     out
 }
 
-/// A reasoning step's title: the bold lead (`**Clarifying the task**`) or,
-/// failing that, its first line. Past tense once the step is done.
-pub fn thinking_title(text: &str) -> Option<String> {
+/// A reasoning step's title (the bold lead `**Clarifying the task**`, or its
+/// first line) and the body under it, for `/thinking full`.
+pub fn thinking_parts(text: &str) -> (Option<String>, String) {
     let trimmed = text.trim_start();
     if let Some(rest) = trimmed.strip_prefix("**")
         && let Some(end) = rest.find("**")
     {
         let title = clean_title(&rest[..end], 100);
         if !title.is_empty() {
-            return Some(past_tense(&title));
+            return (Some(past_tense(&title)), rest[end + 2..].trim().to_string());
         }
     }
-    let first = text.lines().map(str::trim).find(|line| !line.is_empty())?;
+    let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+    let Some(first) = lines.next() else {
+        return (None, String::new());
+    };
     let title = clean_title(first, 100);
-    (!title.is_empty()).then(|| past_tense(&title))
+    let body = lines.collect::<Vec<_>>().join("\n");
+    (if title.is_empty() { None } else { Some(past_tense(&title)) }, body)
 }
 
 fn clean_title(text: &str, limit: usize) -> String {
@@ -782,12 +786,22 @@ mod tests {
     }
 
     #[test]
+    fn thinking_parts_split_the_title_from_the_body() {
+        let (title, body) = thinking_parts("**Checking the flag**\n\nThe flag is in clap.");
+        assert_eq!(title.as_deref(), Some("Checked the flag"));
+        assert_eq!(body, "The flag is in clap.");
+        let (title, body) = thinking_parts("Reading the code\nmore detail");
+        assert_eq!(title.as_deref(), Some("Read the code"));
+        assert_eq!(body, "more detail");
+    }
+
+    #[test]
     fn thinking_titles_are_past_tense() {
-        assert_eq!(thinking_title("**Clarifying the task**\n\nThe request is vague.").as_deref(), Some("Clarified the task"));
-        assert_eq!(thinking_title("**Running the tests**").as_deref(), Some("Ran the tests"));
-        assert_eq!(thinking_title("Checking and fixing").as_deref(), Some("Checked and fixed"));
-        assert_eq!(thinking_title("\n\n  ").as_deref(), None);
-        assert_eq!(thinking_title("Reading the file").as_deref(), Some("Read the file"));
+        assert_eq!(thinking_parts("**Clarifying the task**\n\nThe request is vague.").0.as_deref(), Some("Clarified the task"));
+        assert_eq!(thinking_parts("**Running the tests**").0.as_deref(), Some("Ran the tests"));
+        assert_eq!(thinking_parts("Checking and fixing").0.as_deref(), Some("Checked and fixed"));
+        assert_eq!(thinking_parts("\n\n  ").0, None);
+        assert_eq!(thinking_parts("Reading the file").0.as_deref(), Some("Read the file"));
     }
 
     #[test]

@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-pub const COMMANDS: [(&str, &str); 15] = [
+pub const COMMANDS: [(&str, &str); 16] = [
     ("/help", "shortcuts and commands"),
     ("/clear", "clear the feed"),
     ("/diff", "file changes since your last message"),
@@ -13,6 +13,7 @@ pub const COMMANDS: [(&str, &str); 15] = [
     ("/model", "switch the model"),
     ("/effort", "reasoning effort"),
     ("/status", "model, context and session"),
+    ("/thinking", "reasoning summaries: titles, full or off"),
     ("/new", "start a fresh session"),
     ("/resume", "pick an earlier session"),
     ("/fork", "copy this session and continue there"),
@@ -410,6 +411,9 @@ pub fn list_files(cwd: &Path) -> Vec<String> {
                 continue;
             };
             if kind.is_dir() {
+                if let Ok(rel) = path.strip_prefix(cwd) {
+                    out.push(format!("{}/", rel.to_string_lossy()));
+                }
                 stack.push((path, depth + 1));
             } else if let Ok(rel) = path.strip_prefix(cwd) {
                 out.push(rel.to_string_lossy().to_string());
@@ -528,6 +532,21 @@ mod tests {
         assert_eq!(c.items[0].insert, "/help ");
         assert_eq!((c.start, c.end), (0, 3));
         assert!(complete("text /he", 8, &[]).is_none());
+    }
+
+    #[test]
+    fn lists_folders_for_the_at_menu() {
+        let dir = std::env::temp_dir().join(format!("rh-files-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src/inner")).unwrap();
+        std::fs::write(dir.join("src/main.rs"), "").unwrap();
+        std::fs::write(dir.join("README.md"), "").unwrap();
+        let files = list_files(&dir);
+        assert!(files.contains(&"src/".to_string()), "{files:?}");
+        assert!(files.contains(&"src/main.rs".to_string()), "{files:?}");
+        let c = complete("look at @sr", 11, &files).unwrap();
+        assert_eq!(c.items[0].insert, "@src/");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

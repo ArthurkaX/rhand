@@ -54,6 +54,34 @@ fn the_banner_names_the_model_and_the_folder() {
 }
 
 #[test]
+fn thinking_full_shows_the_body_and_off_hides_it() {
+    let mut app = App::new("m".into(), None, 1000, String::new());
+    app.input.set_text("/thinking full");
+    app.submit();
+    app.on_event(Event::Thinking("**Checking the flag**\n\nThe flag lives in clap.".into()));
+    let text = flat(&mut app);
+    assert!(text.contains("Checked the flag"), "{text}");
+    assert!(text.contains("The flag lives in clap."), "{text}");
+
+    app.input.set_text("/thinking off");
+    app.submit();
+    app.on_event(Event::Thinking("**Checking again**\n\nThis line stays hidden.".into()));
+    let text = flat(&mut app);
+    assert!(!text.contains("Checking again"), "{text}");
+    assert!(!text.contains("stays hidden"), "{text}");
+}
+
+#[test]
+fn an_unknown_command_suggests_the_nearest() {
+    let mut app = App::new("m".into(), None, 1000, String::new());
+    app.input.set_text("/hepl");
+    app.submit();
+    let text = flat(&mut app);
+    assert!(text.contains("Did you mean /help?"), "{text}");
+    assert_eq!(app.input.text(), "/hepl");
+}
+
+#[test]
 fn selection_covers_partial_first_and_last_lines() {
     let range = ((1, 4), (3, 2));
     assert!(!selected_cell(0, 0, 1, range));

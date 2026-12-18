@@ -37,6 +37,7 @@ pub const GROUPS: &[(&str, &[(&str, &str)])] = &[
             ("/copy", "copy the reply (`/copy 2`, `/copy code`)"),
             ("/context", "edit the model's transcript in $EDITOR"),
             ("/clear", "clear the feed"),
+            ("/thinking", "reasoning summaries: titles, full or off"),
         ],
     ),
     (

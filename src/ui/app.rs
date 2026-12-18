@@ -72,6 +72,24 @@ impl Selection {
     }
 }
 
+/// How much of a reasoning step the feed shows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ThinkingMode {
+    Titles,
+    Full,
+    Off,
+}
+
+impl ThinkingMode {
+    fn name(self) -> &'static str {
+        match self {
+            ThinkingMode::Titles => "titles",
+            ThinkingMode::Full => "full",
+            ThinkingMode::Off => "off",
+        }
+    }
+}
+
 /// Ctrl-F: find text in the feed, newest match first.
 #[derive(Default)]
 struct Search {
@@ -134,6 +152,7 @@ pub struct App {
     ctrl_x: bool,
     /// Ctrl-F: the feed search, while it is open.
     search: Option<Search>,
+    thinking: ThinkingMode,
     ctrl_d: Option<Instant>,
     /// The last percentage the context warning was printed at.
     warned_pct: u64,
@@ -186,6 +205,7 @@ impl App {
             esc_at: None,
             ctrl_x: false,
             search: None,
+            thinking: ThinkingMode::Titles,
             ctrl_d: None,
             warned_pct: 0,
             quit: false,
@@ -278,10 +298,8 @@ impl App {
                         }
                     },
                     MsgBlock::Thinking(value) => {
-                        if let Some(text) = value.get("thinking").and_then(|v| v.as_str())
-                            && let Some(title) = markdown::thinking_title(text)
-                        {
-                            self.feed.thinking(title);
+                        if let Some(text) = value.get("thinking").and_then(|v| v.as_str()) {
+                            self.add_thinking(text);
                         }
                     }
                     MsgBlock::ToolUse { id, input, .. } => {
@@ -426,6 +444,38 @@ impl App {
 
     /// Puts text into the input (from the history search or a rewind).
     /// The welcome at the top of the screen: name, model, effort, provider, cwd.
+    fn add_thinking(&mut self, text: &str) {
+        if self.thinking == ThinkingMode::Off {
+            return;
+        }
+        let (title, body) = markdown::thinking_parts(text);
+        let Some(title) = title else {
+            return;
+        };
+        let body = (self.thinking == ThinkingMode::Full && !body.is_empty()).then_some(body);
+        self.feed.thinking(title, body);
+    }
+
+    fn thinking_command(&mut self, arg: &str) {
+        let mode = match arg.trim() {
+            "" => {
+                self.say(format!("Thinking: {}.", self.thinking.name()));
+                return;
+            }
+            "titles" => ThinkingMode::Titles,
+            "full" => ThinkingMode::Full,
+            "off" => ThinkingMode::Off,
+            other => {
+                self.say_warn(format!(
+                    "{other} is not a thinking mode; use /thinking titles, full or off."
+                ));
+                return;
+            }
+        };
+        self.thinking = mode;
+        self.say(format!("Thinking: {}.", mode.name()));
+    }
+
     pub(super) fn banner(&mut self) {
         let mut meta = self.model.clone();
         if let Some(effort) = &self.effort
@@ -561,11 +611,7 @@ impl App {
                 }
                 self.feed.end_text();
             }
-            Event::Thinking(text) => {
-                if let Some(title) = markdown::thinking_title(&text) {
-                    self.feed.thinking(title);
-                }
-            }
+            Event::Thinking(text) => self.add_thinking(&text),
             Event::ToolStart { n, command, detach } => {
                 self.phase = Phase::Running { command: command.clone(), started: Instant::now() };
                 // A detached job gets its own line when it starts; it never finishes.
@@ -1002,10 +1048,15 @@ impl App {
                 "model" => self.model_command(arg),
                 "effort" => self.effort_command(arg),
                 "status" => self.show_status(),
+                "thinking" => self.thinking_command(arg),
                 other => {
+                    let names: Vec<&str> = input::COMMANDS.iter().map(|(name, _)| *name).collect();
+                    let hint = format::closest(&format!("/{other}"), &names)
+                        .map(|found| format!(" Did you mean {found}?"))
+                        .unwrap_or_default();
                     self.feed.push(Item::Notice {
                         text: format!(
-                            "No command /{other}. /help lists them; a space first sends it to the model."
+                            "No command /{other}.{hint} /help lists them; a space first sends it to the model."
                         ),
                         kind: NoticeKind::Warn,
                     });
@@ -1240,8 +1291,12 @@ impl App {
         let Some(item) = menu.completion.items.get(menu.at).cloned() else {
             return;
         };
+        let folder = item.insert.ends_with('/');
         self.input.replace_range(menu.completion.start, menu.completion.end, &item.insert);
         self.menu = None;
+        if folder {
+            self.refresh_menu();
+        }
     }
 
     fn scroll_up(&mut self, n: usize) {

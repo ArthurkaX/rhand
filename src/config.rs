@@ -1,0 +1,188 @@
+//! Configuration: `$XDG_CONFIG_HOME/rhand/config.toml` (or `-c path`), overridden by CLI flags.
+
+use anyhow::{Context, Result, bail};
+use serde::Deserialize;
+use std::path::PathBuf;
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ProviderKind {
+    Anthropic,
+    Openai,
+}
+
+impl std::str::FromStr for ProviderKind {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s {
+            "anthropic" => Ok(Self::Anthropic),
+            "openai" => Ok(Self::Openai),
+            other => bail!("unknown provider {other:?} (expected anthropic or openai)"),
+        }
+    }
+}
+
+/// Prices in USD per million tokens.
+#[allow(dead_code)] // used by the meter in step 3
+#[derive(Clone, Copy, Debug, Deserialize, Default)]
+pub struct Price {
+    pub input: f64,
+    pub output: f64,
+    #[serde(default)]
+    pub cache_read: f64,
+    #[serde(default)]
+    pub cache_write: f64,
+}
+
+#[derive(Clone, Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct File {
+    provider: Option<ProviderKind>,
+    model: Option<String>,
+    base_url: Option<String>,
+    api_key: Option<String>,
+    api_key_env: Option<String>,
+    max_tokens: Option<u32>,
+    effort: Option<String>,
+    context_window: Option<u64>,
+    compact_at: Option<f64>,
+    max_turns: Option<u32>,
+    output_limit: Option<usize>,
+    default_timeout: Option<u64>,
+    price: Option<Price>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub provider: ProviderKind,
+    pub model: String,
+    pub base_url: String,
+    pub api_key: String,
+    /// Send the key as `Authorization: Bearer` (it came from `ANTHROPIC_AUTH_TOKEN`).
+    pub auth_bearer: bool,
+    pub max_tokens: u32,
+    pub effort: Option<String>,
+    #[allow(dead_code)] // used by fallback compaction in step 3
+    pub context_window: u64,
+    /// Fraction of `context_window` at which fallback compaction runs.
+    #[allow(dead_code)] // used by fallback compaction in step 3
+    pub compact_at: f64,
+    pub max_turns: u32,
+    /// Max characters of tool output kept in history (head + tail).
+    pub output_limit: usize,
+    pub default_timeout: u64,
+    #[allow(dead_code)] // used by the meter in step 3
+    pub price: Option<Price>,
+}
+
+pub fn default_path() -> PathBuf {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home().join(".config"));
+    base.join("rhand/config.toml")
+}
+
+pub fn home() -> PathBuf {
+    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| "/".into())
+}
+
+pub fn load(path: Option<PathBuf>, provider: Option<ProviderKind>, model: Option<String>) -> Result<Config> {
+    let explicit = path.is_some();
+    let path = path.unwrap_or_else(default_path);
+    let file: File = match std::fs::read_to_string(&path) {
+        Ok(s) => toml::from_str(&s).with_context(|| format!("parsing {}", path.display()))?,
+        Err(e) if !explicit && e.kind() == std::io::ErrorKind::NotFound => File::default(),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+
+    let provider = provider.or(file.provider).unwrap_or(ProviderKind::Anthropic);
+    let (def_url, def_env, def_model) = match provider {
+        ProviderKind::Anthropic => ("https://api.anthropic.com", "ANTHROPIC_API_KEY", "claude-opus-5-5"),
+        ProviderKind::Openai => ("https://api.openai.com/v1", "OPENAI_API_KEY", ""),
+    };
+    let model = model.or(file.model).unwrap_or_else(|| def_model.to_string());
+    if model.is_empty() {
+        bail!("no model set: add `model = \"...\"` to {} or pass -m", path.display());
+    }
+    let env_name = file.api_key_env.clone().unwrap_or_else(|| def_env.to_string());
+    let (api_key, auth_bearer) = match file.api_key {
+        Some(k) => (k, false),
+        None => match std::env::var(&env_name) {
+            Ok(k) => (k, env_name == "ANTHROPIC_AUTH_TOKEN"),
+            Err(_) => match provider {
+                ProviderKind::Anthropic => match std::env::var("ANTHROPIC_AUTH_TOKEN") {
+                    Ok(k) => (k, true),
+                    Err(_) => (String::new(), false),
+                },
+                ProviderKind::Openai => (String::new(), false),
+            },
+        },
+    };
+    let price = file.price.or_else(|| known_price(&model));
+    let context_window = file.context_window.unwrap_or(match provider {
+        ProviderKind::Anthropic if model != "claude-haiku-4-5" => 1_000_000,
+        _ => 128_000,
+    });
+
+    Ok(Config {
+        provider,
+        model,
+        base_url: file.base_url.unwrap_or_else(|| def_url.to_string()).trim_end_matches('/').to_string(),
+        api_key,
+        auth_bearer,
+        max_tokens: file.max_tokens.unwrap_or(32_000),
+        effort: file.effort.or(match provider {
+            ProviderKind::Anthropic => Some("high".into()),
+            ProviderKind::Openai => None,
+        }),
+        context_window,
+        compact_at: file.compact_at.unwrap_or(0.8),
+        max_turns: file.max_turns.unwrap_or(300),
+        output_limit: file.output_limit.unwrap_or(20_000),
+        default_timeout: file.default_timeout.unwrap_or(120),
+        price,
+    })
+}
+
+fn known_price(model: &str) -> Option<Price> {
+    let (i, o, r) = match model {
+        "claude-opus-5-5" => (4.0, 20.0, 0.20),
+        "claude-sonnet-5-5" => (2.0, 10.0, 0.10),
+        "claude-haiku-5-5" => (0.10, 0.50, 0.01),
+        "claude-fable-5-2" => (8.0, 40.0, 0.20),
+        _ => return None,
+    };
+    Some(Price { input: i, output: o, cache_read: r, cache_write: i * 1.25 })
+}
+
+#[cfg(test)]
+pub fn test_config() -> Config {
+    Config {
+        provider: ProviderKind::Anthropic,
+        model: "claude-opus-5-5".into(),
+        base_url: "https://api.anthropic.com".into(),
+        api_key: "test-key".into(),
+        auth_bearer: false,
+        max_tokens: 32_000,
+        effort: Some("high".into()),
+        context_window: 1_000_000,
+        compact_at: 0.8,
+        max_turns: 300,
+        output_limit: 20_000,
+        default_timeout: 120,
+        price: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_provider_names() {
+        assert_eq!("anthropic".parse::<ProviderKind>().unwrap(), ProviderKind::Anthropic);
+        assert_eq!("openai".parse::<ProviderKind>().unwrap(), ProviderKind::Openai);
+        assert!("other".parse::<ProviderKind>().is_err());
+    }
+}

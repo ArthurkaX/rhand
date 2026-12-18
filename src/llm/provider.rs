@@ -279,13 +279,14 @@ pub trait Provider: Send + Sync {
 pub fn tool_description(user: &str, cwd: &std::path::Path, default_timeout: u64) -> String {
     format!(
         "Run a bash command (bash -lc) as {user} in {}. Returns combined stdout+stderr and the \
-         exit code; the process group is killed after timeout_s seconds (default {default_timeout}s, \
-         set by default_timeout in the rh config). If the command is still running after check_s \
-         seconds (default 60), it keeps running in the background with output in its job log and \
-         you get the tail plus its job number; call bash with job=N (and check_s) to wait for it \
-         and get the new output and exit code. For something that does not end with a command of \
-         yours (a VM, a remote service), wait on the condition with a cap instead of a fixed \
-         sleep: timeout 600 bash -c 'until CHECK; do sleep 5; done'.",
+         exit code. timeout_s is the expected duration (default {default_timeout}s, set by \
+         default_timeout in the rh config), not a kill limit: the command is not killed, reports \
+         show the overdue time, and you can stop it with kill -- -PGID. If the command is still \
+         running after check_s seconds (default 60), it keeps running in the background with \
+         output in its job log and you get the tail plus its job number; call bash with job=N \
+         (and check_s) to wait for it and get the new output and exit code. For something that \
+         does not end with a command of yours (a VM, a remote service), wait on the condition \
+         with a cap instead of a fixed sleep: timeout 600 bash -c 'until CHECK; do sleep 5; done'.",
         cwd.display()
     )
 }
@@ -306,7 +307,7 @@ pub fn tool_parameters() -> Value {
             "command": {"type": "string"},
             "timeout_s": {
                 "type": "integer",
-                "description": "seconds before the command is killed"
+                "description": "expected duration in seconds; the command is not killed"
             },
             "check_s": {
                 "type": "integer",
@@ -437,7 +438,7 @@ mod tests {
         assert_eq!(p["properties"]["job"]["type"], "integer");
         assert_eq!(
             p["properties"]["timeout_s"]["description"],
-            "seconds before the command is killed"
+            "expected duration in seconds; the command is not killed"
         );
         let description = p["properties"]["description"]["description"]
             .as_str()
@@ -466,6 +467,10 @@ mod tests {
         assert!(d.contains("default 120s"), "{d}");
         assert!(d.contains("default_timeout in the rh config"), "{d}");
         assert!(!d.contains("nohup"), "{d}");
+        assert!(!d.contains("killed after timeout_s"), "{d}");
+        assert!(d.contains("expected duration"), "{d}");
+        assert!(d.contains("not a kill limit"), "{d}");
+        assert!(d.contains("kill -- -PGID"), "{d}");
         assert!(d.contains("after check_s"), "{d}");
         assert!(d.contains("call bash with job=N"), "{d}");
         assert!(

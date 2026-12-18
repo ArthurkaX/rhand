@@ -846,6 +846,58 @@ fn tool_start_clears_the_live_tail() {
 }
 
 #[test]
+fn the_running_line_shows_the_last_watch_wait_reason() {
+    let mut app = App::new("m".into(), None, 1000, String::new());
+    app.begin_turn("go");
+    app.on_event(Event::ToolStart {
+        n: 1,
+        command: "sleep 60".into(),
+        description: Some("wait".into()),
+        detach: false,
+    });
+    app.on_event(Event::Watch {
+        n: 1,
+        wake: false,
+        reason: "still copying files".into(),
+    });
+    let lines: Vec<String> = app
+        .activity(100)
+        .iter()
+        .map(|line| {
+            line.spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>()
+        })
+        .collect();
+    assert!(lines[0].contains("Running"), "{}", lines[0]);
+    assert!(
+        lines[0].contains(" · watch: still copying files · esc to interrupt"),
+        "{}",
+        lines[0]
+    );
+    let feed = flat(&mut app);
+    assert!(!feed.contains("still copying files"), "{feed}");
+
+    app.on_event(Event::Watch {
+        n: 1,
+        wake: true,
+        reason: "needs attention".into(),
+    });
+    let lines: Vec<String> = app
+        .activity(100)
+        .iter()
+        .map(|line| {
+            line.spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>()
+        })
+        .collect();
+    assert!(!lines[0].contains("watch:"), "{}", lines[0]);
+}
+
+#[test]
 fn the_running_command_shows_the_countdown_to_the_next_check() {
     let mut app = App::new("m".into(), None, 1000, String::new());
     app.set_check_interval(60);

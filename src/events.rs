@@ -83,6 +83,12 @@ pub enum Event {
         n: u32,
         output: String,
     },
+    /// A thin watch request decided whether to keep waiting or wake the model.
+    Watch {
+        n: u32,
+        wake: bool,
+        reason: String,
+    },
     ToolDone(ToolResult),
     /// Waiting before a provider retry (`seconds` left, the reason in `text`).
     Retry {
@@ -182,6 +188,7 @@ impl Sink for Headless {
                 eprintln!("#{n} $ {command}{}", if detach { " [detach]" } else { "" });
             }
             Event::ToolOutput { .. } => {}
+            Event::Watch { .. } => {}
             Event::Retry { text, .. } => eprintln!("[rh] {text}"),
             Event::ToolDone(t) => {
                 if t.error.is_none() {

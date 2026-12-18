@@ -59,6 +59,16 @@ struct WatchVerdict {
     reason: String,
 }
 
+struct WatchContext<'a> {
+    n: u32,
+    command: &'a str,
+    description: Option<&'a str>,
+    elapsed: Duration,
+    output: &'a str,
+    new_output: bool,
+    quiet_checks: u32,
+}
+
 enum JobKind {
     Legacy(Detached),
     Pty(bash::PtyRun),
@@ -863,6 +873,11 @@ impl Agent {
             previous_check = outcome.end_offset;
             if quiet_start.elapsed() >= Duration::from_secs(self.cfg.watch_max) {
                 let reason = quiet_reason(quiet_start.elapsed());
+                self.emit(Event::Watch {
+                    n,
+                    wake: true,
+                    reason: reason.clone(),
+                });
                 if let Some(j) = self.jobs.iter_mut().find(|job| job.id == job_id) {
                     j.offset = from;
                 }
@@ -884,14 +899,15 @@ impl Agent {
                 );
             }
             let verdict = self
-                .watch(
-                    &command,
-                    parsed.description.as_deref(),
-                    outcome.elapsed,
-                    &accumulated,
+                .watch(WatchContext {
+                    n,
+                    command: &command,
+                    description: parsed.description.as_deref(),
+                    elapsed: outcome.elapsed,
+                    output: &accumulated,
                     new_output,
                     quiet_checks,
-                )
+                })
                 .await;
             if verdict.wake {
                 if let Some(j) = self.jobs.iter_mut().find(|job| job.id == job_id) {
@@ -1057,6 +1073,11 @@ impl Agent {
             previous_check = end;
             if quiet_start.elapsed() >= Duration::from_secs(self.cfg.watch_max) {
                 let reason = quiet_reason(quiet_start.elapsed());
+                self.emit(Event::Watch {
+                    n,
+                    wake: true,
+                    reason: reason.clone(),
+                });
                 self.jobs[index].offset = end;
                 let tail = format!(
                     "{}\n[watch: {reason}]",
@@ -1075,15 +1096,17 @@ impl Agent {
                     },
                 );
             }
+            let command = format!("wait job {job_id}");
             let verdict = self
-                .watch(
-                    &format!("wait job {job_id}"),
-                    parsed.description.as_deref(),
-                    outcome.elapsed,
-                    &accumulated,
+                .watch(WatchContext {
+                    n,
+                    command: &command,
+                    description: parsed.description.as_deref(),
+                    elapsed: outcome.elapsed,
+                    output: &accumulated,
                     new_output,
                     quiet_checks,
-                )
+                })
                 .await;
             if verdict.wake {
                 self.jobs[index].offset = end;
@@ -1110,22 +1133,16 @@ impl Agent {
         }
     }
 
-    async fn watch(
-        &mut self,
-        command: &str,
-        description: Option<&str>,
-        elapsed: Duration,
-        output: &str,
-        new_output: bool,
-        quiet_checks: u32,
-    ) -> WatchVerdict {
+    async fn watch(&mut self, ctx: WatchContext<'_>) -> WatchVerdict {
         let intent = last_assistant_text(&self.history);
-        let tail = watch_output_tail(output);
+        let tail = watch_output_tail(ctx.output);
         let user = Msg::user_text(format!(
-            "Command: {command}\nDescription: {}\nAssistant's last stated intent: {intent}\nElapsed: {:.1}s\nNew output since the previous check: {}\nQuiet checks so far: {quiet_checks}\nOutput tail (last ~60 lines / ~4KB):\n{tail}",
-            description.unwrap_or("(none)"),
-            elapsed.as_secs_f64(),
-            if new_output { "yes" } else { "no" },
+            "Command: {}\nDescription: {}\nAssistant's last stated intent: {intent}\nElapsed: {:.1}s\nNew output since the previous check: {}\nQuiet checks so far: {}\nOutput tail (last ~60 lines / ~4KB):\n{tail}",
+            ctx.command,
+            ctx.description.unwrap_or("(none)"),
+            ctx.elapsed.as_secs_f64(),
+            if ctx.new_output { "yes" } else { "no" },
+            ctx.quiet_checks,
         ));
         let reply = {
             let provider: &dyn Provider = &*self.provider;
@@ -1139,7 +1156,7 @@ impl Agent {
                 )
                 .await
         };
-        match reply {
+        let verdict = match reply {
             Ok(reply) => {
                 self.total.plus(reply.usage);
                 parse_watch_reply(&reply.text()).unwrap_or(WatchVerdict {
@@ -1151,7 +1168,13 @@ impl Agent {
                 wake: true,
                 reason: one_line(&format!("watch error: {e:#}")),
             },
-        }
+        };
+        self.emit(Event::Watch {
+            n: ctx.n,
+            wake: verdict.wake,
+            reason: verdict.reason.clone(),
+        });
+        verdict
     }
 
     fn tool_result_from_output(

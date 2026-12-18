@@ -157,6 +157,8 @@ pub struct App {
     /// The tail of the running command's output.
     live_tail: String,
     live_for: u32,
+    /// The last WAIT verdict from the watch request for the running command.
+    watch_reason: String,
     /// When the last turn event arrived, for "Waiting for …".
     last_event: Instant,
     /// Host of the provider, named when it is slow to answer.
@@ -226,6 +228,7 @@ impl App {
             streamed: 0,
             live_tail: String::new(),
             live_for: 0,
+            watch_reason: String::new(),
             last_event: Instant::now(),
             host,
             scroll: 0,
@@ -772,6 +775,8 @@ impl App {
                 detach,
             } => {
                 self.live_tail.clear();
+                self.live_for = n;
+                self.watch_reason.clear();
                 self.phase = Phase::Running {
                     command: command.clone(),
                     started: Instant::now(),
@@ -793,7 +798,17 @@ impl App {
                     text,
                 };
             }
+            Event::Watch { n, wake, reason } => {
+                if n == self.live_for {
+                    if wake {
+                        self.watch_reason.clear();
+                    } else {
+                        self.watch_reason = reason;
+                    }
+                }
+            }
             Event::ToolDone(result) => {
+                self.watch_reason.clear();
                 if !self.feed.finish_tool(result.n, result.clone()) {
                     self.show_error(result.head);
                 }
@@ -1971,6 +1986,9 @@ impl App {
                 .check_interval
                 .saturating_sub(started.elapsed().as_secs());
             tail.push_str(&format!(" · check in {check_in}s"));
+            if !self.watch_reason.is_empty() {
+                tail.push_str(&format!(" · watch: {}", self.watch_reason));
+            }
         }
         if tokens > 0 {
             tail.push_str(&format!(" · ↓ {} tokens", tokens_text(tokens as u64)));

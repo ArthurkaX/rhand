@@ -999,7 +999,7 @@ fn status_text(result: &ToolResult) -> (String, Style) {
         return ("failed".to_string(), line::error());
     }
     if let Some(job) = result.job {
-        return (format!("в фоне, job {job}"), line::dim());
+        return (format!("{time} · в фоне, job {job}"), line::dim());
     }
     if result.cancelled {
         return (format!("{time} · stopped"), line::warn());

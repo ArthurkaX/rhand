@@ -23,12 +23,10 @@ use crate::text;
 struct BashInput {
     #[serde(default)]
     command: String,
-    timeout_s: Option<u64>,
-    /// Legacy sessions used `timeout`; keep understanding it.
+    /// Legacy sessions used `timeout`; parsed and ignored.
+    #[allow(dead_code)]
     timeout: Option<u64>,
     description: Option<String>,
-    /// Seconds to wait for a new command before letting it run in the background.
-    check_s: Option<u64>,
     /// Wait on an already running background job instead of starting a command.
     job: Option<u32>,
     detach: Option<bool>,
@@ -64,7 +62,6 @@ struct Job {
     kind: JobKind,
     log: PathBuf,
     started: Instant,
-    expected_s: u64,
     /// Output bytes already returned to the model (for `job=N` waits).
     offset: usize,
     finished: Option<JobFinish>,
@@ -651,7 +648,6 @@ impl Agent {
                 kind: JobKind::Legacy(det),
                 log,
                 started,
-                expected_s: 0,
                 offset: 0,
                 finished: None,
                 model_reported: true,
@@ -674,14 +670,7 @@ impl Agent {
             description: parsed.description.clone(),
             detach: false,
         });
-        let expected_s = match parsed.timeout_s.or(parsed.timeout) {
-            Some(0) | None => self.cfg.check_interval,
-            Some(t) => t,
-        };
-        let check_s = match parsed.check_s {
-            Some(0) | None => 60,
-            Some(t) => t,
-        };
+        let check_interval = Duration::from_secs(self.cfg.check_interval);
         let command = parsed.command.clone();
         let cwd = self.cwd.clone();
         // A fresh flag per command: an interrupted turn can only stop its own command.
@@ -699,7 +688,7 @@ impl Agent {
             };
         let live = Arc::clone(&self.sink);
         let wait_pty = pty.clone();
-        let until = pty.started + Duration::from_secs(check_s);
+        let until = pty.started + check_interval;
         let outcome = match tokio::task::spawn_blocking(move || {
             let cancelled = || cancel.load(Ordering::SeqCst);
             let on_output = |text: &str| {
@@ -736,13 +725,12 @@ impl Agent {
                 kind: JobKind::Pty(pty.clone()),
                 log,
                 started: pty.started,
-                expected_s,
                 offset: outcome.end_offset,
                 finished: None,
                 model_reported: false,
                 ui_noticed: false,
             });
-            let tail = running_line(job_id, pty.pid, outcome.elapsed, expected_s);
+            let tail = running_line(job_id, pty.pid, outcome.elapsed);
             return self.tool_result_from_output(
                 id,
                 n,
@@ -790,12 +778,8 @@ impl Agent {
         let Some(index) = self.jobs.iter().position(|job| job.id == job_id) else {
             return (self.failed(id, n, format!("job {job_id} not found")), None);
         };
-        let (pty, from, expected_s) = match &self.jobs[index].kind {
-            JobKind::Pty(pty) => (
-                pty.clone(),
-                self.jobs[index].offset,
-                self.jobs[index].expected_s,
-            ),
+        let (pty, from) = match &self.jobs[index].kind {
+            JobKind::Pty(pty) => (pty.clone(), self.jobs[index].offset),
             JobKind::Legacy(_) => {
                 return (
                     self.failed(
@@ -813,13 +797,10 @@ impl Agent {
             description: parsed.description.clone(),
             detach: false,
         });
-        let check_s = match parsed.check_s {
-            Some(0) | None => 60,
-            Some(t) => t,
-        };
+        let check_interval = Duration::from_secs(self.cfg.check_interval);
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel = cancel.clone();
-        let until = Instant::now() + Duration::from_secs(check_s);
+        let until = Instant::now() + check_interval;
         let wait_pty = pty.clone();
         let outcome = match tokio::task::spawn_blocking(move || {
             let cancelled = || cancel.load(Ordering::SeqCst);
@@ -859,7 +840,7 @@ impl Agent {
             let tail = if outcome.cancelled {
                 format!("[wait cancelled by the user; job {job_id} is still running]")
             } else {
-                running_line(job_id, pty.pid, outcome.elapsed, expected_s)
+                running_line(job_id, pty.pid, outcome.elapsed)
             };
             return self.tool_result_from_output(
                 id,
@@ -989,7 +970,7 @@ impl Agent {
             if !job.model_reported && Some(job.id) != exclude_model {
                 job.model_reported = true;
                 if !legacy {
-                    model_notes.push(harness_job_note(job.id, &finish, &job.log, job.expected_s));
+                    model_notes.push(harness_job_note(job.id, &finish, &job.log));
                 }
             }
         }
@@ -1026,7 +1007,7 @@ impl Agent {
             if !matches!(job.kind, JobKind::Pty(_)) {
                 continue;
             }
-            let mut block = job_block_header(job.id, job.started.elapsed(), job.expected_s);
+            let mut block = job_block_header(job.id, job.started.elapsed());
             let tail = job_log_tail(&job.log, 3);
             if !tail.is_empty() {
                 block.push('\n');
@@ -1933,58 +1914,15 @@ fn format_elapsed(d: Duration) -> String {
     }
 }
 
-fn format_expected(secs: u64) -> String {
-    if secs < 60 {
-        format!("{secs}s")
-    } else if secs < 3600 {
-        if secs.is_multiple_of(60) {
-            format!("{}m", secs / 60)
-        } else {
-            format!("{}m{:02}s", secs / 60, secs % 60)
-        }
-    } else if secs.is_multiple_of(3600) {
-        format!("{}h", secs / 3600)
-    } else if secs.is_multiple_of(60) {
-        format!("{}h{:02}m", secs / 3600, (secs % 3600) / 60)
-    } else {
-        format!(
-            "{}h{:02}m{:02}s",
-            secs / 3600,
-            (secs % 3600) / 60,
-            secs % 60
-        )
-    }
-}
-
-fn overdue(elapsed: Duration, expected_s: u64) -> Option<Duration> {
-    if expected_s == 0 {
-        return None;
-    }
-    let expected = Duration::from_secs(expected_s);
-    (elapsed > expected).then(|| elapsed - expected)
-}
-
-fn running_line(job: u32, pid: u32, elapsed: Duration, expected_s: u64) -> String {
-    let timing = timing_text(elapsed, expected_s);
+fn running_line(job: u32, pid: u32, elapsed: Duration) -> String {
     format!(
-        "[running {timing}; job {job}, pgid {pid}; call bash with job={job} to wait, or kill -- -{pid}]"
+        "[running {}; job {job}, pgid {pid}; call bash with job={job} to wait, or kill -- -{pid}]",
+        format_elapsed(elapsed)
     )
 }
 
-fn timing_text(elapsed: Duration, expected_s: u64) -> String {
-    let mut text = format!(
-        "{} of expected {}",
-        format_elapsed(elapsed),
-        format_expected(expected_s)
-    );
-    if let Some(over) = overdue(elapsed, expected_s) {
-        text.push_str(&format!(", {} over", format_elapsed(over)));
-    }
-    text
-}
-
-fn job_block_header(job: u32, elapsed: Duration, expected_s: u64) -> String {
-    format!("[job {job} running {}]", timing_text(elapsed, expected_s))
+fn job_block_header(job: u32, elapsed: Duration) -> String {
+    format!("[job {job} running {}]", format_elapsed(elapsed))
 }
 
 fn job_notice(id: u32, finish: &JobFinish) -> String {
@@ -1998,7 +1936,7 @@ fn job_notice(id: u32, finish: &JobFinish) -> String {
     )
 }
 
-fn harness_job_note(id: u32, finish: &JobFinish, log: &std::path::Path, expected_s: u64) -> String {
+fn harness_job_note(id: u32, finish: &JobFinish, log: &std::path::Path) -> String {
     let code = finish
         .exit
         .map(|code| code.to_string())
@@ -2007,9 +1945,6 @@ fn harness_job_note(id: u32, finish: &JobFinish, log: &std::path::Path, expected
         "[harness] job {id} exit {code} after {}",
         format_elapsed(finish.elapsed)
     );
-    if overdue(finish.elapsed, expected_s).is_some() {
-        text.push_str(&format!(" (expected {})", format_expected(expected_s)));
-    }
     let tail = job_log_tail(log, 20);
     if !tail.is_empty() {
         text.push('\n');
@@ -3328,15 +3263,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn check_s_backgrounds_a_command_and_job_waits_for_its_exit() {
+    async fn check_interval_backgrounds_a_command_and_job_waits_for_its_exit() {
         let (mut a, root) = temp_agent("bg-wait");
+        a.cfg.check_interval = 1;
         let started = Instant::now();
         let (content, err) = bash_call(
             &mut a,
             1,
             serde_json::json!({
                 "command": "echo first; sleep 1.2; echo second; sleep 1.2; echo third",
-                "check_s": 1,
                 "description": "run a slow command"
             }),
         )
@@ -3357,11 +3292,12 @@ mod tests {
         );
         let log = a.session.job_log(1);
         assert!(log.is_file(), "job log must exist");
+        a.cfg.check_interval = 10;
 
         let (content2, err2) = bash_call(
             &mut a,
             2,
-            serde_json::json!({"job": 1, "check_s": 10, "description": "wait for the job"}),
+            serde_json::json!({"job": 1, "description": "wait for the job"}),
         )
         .await;
         assert!(!err2, "{content2}");
@@ -3382,14 +3318,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn waiting_a_job_returns_new_output_and_running_again_at_check_s() {
+    async fn waiting_a_job_returns_new_output_and_running_again_at_check_interval() {
         let (mut a, root) = temp_agent("bg-wait-again");
+        a.cfg.check_interval = 1;
         let (content, _) = bash_call(
             &mut a,
             1,
             serde_json::json!({
                 "command": "echo one; sleep 1.1; echo two; sleep 1.1; echo three",
-                "check_s": 1,
                 "description": "run a slow command"
             }),
         )
@@ -3398,7 +3334,7 @@ mod tests {
         let (content2, err2) = bash_call(
             &mut a,
             2,
-            serde_json::json!({"job": 1, "check_s": 1, "description": "wait briefly"}),
+            serde_json::json!({"job": 1, "description": "wait briefly"}),
         )
         .await;
         assert!(!err2, "{content2}");
@@ -3409,7 +3345,7 @@ mod tests {
         let (content3, err3) = bash_call(
             &mut a,
             3,
-            serde_json::json!({"job": 1, "check_s": 10, "description": "wait for exit"}),
+            serde_json::json!({"job": 1, "description": "wait for exit"}),
         )
         .await;
         assert!(!err3, "{content3}");
@@ -3422,6 +3358,7 @@ mod tests {
     #[tokio::test]
     async fn finished_job_is_reported_once_in_the_next_bash_result() {
         let (mut a, root) = temp_agent("bg-notify");
+        a.cfg.check_interval = 1;
         let notices = Arc::new(Mutex::new(Vec::new()));
         a.sink = Arc::new(Mutex::new(Box::new(RecordSink(Arc::clone(&notices)))));
         let (content, _) = bash_call(
@@ -3429,7 +3366,6 @@ mod tests {
             1,
             serde_json::json!({
                 "command": "echo job-done; sleep 1.4",
-                "check_s": 1,
                 "description": "run in background"
             }),
         )
@@ -3439,7 +3375,7 @@ mod tests {
         let (content2, _) = bash_call(
             &mut a,
             2,
-            serde_json::json!({"command": "echo next", "check_s": 5, "description": "next"}),
+            serde_json::json!({"command": "echo next", "description": "next"}),
         )
         .await;
         assert!(
@@ -3452,7 +3388,7 @@ mod tests {
         let (content3, _) = bash_call(
             &mut a,
             3,
-            serde_json::json!({"command": "echo again", "check_s": 5, "description": "again"}),
+            serde_json::json!({"command": "echo again", "description": "again"}),
         )
         .await;
         assert!(!content3.contains("[harness] job 1"), "{content3}");
@@ -3468,27 +3404,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn timeout_s_does_not_kill_a_background_job() {
+    async fn timeout_s_and_check_s_are_ignored() {
         let (mut a, root) = temp_agent("bg-no-kill");
+        a.cfg.check_interval = 1;
         let started = Instant::now();
-        let (content, _) = bash_call(
+        let (content, err) = bash_call(
             &mut a,
             1,
             serde_json::json!({
                 "command": "echo start; sleep 2; echo done",
                 "timeout_s": 1,
-                "check_s": 1,
-                "description": "run past expected duration"
+                "check_s": 100,
+                "description": "run in background"
             }),
         )
         .await;
+        assert!(!err, "{content}");
         assert!(content.contains("[running "), "{content}");
-        assert!(content.contains("of expected 1s"), "{content}");
         assert!(content.contains("job 1"), "{content}");
+        assert!(!content.contains("expected"), "{content}");
+        assert!(!content.contains(" over"), "{content}");
+        assert!(
+            started.elapsed() < Duration::from_millis(2500),
+            "check_s must be ignored: {:?}",
+            started.elapsed()
+        );
+        a.cfg.check_interval = 10;
         let (content2, err2) = bash_call(
             &mut a,
             2,
-            serde_json::json!({"job": 1, "check_s": 10, "description": "wait for completion"}),
+            serde_json::json!({"job": 1, "description": "wait for completion"}),
         )
         .await;
         assert!(!err2, "{content2}");
@@ -3500,28 +3445,15 @@ mod tests {
     }
 
     #[test]
-    fn running_line_shows_expected_duration_and_overdue() {
-        let line = running_line(3, 12345, Duration::from_secs(12 * 60 + 3), 600);
+    fn running_line_and_job_block_show_only_elapsed() {
+        let line = running_line(3, 12345, Duration::from_secs(12 * 60 + 3));
         assert_eq!(
             line,
-            "[running 12m03s of expected 10m, 2m03s over; job 3, pgid 12345; call bash with job=3 to wait, or kill -- -12345]"
-        );
-        let line = running_line(3, 12345, Duration::from_secs(40), 600);
-        assert_eq!(
-            line,
-            "[running 40s of expected 10m; job 3, pgid 12345; call bash with job=3 to wait, or kill -- -12345]"
-        );
-    }
-
-    #[test]
-    fn job_block_header_shows_expected_and_overdue() {
-        assert_eq!(
-            job_block_header(3, Duration::from_secs(12 * 60 + 3), 600),
-            "[job 3 running 12m03s of expected 10m, 2m03s over]"
+            "[running 12m03s; job 3, pgid 12345; call bash with job=3 to wait, or kill -- -12345]"
         );
         assert_eq!(
-            job_block_header(3, Duration::from_secs(40), 600),
-            "[job 3 running 40s of expected 10m]"
+            job_block_header(3, Duration::from_secs(12 * 60 + 3)),
+            "[job 3 running 12m03s]"
         );
     }
 
@@ -3543,12 +3475,12 @@ mod tests {
     #[tokio::test]
     async fn ordinary_bash_result_lists_running_jobs_with_log_tail() {
         let (mut a, root) = temp_agent("bg-step-blocks");
+        a.cfg.check_interval = 1;
         let (content, _) = bash_call(
             &mut a,
             1,
             serde_json::json!({
                 "command": "printf 'l1\nl2\nl3\nl4\n'; sleep 30",
-                "check_s": 1,
                 "description": "background job with lines"
             }),
         )
@@ -3557,7 +3489,7 @@ mod tests {
         let (content2, err2) = bash_call(
             &mut a,
             2,
-            serde_json::json!({"command": "echo next", "check_s": 5, "description": "ordinary step"}),
+            serde_json::json!({"command": "echo next", "description": "ordinary step"}),
         )
         .await;
         assert!(!err2, "{content2}");
@@ -3566,14 +3498,16 @@ mod tests {
             .find("[job 1 running ")
             .unwrap_or_else(|| panic!("no job block in {content2}"));
         let block = &content2[pos..];
-        assert!(block.contains("of expected 2m"), "{block}");
+        assert!(block.starts_with("[job 1 running "), "{block}");
+        assert!(!block.contains("expected"), "{block}");
+        assert!(!block.contains(" over"), "{block}");
         assert!(block.contains("l2\nl3\nl4"), "{block}");
         assert!(!block.contains("l1"), "{block}");
 
         let (content3, err3) = bash_call(
             &mut a,
             3,
-            serde_json::json!({"job": 1, "check_s": 1, "description": "wait briefly"}),
+            serde_json::json!({"job": 1, "description": "wait briefly"}),
         )
         .await;
         assert!(!err3, "{content3}");
@@ -3588,46 +3522,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn finished_job_note_marks_when_expected_duration_was_exceeded() {
-        let (mut a, root) = temp_agent("bg-expected");
-        let (content, _) = bash_call(
-            &mut a,
-            1,
-            serde_json::json!({
-                "command": "echo done; sleep 1.3",
-                "timeout_s": 1,
-                "check_s": 1,
-                "description": "run past expected duration"
-            }),
-        )
-        .await;
-        assert!(content.contains("[running "), "{content}");
-        tokio::time::sleep(Duration::from_millis(1500)).await;
-        let (content2, _) = bash_call(
-            &mut a,
-            2,
-            serde_json::json!({"command": "echo next", "check_s": 5, "description": "next"}),
-        )
-        .await;
-        assert!(
-            content2.starts_with("[harness] job 1 exit 0 after "),
-            "{content2}"
-        );
-        assert!(content2.contains("(expected 1s)"), "{content2}");
-        assert!(content2.contains("done"), "{content2}");
-        drop(a);
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[tokio::test]
     async fn turn_cancellation_leaves_background_jobs_running() {
         let (mut a, root) = temp_agent("bg-cancel");
+        a.cfg.check_interval = 1;
         let (content, _) = bash_call(
             &mut a,
             1,
             serde_json::json!({
                 "command": "echo up; sleep 30 & echo child=$!; wait",
-                "check_s": 1,
                 "description": "run in background"
             }),
         )
@@ -3645,7 +3547,7 @@ mod tests {
         let (content2, err2) = bash_call(
             &mut a,
             2,
-            serde_json::json!({"job": 1, "check_s": 1, "description": "check job"}),
+            serde_json::json!({"job": 1, "description": "check job"}),
         )
         .await;
         assert!(!err2, "{content2}");
@@ -3661,12 +3563,12 @@ mod tests {
     #[tokio::test]
     async fn dropping_the_agent_kills_background_jobs() {
         let (mut a, root) = temp_agent("bg-drop");
+        a.cfg.check_interval = 1;
         let (content, _) = bash_call(
             &mut a,
             1,
             serde_json::json!({
                 "command": "echo up; sleep 30 & echo child=$!; wait",
-                "check_s": 1,
                 "description": "run in background"
             }),
         )
@@ -3683,18 +3585,19 @@ mod tests {
     #[tokio::test]
     async fn shutdown_jobs_kills_all_and_reports_the_count() {
         let (mut a, root) = temp_agent("bg-shutdown");
+        a.cfg.check_interval = 1;
         let notices = Arc::new(Mutex::new(Vec::new()));
         a.sink = Arc::new(Mutex::new(Box::new(RecordSink(Arc::clone(&notices)))));
         let (c1, _) = bash_call(
             &mut a,
             1,
-            serde_json::json!({"command": "sleep 30", "check_s": 1, "description": "one"}),
+            serde_json::json!({"command": "sleep 30", "description": "one"}),
         )
         .await;
         let (c2, _) = bash_call(
             &mut a,
             2,
-            serde_json::json!({"command": "sleep 30", "check_s": 1, "description": "two"}),
+            serde_json::json!({"command": "sleep 30", "description": "two"}),
         )
         .await;
         assert!(c1.contains("job 1"), "{c1}");

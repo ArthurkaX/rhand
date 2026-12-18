@@ -146,8 +146,9 @@ pub(super) fn tool_result(content: &str, n: u32, is_error: bool) -> ToolResult {
             cancelled = true;
             has_tail = true;
             lines.pop();
-        } else if let Some(id) = parse_running_line(last) {
+        } else if let Some((id, dur)) = parse_running_line(last) {
             job = Some(id);
+            elapsed = dur;
             has_tail = true;
             lines.pop();
         }
@@ -197,13 +198,36 @@ pub(super) fn tool_result(content: &str, n: u32, is_error: bool) -> ToolResult {
     }
 }
 
-fn parse_running_line(line: &str) -> Option<u32> {
+fn parse_running_line(line: &str) -> Option<(u32, Duration)> {
     let rest = line.strip_prefix("[running ")?;
-    if !rest.contains("; still running") {
-        return None;
+    let (timing, after) = rest
+        .split_once("; job ")
+        .or_else(|| rest.split_once(", job "))?;
+    let elapsed = parse_elapsed_text(timing)?;
+    let id = after.split([',', ';']).next()?.trim().parse().ok()?;
+    Some((id, elapsed))
+}
+
+fn parse_elapsed_text(text: &str) -> Option<Duration> {
+    let mut total = 0u64;
+    let mut number = 0u64;
+    let mut seen = false;
+    for c in text.chars() {
+        if let Some(d) = c.to_digit(10) {
+            number = number * 10 + u64::from(d);
+        } else {
+            let unit = match c {
+                'h' => 3600,
+                'm' => 60,
+                's' => 1,
+                _ => return None,
+            };
+            total += number * unit;
+            number = 0;
+            seen = true;
+        }
     }
-    let (_, after) = rest.split_once(", job ")?;
-    after.split(',').next()?.trim().parse().ok()
+    (seen && number == 0).then(|| Duration::from_secs(total))
 }
 
 fn is_forget_line(line: &str) -> bool {
@@ -488,6 +512,15 @@ mod tests {
         let stopped = tool_result("before\n[killed by the user]", 5, false);
         assert!(stopped.cancelled);
         assert_eq!(stopped.output, "before");
+
+        let running = tool_result(
+            "running\n[running 12m03s; job 3, pgid 99; call bash with job=3 to wait, or kill -- -99]",
+            6,
+            false,
+        );
+        assert_eq!(running.job, Some(3));
+        assert_eq!(running.elapsed, Duration::from_secs(12 * 60 + 3));
+        assert_eq!(running.output, "running");
 
         let failed = tool_result("invalid bash input: bad json", 7, true);
         assert_eq!(

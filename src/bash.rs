@@ -199,7 +199,7 @@ pub fn kill_group(pid: u32) {
     let _ = kill(pid, Signal::SIGKILL);
 }
 
-/// A command running in a PTY that outlives the first `check_s` wait.
+/// A command running in a PTY that outlives the first `check_interval` wait.
 ///
 /// The reader thread keeps draining the PTY, appends output to an optional
 /// job log and reaps the child. `PtyRun` is a cheap handle to that shared state.

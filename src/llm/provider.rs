@@ -126,7 +126,16 @@ pub fn tool_parameters() -> Value {
         "properties": {
             "command": {
                 "type": "string",
-                "description": "Command line passed to `bash -c`."
+                "description": "Command line passed to `bash -c`. May be empty when the call only prunes history with forget or note."
+            },
+            "forget": {
+                "type": "array",
+                "items": {"type": "integer"},
+                "description": "Call ids whose results are replaced with `[#N forgotten]`."
+            },
+            "note": {
+                "type": "string",
+                "description": "A short line kept in place of the first forgotten result; on its own it becomes this call's result."
             },
             "timeout": {
                 "type": "integer",
@@ -156,6 +165,17 @@ pub fn system_prompt(cwd: &str, os: &str) -> String {
          \n\
          Every result starts with a header like `#3 exit=0 1.2s`, where #3 is the call id. Long output \
          is cut in the middle (head and tail kept) and the full text is saved in a file whose path is shown.\n\
+         \n\
+         After every turn a line beginning with `[meter]` is appended to the history: the context size \
+         against the window, the tokens of the last reply, the cost so far, the time elapsed and the turn \
+         number. It tells you how much room is left before the window fills.\n\
+         \n\
+         The history is yours to manage, and the meter is your gauge. Calling bash with `forget: [3, 7]` \
+         replaces the output of those calls with `[#N forgotten]`, and `note` puts a short line in place of \
+         the first forgotten output so that the conclusion outlives the raw text. `command` may be empty \
+         when the call only prunes. Prune as you go — investigations that are over, build logs you have \
+         already read — instead of waiting for the window to fill; compaction near the limit is the fallback, \
+         not the plan.\n\
          \n\
          When the task is done, answer without calling the tool. That answer is the final reply the user sees."
     )
@@ -248,6 +268,21 @@ mod tests {
         assert_eq!(p["required"][0], "command");
         assert_eq!(p["properties"]["timeout"]["type"], "integer");
         assert_eq!(p["properties"]["detach"]["type"], "boolean");
+        assert_eq!(p["properties"]["forget"]["type"], "array");
+        assert_eq!(p["properties"]["forget"]["items"]["type"], "integer");
+        assert_eq!(p["properties"]["note"]["type"], "string");
+    }
+
+    #[test]
+    fn the_prompt_explains_the_meter_and_pruning() {
+        let p = system_prompt("/work", "linux");
+        assert!(p.contains("`[meter]`"), "{p}");
+        assert!(p.contains("forget: [3, 7]"), "{p}");
+        assert!(p.contains("`[#N forgotten]`"), "{p}");
+        assert!(p.contains("`note`"), "{p}");
+        assert!(p.contains("`command` may be empty"), "{p}");
+        assert!(p.contains("compaction"), "{p}");
+        assert!(p.contains("/work"), "{p}");
     }
 
     #[test]

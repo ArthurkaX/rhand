@@ -2,7 +2,7 @@
 
 A coding agent in Rust built on the [Freehand](https://github.com/microsoft/FreeHand) approach: one `bash` tool, a short prompt, a meter after every turn, and the model manages its own context. A few ideas come from [a0lite](https://github.com/agent0ai/a0lite).
 
-Status: MVP steps 1–3 plus steps A and B of the interface: a full-screen TUI with sessions. The plan is in [PLAN.md](PLAN.md).
+Status: MVP steps 1–3 plus steps A, B and C of the interface: a full-screen TUI with sessions, per-turn file snapshots, clipboard copy and model/effort controls. The plan is in [PLAN.md](PLAN.md).
 
 ## Build and run
 
@@ -47,10 +47,23 @@ during a turn, takes back the last queued message. Tab or Enter completes
 `/commands` and `@files`; a message typed while the model works is queued for the
 next step. `!command` runs in the shell here without the model seeing it; Ctrl-L
 redraws. `/help`, `/clear`, `/new`, `/resume`, `/fork` (`/branch`), `/rename
-[title]` and `/quit` (`/exit`) are the commands; `/resume` opens a picker where
+[title]` and `/quit` (`/exit`) manage the session; `/resume` opens a picker where
 ↑/↓ moves, typing filters, Enter resumes, Ctrl+A switches between this folder and
 every folder, Ctrl+R renames and Ctrl+D deletes (the directory moves to
 `sessions/.trash/`).
+
+The editing commands are `/diff` (changes since your last message; `/diff all`
+for the whole session, `/diff PATH` for one file), `/undo` (restore the files to
+before your last message, after a confirmation), `/copy` (the model's last reply;
+`/copy N`, `/copy code`), `/context` (open `transcript.json` in `$EDITOR`; valid
+edits are applied with thinking blocks reset), `/model` (a picker; for an
+OpenAI-compatible service the list comes from `GET /models`), `/effort` (a
+reasoning-effort picker) and `/status`. Before every turn rh checkpoints the
+working folder in a private git repository under
+`${XDG_STATE_HOME:-~/.local/state}/rhand/snapshots/` (with alternates on the
+project's objects, honouring `.gitignore` and skipping files over 1 MiB); it
+never writes to the project's own repository. Clipboard copy uses `wl-copy` or
+`xclip` when available, otherwise OSC 52.
 
 Without a terminal (`rh` on a pipe, or `rh "task"`) rh stays headless: the model's
 text, the commands, short output previews and the meter go to stderr, the final

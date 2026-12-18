@@ -1,6 +1,7 @@
 //! The terminal loop: raw mode, the alternate screen, the tick and the select
 //! between the agent's turn, terminal events and the event channel.
 
+use std::path::Path;
 use std::time::Duration;
 
 use std::sync::Arc;
@@ -19,6 +20,7 @@ use crate::agent::Agent;
 use crate::events::Event;
 use crate::session;
 use crate::ui::app::{Action, App, TurnOutcome};
+use crate::ui::format::undo_note;
 use crate::ui::overlay::Request;
 use crate::ui::repl::State;
 
@@ -32,6 +34,7 @@ pub async fn run(
     host: String,
 ) -> Result<()> {
     let mut app = App::new(model, effort, window, host);
+    app.set_provider(agent.provider_name());
     app.announce_idle();
     // The banner and the resume notice were queued before the app existed.
     let mut early = Vec::new();
@@ -82,7 +85,7 @@ async fn event_loop(
             let quit = app.wants_quit();
             app.end_turn(&outcome);
             agent.report_jobs();
-            apply_requests(agent, app);
+            apply_requests(agent, app, terminal).await?;
             drain(rx, app);
             if quit {
                 return Ok(());
@@ -124,7 +127,7 @@ async fn event_loop(
             }
             _ = tick.tick() => dirty = app.animating(),
         }
-        apply_requests(agent, app);
+        apply_requests(agent, app, terminal).await?;
         if drain(rx, app) {
             dirty = true;
         }
@@ -134,43 +137,149 @@ async fn event_loop(
     }
 }
 
-/// Session commands leave the app as requests: the agent is not the app's.
-fn apply_requests(agent: &mut Agent, app: &mut App) {
+/// Commands leave the app as requests: the agent is not the app's.
+async fn apply_requests(
+    agent: &mut Agent,
+    app: &mut App,
+    terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
+) -> Result<()> {
     while let Some(request) = app.next_request() {
-        let result = match request {
-            Request::New => agent.new_session().map(|()| {
+        match request {
+            Request::New => {
+                if let Err(e) = agent.new_session() {
+                    app.show_error(format!("{e:#}"));
+                    continue;
+                }
                 let snapshot = agent.snapshot();
                 app.set_cwd(&snapshot.cwd);
+                app.set_provider(agent.provider_name());
                 app.load(&snapshot.dir, &snapshot.meta, &snapshot.history);
                 app.notify("new session");
-            }),
-            Request::Fork => agent.fork_session().map(|dir| {
-                let snapshot = agent.snapshot();
-                app.set_cwd(&snapshot.cwd);
-                app.attach(&snapshot.dir, &snapshot.meta);
-                app.notify(format!("forked to {}", session::id_of(&dir)));
-            }),
+            }
+            Request::Fork => match agent.fork_session() {
+                Ok(dir) => {
+                    let snapshot = agent.snapshot();
+                    app.set_cwd(&snapshot.cwd);
+                    app.attach(&snapshot.dir, &snapshot.meta);
+                    app.notify(format!("forked to {}", session::id_of(&dir)));
+                }
+                Err(e) => app.show_error(format!("{e:#}")),
+            },
             Request::RenameCurrent(title) => {
                 agent.rename(&title);
                 app.set_title(&title);
                 app.notify(format!("renamed to {title}"));
-                Ok(())
             }
-            Request::Rename(dir, title) => session::rename(&dir, &title)
-                .map(|()| app.notify(format!("renamed to {title}"))),
-            Request::Delete(dir) => {
-                session::trash(&dir).map(|_| app.notify("session moved to the trash"))
+            Request::Rename(dir, title) => {
+                if let Err(e) = session::rename(&dir, &title) {
+                    app.show_error(format!("{e:#}"));
+                } else {
+                    app.notify(format!("renamed to {title}"));
+                }
             }
-            Request::Open(dir) => agent.open_session(&dir).map(|()| {
-                let snapshot = agent.snapshot();
-                app.set_cwd(&snapshot.cwd);
-                app.load(&snapshot.dir, &snapshot.meta, &snapshot.history);
-            }),
-        };
-        if let Err(e) = result {
-            app.show_error(format!("{e:#}"));
+            Request::Delete(dir) => match session::trash(&dir) {
+                Ok(_) => app.notify("session moved to the trash"),
+                Err(e) => app.show_error(format!("{e:#}")),
+            },
+            Request::Open(dir) => match agent.open_session(&dir) {
+                Ok(()) => {
+                    let snapshot = agent.snapshot();
+                    app.set_cwd(&snapshot.cwd);
+                    app.set_provider(agent.provider_name());
+                    app.load(&snapshot.dir, &snapshot.meta, &snapshot.history);
+                }
+                Err(e) => app.show_error(format!("{e:#}")),
+            },
+            Request::ListModels => {
+                let result = agent.list_models().await;
+                app.clear_flash();
+                match result {
+                    Ok(models) => app.open_model_picker(&models),
+                    Err(e) => app.show_error(format!("Listing the models: {e:#}")),
+                }
+            }
+            Request::SetModel(model) => match agent.set_model(&model) {
+                Ok(()) => {
+                    app.set_model(&model);
+                    app.say(format!("Model: {model}"));
+                }
+                Err(e) => app.show_error(format!("{e:#}")),
+            },
+            Request::SetEffort(effort) => match agent.set_effort(Some(&effort)) {
+                Ok(()) => {
+                    app.set_effort(Some(&effort));
+                    app.say(format!("Reasoning effort: {effort}"));
+                }
+                Err(e) => app.show_error(format!("{e:#}")),
+            },
+            Request::CopyCode { text, which } => app.copy_text(&text, &which),
+            Request::Undo { commit, label } => match app.undo_snapshot(&commit, &label) {
+                Ok(files) if !files.is_empty() => agent.note(undo_note(&label, &files)),
+                Ok(_) => {}
+                Err(e) => app.show_error(format!("The files could not be restored: {e:#}")),
+            },
+            Request::EditContext => edit_context(agent, app, terminal)?,
         }
     }
+    Ok(())
+}
+
+/// `/context`: restores the terminal, runs $EDITOR on the session transcript, comes
+/// back to the full screen and applies the edit when it is valid.
+fn edit_context(
+    agent: &mut Agent,
+    app: &mut App,
+    terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
+) -> Result<()> {
+    agent.save_now();
+    let dir = app.session_dir().to_path_buf();
+    let path = dir.join(session::TRANSCRIPT_FILE);
+    let before = std::fs::read(&path).unwrap_or_default();
+    restore();
+    let edited = run_editor(&path);
+    *terminal = enter()?;
+    terminal.clear()?;
+    if let Err(e) = edited {
+        app.show_error(format!("The editor could not be started: {e:#}"));
+        return Ok(());
+    }
+    let after = std::fs::read(&path).unwrap_or_default();
+    if after == before {
+        app.say("The context is unchanged.");
+        return Ok(());
+    }
+    match session::load_transcript(&dir) {
+        Ok(history) => {
+            let (before_n, after_n, dropped) = agent.apply_transcript(history);
+            let snapshot = agent.snapshot();
+            app.set_cwd(&snapshot.cwd);
+            app.load(&snapshot.dir, &snapshot.meta, &snapshot.history);
+            app.say(format!(
+                "Context updated: {before_n} → {after_n} messages; {dropped} thinking block{} reset. Your edits are sent with the next message.",
+                if dropped == 1 { "" } else { "s" }
+            ));
+        }
+        Err(e) => app.show_error(format!(
+            "transcript.json was edited but could not be loaded ({e:#}); the previous transcript is used."
+        )),
+    }
+    Ok(())
+}
+
+fn run_editor(path: &Path) -> Result<()> {
+    let editor = std::env::var("VISUAL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| std::env::var("EDITOR").ok().filter(|s| !s.trim().is_empty()))
+        .unwrap_or_else(|| "vi".into());
+    let _ = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(format!("exec {editor} \"$1\""))
+        .arg("sh")
+        .arg(path)
+        .status()
+        .with_context(|| format!("starting editor {editor:?}"))?;
+    Ok(())
 }
 
 async fn run_turn(
@@ -304,11 +413,14 @@ fn enter() -> Result<Terminal<CrosstermBackend<std::io::Stdout>>> {
         let _ = terminal::disable_raw_mode();
         return Err(e).context("entering the alternate screen");
     }
-    let hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        restore();
-        hook(info);
-    }));
+    static HOOK: std::sync::Once = std::sync::Once::new();
+    HOOK.call_once(|| {
+        let hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            restore();
+            hook(info);
+        }));
+    });
     Terminal::new(CrosstermBackend::new(std::io::stdout())).context("creating the terminal")
 }
 

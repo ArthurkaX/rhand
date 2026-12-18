@@ -5,8 +5,6 @@
 //! (which also works over SSH, where the local tools would copy to the wrong
 //! machine). Over SSH the local tools are skipped.
 
-#![allow(dead_code)] // wired to `/copy` in the next step
-
 use std::ffi::OsStr;
 use std::io::Write;
 use std::process::{Command, Stdio};

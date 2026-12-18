@@ -130,6 +130,11 @@ pub fn build_body(cfg: &Config, system: &str, history: &[Msg], tools: ToolChoice
         "stream": true,
         "stream_options": {"include_usage": true},
     });
+    if let Some(effort) = &cfg.effort
+        && !effort.is_empty()
+    {
+        body["reasoning_effort"] = json!(effort);
+    }
     if tools == ToolChoice::None {
         body["tool_choice"] = json!("none");
     }
@@ -268,7 +273,6 @@ fn handle_chunk(
 }
 
 /// Lists the models an OpenAI-compatible service advertises at `GET /models`.
-#[allow(dead_code)] // wired to `/model` in the next step
 pub async fn list_models(client: &reqwest::Client, base_url: &str, api_key: &str) -> Result<Vec<String>> {
     let url = format!("{}/models", base_url.trim_end_matches('/'));
     let mut request = client.get(&url).timeout(std::time::Duration::from_secs(10));
@@ -370,6 +374,11 @@ mod tests {
         assert_eq!(body["stream"], true);
         assert_eq!(body["stream_options"]["include_usage"], true);
         assert!(body.get("temperature").is_none());
+        assert_eq!(body["reasoning_effort"], "high");
+        let mut no_effort = cfg.clone();
+        no_effort.effort = None;
+        let body = build_body(&no_effort, "sys", &[Msg::user_text("hi")], ToolChoice::Auto);
+        assert!(body.get("reasoning_effort").is_none());
     }
 
     #[test]

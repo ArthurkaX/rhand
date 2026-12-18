@@ -2,7 +2,6 @@
 //! footer. Keys, events and drawing are here; the terminal loop is in `tui`.
 
 use std::collections::{HashMap, VecDeque};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -18,10 +17,16 @@ use ratatui::text::{Line as TextLine, Span as TextSpan};
 use ratatui::widgets::Paragraph;
 use unicode_width::UnicodeWidthChar;
 
-use crate::events::{Event, ToolResult};
+use crate::config::EFFORTS;
+use crate::events::Event;
 use crate::history::{Block as MsgBlock, Msg, Role};
 use crate::session::Meta;
+use crate::snapshots::Snapshots;
 use crate::ui::feed::{Feed, Item, NoticeKind, Receipt};
+use crate::ui::format::{
+    bar_width, code_blocks, duration, label_text, levels_text, send_to_clipboard, tokens_text,
+    tool_result,
+};
 use crate::ui::input::{self, Completion, Editor, History};
 use crate::ui::line::{self, LogLine};
 use crate::ui::markdown;
@@ -37,6 +42,11 @@ pgup/pgdn or the wheel scrolls the feed · drag to select and copy
 ctrl-c interrupts the turn; twice on an empty input leaves rh · ctrl-d leaves rh
 
 **commands**
+`/diff` file changes since your last message (`/diff all` for the whole session, `/diff PATH` for one file)
+`/undo` put the files back as they were before your last message
+`/copy` copy the model's last reply (`/copy 2` for the one before it, `/copy code` for a code block)
+`/context` open the model's editable transcript in `$EDITOR`
+`/model` switch the model · `/effort` reasoning effort · `/status` this session's model and context
 `/help` this list · `/clear` clears the feed (the history stays)
 `/new` a fresh session · `/resume` picks an earlier one · `/fork` (or `/branch`) copies this one
 `/rename <title>` titles this session · `/quit` or `/exit` leaves rh";
@@ -79,6 +89,7 @@ impl Selection {
 pub struct App {
     model: String,
     effort: Option<String>,
+    provider: String,
     window: u64,
     context: u64,
     turn: u32,
@@ -120,6 +131,10 @@ pub struct App {
     cwd: PathBuf,
     overlay: Overlay,
     requests: VecDeque<Request>,
+    /// The model's replies, oldest first, for `/copy`.
+    replies: Vec<String>,
+    /// The reply currently streaming.
+    current_reply: String,
 }
 
 impl App {
@@ -128,6 +143,7 @@ impl App {
         Self {
             model,
             effort,
+            provider: String::new(),
             window,
             context: 0,
             turn: 0,
@@ -162,6 +178,8 @@ impl App {
             cwd: PathBuf::new(),
             overlay: Overlay::None,
             requests: VecDeque::new(),
+            replies: Vec::new(),
+            current_reply: String::new(),
         }
     }
 
@@ -214,6 +232,8 @@ impl App {
 
     /// Draws a provider history the way it happened: tasks, answers, tools.
     pub(super) fn replay(&mut self, history: &[Msg]) {
+        self.replies.clear();
+        self.current_reply.clear();
         let mut pending: HashMap<String, (String, bool)> = HashMap::new();
         for msg in history {
             for block in &msg.blocks {
@@ -221,6 +241,7 @@ impl App {
                     MsgBlock::Text(text) => match msg.role {
                         Role::User => {
                             if text.starts_with("[meter] ")
+                                || text.starts_with("[harness] ")
                                 || text.starts_with("Your last reply was cut off")
                             {
                                 continue;
@@ -233,6 +254,7 @@ impl App {
                         }
                         Role::Assistant => {
                             if !text.trim().is_empty() {
+                                self.replies.push(text.clone());
                                 self.feed.push(Item::Assistant { text: text.clone(), done: true });
                             }
                         }
@@ -292,6 +314,69 @@ impl App {
         self.flash(text);
     }
 
+    pub(super) fn set_provider(&mut self, provider: &str) {
+        self.provider = provider.to_string();
+    }
+
+    pub(super) fn set_model(&mut self, model: &str) {
+        self.model = model.to_string();
+    }
+
+    pub(super) fn set_effort(&mut self, effort: Option<&str>) {
+        self.effort = effort.map(str::to_string);
+    }
+
+    pub(super) fn session_dir(&self) -> &Path {
+        &self.current_session
+    }
+
+    pub(super) fn say(&mut self, text: impl Into<String>) {
+        self.feed.push(Item::Notice { text: text.into(), kind: NoticeKind::Note });
+    }
+
+    pub(super) fn say_ok(&mut self, text: impl Into<String>) {
+        self.feed.push(Item::Notice { text: text.into(), kind: NoticeKind::Ok });
+    }
+
+    pub(super) fn say_warn(&mut self, text: impl Into<String>) {
+        self.feed.push(Item::Notice { text: text.into(), kind: NoticeKind::Warn });
+    }
+
+    pub(super) fn clear_flash(&mut self) {
+        self.flash = None;
+    }
+
+    pub(super) fn open_model_picker(&mut self, models: &[String]) {
+        if models.is_empty() {
+            self.say("/model NAME switches to another model.");
+            return;
+        }
+        self.overlay = Overlay::select_models(models, &self.model);
+    }
+
+    pub(super) fn copy_text(&mut self, text: &str, what: &str) {
+        send_to_clipboard(text);
+        self.say_ok(format!(
+            "Copied the model's {what} ({} characters).",
+            text.chars().count()
+        ));
+    }
+
+    pub(super) fn undo_snapshot(&mut self, commit: &str, _label: &str) -> Result<Vec<String>> {
+        let snaps = Snapshots::new(&self.current_session, &self.cwd);
+        let files = snaps.undo(commit)?;
+        let count = files.len();
+        if count == 0 {
+            self.say("No files were restored.");
+        } else {
+            self.say_ok(format!(
+                "Undone: {count} file{} restored. The model will be told with your next message.",
+                if count == 1 { "" } else { "s" }
+            ));
+        }
+        Ok(files)
+    }
+
     pub(super) fn set_cwd(&mut self, cwd: &Path) {
         if self.cwd != cwd {
             self.cwd = cwd.to_path_buf();
@@ -349,6 +434,7 @@ impl App {
         self.turn_start = Some(Instant::now());
         self.last_event = Instant::now();
         self.streamed = 0;
+        self.current_reply.clear();
         self.phase = Phase::Thinking;
         self.feed.push(Item::User(task.to_string()));
         self.scroll = 0;
@@ -362,6 +448,10 @@ impl App {
         self.phase = Phase::Idle;
         self.streamed = 0;
         self.files = None;
+        if !self.current_reply.trim().is_empty() {
+            let text = std::mem::take(&mut self.current_reply);
+            self.replies.push(text);
+        }
         // An interrupted or failed reply must not be extended by the next one.
         self.feed.end_text();
         let receipt = match outcome {
@@ -390,12 +480,21 @@ impl App {
             )),
             Event::Text(text) => {
                 self.streamed += text.chars().count();
+                self.current_reply.push_str(&text);
                 self.feed.append_text(&text);
                 if matches!(self.phase, Phase::Thinking) {
                     self.phase = Phase::Writing;
                 }
             }
-            Event::TextEnd => self.feed.end_text(),
+            Event::TextEnd => {
+                if !self.current_reply.trim().is_empty() {
+                    let text = std::mem::take(&mut self.current_reply);
+                    self.replies.push(text);
+                } else {
+                    self.current_reply.clear();
+                }
+                self.feed.end_text();
+            }
             Event::Thinking(text) => {
                 if let Some(title) = markdown::thinking_title(&text) {
                     self.feed.thinking(title);
@@ -714,6 +813,11 @@ impl App {
                 self.flash("interrupt the turn before switching sessions");
                 return Action::None;
             }
+            let edit_command = matches!(name, "undo" | "model" | "effort" | "context");
+            if edit_command && self.busy() {
+                self.flash(format!("interrupt the turn before /{name}"));
+                return Action::None;
+            }
             self.feed.push(Item::Command(text.trim().to_string()));
             match name {
                 "quit" | "exit" => return Action::Quit,
@@ -729,6 +833,13 @@ impl App {
                     self.overlay = Overlay::prompt_rename_current(&self.title);
                 }
                 "rename" => self.requests.push_back(Request::RenameCurrent(arg.to_string())),
+                "diff" => self.show_diff(arg),
+                "undo" => self.preview_undo(),
+                "copy" => self.copy_command(arg),
+                "context" => self.requests.push_back(Request::EditContext),
+                "model" => self.model_command(arg),
+                "effort" => self.effort_command(arg),
+                "status" => self.show_status(),
                 other => {
                     self.feed.push(Item::Notice {
                         text: format!(
@@ -747,6 +858,189 @@ impl App {
             return Action::None;
         }
         Action::Task(text)
+    }
+
+    fn show_diff(&mut self, arg: &str) {
+        let snaps = Snapshots::new(&self.current_session, &self.cwd);
+        if let Some(reason) = snaps.disabled() {
+            self.say_warn(reason.to_string());
+            return;
+        }
+        let entries = snaps.checkpoints();
+        let Some(last) = entries.last() else {
+            self.say("Nothing to compare with yet: the files are recorded when you send a message.");
+            return;
+        };
+        let every = arg == "all" || arg.starts_with("all ");
+        let path = if every { arg.strip_prefix("all").unwrap_or("").trim() } else { arg.trim() };
+        let base = if every { &entries[0] } else { last };
+        let text = match snaps.diff(&base.commit, (!path.is_empty()).then_some(path)) {
+            Ok(text) => text,
+            Err(e) => {
+                self.show_error(format!("Could not compare the files: {e:#}"));
+                return;
+            }
+        };
+        let which = if every && entries.len() > 1 { "your first message" } else { "your last message" };
+        let mut since = format!("since {which}, “{}”", label_text(&base.label));
+        if !every && entries.len() > 1 {
+            since.push_str(" (/diff all: the whole session)");
+        }
+        if text.trim().is_empty() {
+            let where_ = if path.is_empty() { String::new() } else { format!(" in {path}") };
+            self.say(format!("No file changes {since}{where_}."));
+        } else {
+            self.feed.push(Item::Diff { since, text });
+        }
+    }
+
+    fn preview_undo(&mut self) {
+        let snaps = Snapshots::new(&self.current_session, &self.cwd);
+        if let Some(reason) = snaps.disabled() {
+            self.say_warn(reason.to_string());
+            return;
+        }
+        let entries = snaps.checkpoints();
+        let Some(last) = entries.last() else {
+            self.say("Nothing to undo in this session.");
+            return;
+        };
+        let label = label_text(&last.label);
+        let changes = match snaps.changes(&last.commit) {
+            Ok(changes) => changes,
+            Err(e) => {
+                self.show_error(format!("The files could not be checked: {e:#}"));
+                return;
+            }
+        };
+        if changes.is_empty() {
+            if let Err(e) = snaps.undo(&last.commit) {
+                self.show_error(format!("The files could not be restored: {e:#}"));
+                return;
+            }
+            self.say(format!(
+                "No file changes since before “{label}”. /undo again to go further back."
+            ));
+            return;
+        }
+        let name = |status: &str| match status {
+            "A" => "remove (added)",
+            "D" => "restore (deleted)",
+            _ => "restore",
+        };
+        let mut listing = format!("Restore the files to how they were before “{label}”:");
+        for (status, path) in changes.iter().take(30) {
+            listing.push_str(&format!("\n  {:<18}{path}", name(status)));
+        }
+        if changes.len() > 30 {
+            listing.push_str(&format!("\n  … {} more", changes.len() - 30));
+        }
+        self.feed.push(Item::Notice { text: listing, kind: NoticeKind::Note });
+        self.overlay = Overlay::confirm_undo(&label, &last.commit);
+    }
+
+    fn copy_command(&mut self, arg: &str) {
+        let arg = arg.trim();
+        let (what, rest) = match arg.split_once(char::is_whitespace) {
+            Some((what, rest)) => (what, rest.trim()),
+            None => (arg, ""),
+        };
+        let code = what == "code";
+        let nth = if code { rest } else { what };
+        if !nth.is_empty() && !nth.chars().all(|c| c.is_ascii_digit()) {
+            self.say_warn("Use /copy, /copy N (the Nth reply from the end) or /copy code.");
+            return;
+        }
+        let n = if nth.is_empty() { 1 } else { nth.parse::<usize>().unwrap_or(0) };
+        if self.replies.is_empty() {
+            self.say("No reply to copy yet.");
+            return;
+        }
+        if n == 0 || n > self.replies.len() {
+            let count = self.replies.len();
+            self.say(format!(
+                "There {} {count} repl{} to copy from.",
+                if count == 1 { "is" } else { "are" },
+                if count == 1 { "y" } else { "ies" }
+            ));
+            return;
+        }
+        let text = self.replies[self.replies.len() - n].clone();
+        let which = if n == 1 { "last reply".to_string() } else { format!("reply {n} from the end") };
+        if code {
+            let blocks = code_blocks(&text);
+            if blocks.is_empty() {
+                self.say(format!("No code block in the model's {which}."));
+                return;
+            }
+            if blocks.len() == 1 {
+                self.copy_text(&blocks[0].1, &format!("code block from the {which}"));
+                return;
+            }
+            self.overlay = Overlay::select_code(&blocks, &which);
+        } else {
+            self.copy_text(&text, &which);
+        }
+    }
+
+    fn model_command(&mut self, arg: &str) {
+        let arg = arg.trim();
+        if arg.is_empty() {
+            self.flash("Listing the models…");
+            self.requests.push_back(Request::ListModels);
+            return;
+        }
+        if arg == self.model {
+            self.say(format!("Model: {}", self.model));
+            return;
+        }
+        self.requests.push_back(Request::SetModel(arg.to_string()));
+    }
+
+    fn effort_command(&mut self, arg: &str) {
+        let arg = arg.trim();
+        if arg.is_empty() {
+            self.overlay = Overlay::select_efforts(&EFFORTS, self.effort.as_deref());
+            return;
+        }
+        if EFFORTS.contains(&arg) {
+            self.requests.push_back(Request::SetEffort(arg.to_string()));
+        } else {
+            self.say_warn(format!("{} takes the effort {}", self.model, levels_text(&EFFORTS)));
+        }
+    }
+
+    fn show_status(&mut self) {
+        let pct = if self.window > 0 {
+            format!(" ({:.0}%)", self.context as f64 / self.window as f64 * 100.0)
+        } else {
+            String::new()
+        };
+        let context = if self.window > 0 {
+            format!("{} tokens of {}{pct}", self.context, self.window)
+        } else {
+            format!("{} tokens", self.context)
+        };
+        let snaps = Snapshots::new(&self.current_session, &self.cwd);
+        let snapshots = match snaps.disabled() {
+            Some(reason) => reason.to_string(),
+            None => {
+                let count = snaps.checkpoints().len();
+                format!("{count} checkpoint{} · /diff, /undo", if count == 1 { "" } else { "s" })
+            }
+        };
+        let effort = self.effort.as_deref().unwrap_or("default");
+        let provider = if self.provider.is_empty() { "?" } else { &self.provider };
+        let rows = vec![
+            ("Model".to_string(), format!("{} · {effort} · {provider}", self.model)),
+            ("Endpoint".to_string(), self.host.clone()),
+            ("Context".to_string(), context),
+            ("Session".to_string(), self.current_session.display().to_string()),
+            ("Folder".to_string(), self.cwd.display().to_string()),
+            ("Turns".to_string(), self.turn.to_string()),
+            ("Snapshots".to_string(), snapshots),
+        ];
+        self.feed.push(Item::Info(rows));
     }
 
     fn refresh_menu(&mut self) {
@@ -862,7 +1156,7 @@ impl App {
         if text.is_empty() {
             return;
         }
-        copy_to_clipboard(&text);
+        send_to_clipboard(&text);
         self.flash(format!("copied {} chars", text.chars().count()));
     }
 
@@ -1233,119 +1527,6 @@ impl App {
     }
 }
 
-/// `5s`, `1m 02s`, `1h 02m`.
-fn duration(d: Duration) -> String {
-    let s = d.as_secs();
-    if s < 60 {
-        format!("{s}s")
-    } else if s < 3600 {
-        format!("{}m {:02}s", s / 60, s % 60)
-    } else {
-        format!("{}h {:02}m", s / 3600, (s % 3600) / 60)
-    }
-}
-
-fn tokens_text(n: u64) -> String {
-    if n < 1000 {
-        n.to_string()
-    } else if n < 1_000_000 {
-        format!("{:.1}k", n as f64 / 1000.0)
-    } else {
-        format!("{:.1}M", n as f64 / 1_000_000.0)
-    }
-}
-
-/// Cells in the footer's context bar, 0 when the terminal is too narrow.
-fn bar_width(columns: usize) -> usize {
-    if columns < 72 {
-        0
-    } else if columns < 90 {
-        12
-    } else if columns < 100 {
-        16
-    } else if columns < 140 {
-        24
-    } else {
-        32
-    }
-}
-
-/// Rebuilds what the feed needs from a stored tool result: its header, exit,
-/// output and the markers the agent appends (full output, timeout, prune).
-fn tool_result(content: &str, n: u32, is_error: bool) -> ToolResult {
-    let mut lines: Vec<&str> = content.lines().map(str::trim_end).collect();
-    let head = lines.first().copied().unwrap_or("").to_string();
-    if !head.starts_with('#') {
-        return ToolResult {
-            n,
-            head: head.clone(),
-            exit: None,
-            timed_out: false,
-            cancelled: false,
-            elapsed: Duration::ZERO,
-            output: String::new(),
-            full: None,
-            error: Some(head),
-            forget: None,
-        };
-    }
-    let mut full = None;
-    let mut cancelled = false;
-    let mut timed_out = false;
-    let mut forget = None;
-    while let Some(last) = lines.last().copied() {
-        if let Some(path) = last.strip_prefix("full output: ") {
-            full = Some(PathBuf::from(path.trim()));
-            lines.pop();
-        } else if last.starts_with("[killed by timeout after") {
-            timed_out = true;
-            lines.pop();
-        } else if last == "[killed by the user]" {
-            cancelled = true;
-            lines.pop();
-        } else if last.starts_with("forgot ")
-            || last.starts_with("nothing forgotten")
-            || last.starts_with("note: ")
-        {
-            forget = Some(last.to_string());
-            lines.pop();
-        } else {
-            break;
-        }
-    }
-    let output = if lines.len() > 1 { lines[1..].join("\n") } else { String::new() };
-    let rest = head.strip_prefix(&format!("#{n} ")).unwrap_or(&head);
-    let error = (is_error
-        || rest.contains("failed to run")
-        || rest.contains("invalid bash input")
-        || rest.contains("command is empty")
-        || rest.contains("detach failed"))
-    .then(|| rest.to_string());
-    let (exit, timeout_word) = match rest.strip_prefix("exit=") {
-        Some(code) => (code.split_whitespace().next().and_then(|c| c.parse::<i32>().ok()), false),
-        None => (None, rest.starts_with("timeout")),
-    };
-    let elapsed = head
-        .rsplit(' ')
-        .next()
-        .and_then(|t| t.strip_suffix('s'))
-        .and_then(|s| s.parse::<f64>().ok())
-        .map(Duration::from_secs_f64)
-        .unwrap_or_default();
-    ToolResult {
-        n,
-        head,
-        exit,
-        timed_out: timed_out || timeout_word,
-        cancelled,
-        elapsed,
-        output,
-        full,
-        error,
-        forget,
-    }
-}
-
 #[derive(Debug)]
 pub(super) enum TurnOutcome {
     Done(Result<String>),
@@ -1396,58 +1577,11 @@ fn selected_cell(index: usize, col: usize, width: usize, range: ((usize, usize),
     true
 }
 
-fn copy_to_clipboard(text: &str) {
-    let mut out = std::io::stdout().lock();
-    let _ = write!(out, "\x1b]52;c;{}\x07", base64(text.as_bytes()));
-    let _ = out.flush();
-    let text = text.to_string();
-    std::thread::spawn(move || {
-        let Ok(mut child) = std::process::Command::new("wl-copy")
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-        else {
-            return;
-        };
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(text.as_bytes());
-        }
-        let _ = child.wait();
-    });
-}
-
-fn base64(data: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::new();
-    for chunk in data.chunks(3) {
-        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
-        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
-        out.push(ALPHABET[(n >> 18) as usize & 63] as char);
-        out.push(ALPHABET[(n >> 12) as usize & 63] as char);
-        out.push(if chunk.len() > 1 { ALPHABET[(n >> 6) as usize & 63] as char } else { '=' });
-        out.push(if chunk.len() > 2 { ALPHABET[n as usize & 63] as char } else { '=' });
-    }
-    out
-}
-
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
-
-    #[test]
-    fn base64_matches_the_rfc_examples() {
-        assert_eq!(base64(b""), "");
-        assert_eq!(base64(b"f"), "Zg==");
-        assert_eq!(base64(b"fo"), "Zm8=");
-        assert_eq!(base64(b"foo"), "Zm9v");
-        assert_eq!(base64(b"foob"), "Zm9vYg==");
-        assert_eq!(base64("привет".as_bytes()), "0L/RgNC40LLQtdGC");
-    }
 
     #[test]
     fn selection_covers_partial_first_and_last_lines() {
@@ -1669,29 +1803,6 @@ mod tests {
     }
 
     #[test]
-    fn parses_stored_tool_results() {
-        let result = tool_result("#2 exit=1 0.5s\nboom\nfull output: /tmp/x\n[killed by the user]\nforgot #1", 2, false);
-        assert_eq!(result.exit, Some(1));
-        assert_eq!(result.elapsed, Duration::from_millis(500));
-        assert_eq!(result.output, "boom");
-        assert_eq!(result.full, Some(PathBuf::from("/tmp/x")));
-        assert!(result.cancelled);
-        assert_eq!(result.forget.as_deref(), Some("forgot #1"));
-        assert!(result.error.is_none());
-
-        let timed = tool_result("#3 timeout 5.0s\nslow\n[killed by timeout after 5s]", 3, false);
-        assert!(timed.timed_out);
-        assert_eq!(timed.exit, None);
-
-        let bad = tool_result("#4 failed to run: no pty", 4, true);
-        assert_eq!(bad.error.as_deref(), Some("failed to run: no pty"));
-
-        let stopped = tool_result("interrupted by the user (Ctrl-C); the output was discarded", 5, true);
-        assert!(stopped.error.is_some());
-        assert!(stopped.output.is_empty());
-    }
-
-    #[test]
     fn session_commands_become_requests() {
         let mut app = App::new("m".into(), None, 1000, String::new());
         for (command, request) in [
@@ -1737,4 +1848,108 @@ mod tests {
             assert!(HELP.contains(name), "HELP misses {name}");
         }
     }
+    #[test]
+    fn step_c_commands_queue_requests_and_warn_on_bad_effort() {
+        let mut app = App::new("m".into(), Some("high".into()), 1000, String::new());
+        app.input.set_text("/model");
+        assert_eq!(app.submit(), Action::None);
+        assert_eq!(app.next_request(), Some(Request::ListModels));
+
+        app.input.set_text("/model gpt-5");
+        assert_eq!(app.submit(), Action::None);
+        assert_eq!(app.next_request(), Some(Request::SetModel("gpt-5".into())));
+
+        app.input.set_text("/effort xhigh");
+        assert_eq!(app.submit(), Action::None);
+        assert_eq!(app.next_request(), Some(Request::SetEffort("xhigh".into())));
+
+        app.input.set_text("/effort huge");
+        assert_eq!(app.submit(), Action::None);
+        assert!(app.next_request().is_none());
+        let text = flat(&mut app);
+        assert!(text.contains("m takes the effort low, medium, high, xhigh or max"), "{text}");
+
+        app.input.set_text("/context");
+        assert_eq!(app.submit(), Action::None);
+        assert_eq!(app.next_request(), Some(Request::EditContext));
+
+        app.begin_turn("busy");
+        for command in ["/model gpt", "/effort low", "/context", "/undo"] {
+            app.input.set_text(command);
+            assert_eq!(app.submit(), Action::None);
+            assert!(app.next_request().is_none(), "{command} must wait for the turn");
+        }
+    }
+
+    #[test]
+    fn copy_collects_replies_and_validates_its_argument() {
+        let mut app = App::new("m".into(), None, 1000, String::new());
+        app.input.set_text("/copy");
+        app.submit();
+        assert!(flat(&mut app).contains("No reply to copy yet."));
+
+        let first = "first:\n```rust\nfn a() {}\n```\n```py\nprint(1)\n```";
+        app.on_event(Event::Text(first.into()));
+        app.on_event(Event::TextEnd);
+        app.on_event(Event::Text("second answer".into()));
+        app.on_event(Event::TextEnd);
+        assert_eq!(app.replies, [first.to_string(), "second answer".to_string()]);
+
+        app.input.set_text("/copy nope");
+        app.submit();
+        assert!(flat(&mut app).contains("Use /copy, /copy N"));
+
+        app.input.set_text("/copy 3");
+        app.submit();
+        assert!(flat(&mut app).contains("There are 2 replies to copy from."), "{}", flat(&mut app));
+
+        app.input.set_text("/copy code");
+        app.submit();
+        assert!(flat(&mut app).contains("No code block in the model's last reply."));
+        app.input.set_text("/copy code 2");
+        app.submit();
+        assert!(matches!(app.overlay, Overlay::Select(_)), "two code blocks open a picker");
+
+        app.replay(&[Msg {
+            role: Role::Assistant,
+            blocks: vec![MsgBlock::Text("old reply".into())],
+        }]);
+        assert_eq!(app.replies, ["old reply"]);
+        app.input.set_text("/copy 2");
+        app.submit();
+        assert!(flat(&mut app).contains("There is 1 reply to copy from."));
+    }
+
+    #[test]
+    fn status_shows_the_model_context_and_session() {
+        let mut app = App::new("m".into(), Some("high".into()), 1000, "api.test".into());
+        app.set_provider("openai");
+        app.context = 250;
+        app.turn = 3;
+        app.current_session = PathBuf::from("/tmp/rhand-status-session");
+        app.cwd = PathBuf::from("/tmp");
+        app.input.set_text("/status");
+        app.submit();
+        let text = flat(&mut app);
+        assert!(text.contains("Model") && text.contains("m · high · openai"), "{text}");
+        assert!(text.contains("250 tokens of 1000 (25%)"), "{text}");
+        assert!(text.contains("/tmp/rhand-status-session"), "{text}");
+        assert!(text.contains("Turns") && text.contains("3"), "{text}");
+        assert!(text.contains("Snapshots"), "{text}");
+    }
+
+    #[test]
+    fn diff_and_undo_without_a_checkpoint_say_so() {
+        let mut app = App::new("m".into(), None, 1000, String::new());
+        app.current_session = PathBuf::from("/tmp/rhand-no-checkpoints");
+        app.cwd = PathBuf::from("/tmp");
+        app.input.set_text("/diff");
+        app.submit();
+        assert!(flat(&mut app).contains("Nothing to compare with yet"));
+
+        app.input.set_text("/undo");
+        app.submit();
+        assert!(flat(&mut app).contains("Nothing to undo in this session."));
+    }
+
 }

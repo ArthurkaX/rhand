@@ -9,12 +9,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::bash::{self, Detached, RunOutcome};
-use crate::config::Config;
+use crate::config::{Config, EFFORTS, ProviderKind};
 use crate::events::{Event, Meter, Sink, ToolResult};
 use crate::history::{Block, Msg, Role, est_msg_tokens, est_tokens};
 use crate::llm::provider::{self, Progress, Provider, Reply, ToolChoice, Usage};
 use crate::llm::providers;
 use crate::session::{self, Meta, Session};
+use crate::snapshots::Snapshots;
 
 const COMPACT_PROMPT: &str = "Summarize the work so far for a fresh context: the task, what has been done, \
 the current state of the machine and files, and the next steps. Be brief and specific; answer with the \
@@ -42,6 +43,7 @@ struct Job {
 
 pub struct Agent {
     cfg: Config,
+    client: reqwest::Client,
     provider: Box<dyn Provider>,
     session: Session,
     meta: Meta,
@@ -63,6 +65,10 @@ pub struct Agent {
     cancel: Arc<AtomicBool>,
     /// Where turn events go: stderr when headless, the feed in the TUI.
     sink: Arc<Mutex<Box<dyn Sink>>>,
+    /// Harness notes delivered to the model before the next user message (/undo, /context).
+    notes: Vec<String>,
+    /// Whether the snapshots-off notice has already been shown.
+    snap_warned: bool,
 }
 
 impl Agent {
@@ -126,7 +132,7 @@ impl Agent {
                 meta.turns
             )));
         }
-        let provider = providers::build(&cfg, client);
+        let provider = providers::build(&cfg, client.clone());
         let task = first_task(&history);
         let calls = max_call(&history);
         let last_context = meta.context;
@@ -134,6 +140,7 @@ impl Agent {
         let turns_done = meta.turns;
         let mut agent = Self {
             cfg,
+            client,
             provider,
             session,
             meta,
@@ -150,6 +157,8 @@ impl Agent {
             started: Instant::now(),
             cancel: Arc::new(AtomicBool::new(false)),
             sink: Arc::new(Mutex::new(sink)),
+            notes: Vec::new(),
+            snap_warned: false,
         };
         // Resuming marks the session as the newest and records the model in use.
         agent.persist();
@@ -157,9 +166,14 @@ impl Agent {
     }
 
     pub async fn run(&mut self, task: String) -> Result<String> {
+        self.checkpoint_turn(&task);
         self.task = task.clone();
         if self.meta.title.is_empty() {
             self.meta.title = session::title_from(&task);
+        }
+        if !self.notes.is_empty() {
+            let notes = std::mem::take(&mut self.notes).join("\n");
+            self.history.push(Msg::user_text(notes));
         }
         self.history.push(Msg::user_text(task));
         self.persist();
@@ -684,6 +698,98 @@ impl Agent {
         }
     }
 
+    /// The provider's name, for `/status`.
+    pub fn provider_name(&self) -> &'static str {
+        match self.cfg.provider {
+            ProviderKind::Anthropic => "anthropic",
+            ProviderKind::Openai => "openai",
+        }
+    }
+
+    /// The models offered by `/model`.
+    pub async fn list_models(&self) -> Result<Vec<String>> {
+        match self.cfg.provider {
+            ProviderKind::Anthropic => Ok(anthropic_models(&self.cfg.model)),
+            ProviderKind::Openai => {
+                crate::llm::openai::list_models(&self.client, &self.cfg.base_url, &self.cfg.api_key)
+                    .await
+            }
+        }
+    }
+
+    /// Switches the model of this session and of new ones made from it.
+    pub fn set_model(&mut self, model: &str) -> Result<()> {
+        let model = model.trim();
+        if model.is_empty() {
+            bail!("the model name is empty");
+        }
+        self.cfg.model = model.to_string();
+        self.provider = providers::build(&self.cfg, self.client.clone());
+        self.meta.model = self.cfg.model.clone();
+        self.persist();
+        Ok(())
+    }
+
+    /// Sets the reasoning effort (`None` leaves the provider default).
+    pub fn set_effort(&mut self, effort: Option<&str>) -> Result<()> {
+        if let Some(level) = effort
+            && !EFFORTS.contains(&level)
+        {
+            bail!(
+                "{} takes the effort {}",
+                self.cfg.model,
+                efforts_text(&EFFORTS)
+            );
+        }
+        self.cfg.effort = effort.map(str::to_string);
+        self.provider = providers::build(&self.cfg, self.client.clone());
+        self.persist();
+        Ok(())
+    }
+
+    /// Queues a harness note for the model; it goes before the next user message.
+    pub fn note(&mut self, text: impl Into<String>) {
+        self.notes.push(text.into());
+    }
+
+    /// Makes sure the session's files on disk match what the agent holds.
+    pub fn save_now(&mut self) {
+        self.persist();
+    }
+
+    /// Adopts an edited `transcript.json`; thinking blocks are always reset.
+    /// Returns `(messages before, messages after, thinking blocks dropped)`.
+    pub fn apply_transcript(&mut self, history: Vec<Msg>) -> (usize, usize, usize) {
+        let before = self.history.len();
+        let (cleaned, dropped) = strip_thinking(history);
+        let after = cleaned.len();
+        self.history = cleaned;
+        self.calls = max_call(&self.history);
+        self.task = first_task(&self.history);
+        self.measured_at = self.history.len();
+        self.last_context = self.history.iter().map(est_msg_tokens).sum();
+        self.notes.push(format!(
+            "[harness] loaded your edited transcript.json ({before} -> {after} messages)."
+        ));
+        self.persist();
+        (before, after, dropped)
+    }
+
+    /// Records the folder before a turn for `/diff` and `/undo`; failures are notices, not turn errors.
+    fn checkpoint_turn(&mut self, task: &str) {
+        let snaps = Snapshots::new(&self.session.dir, &self.cwd);
+        if let Some(reason) = snaps.disabled() {
+            if !self.snap_warned {
+                self.snap_warned = true;
+                self.emit(Event::Notice(reason.to_string()));
+            }
+            return;
+        }
+        if let Err(e) = snaps.checkpoint(&snapshot_label(task)) {
+            self.emit(Event::Notice(format!("/diff and /undo: snapshot failed: {e:#}")));
+        }
+    }
+
     /// `/new`: a fresh directory, an empty history; the provider stays.
     pub fn new_session(&mut self) -> Result<()> {
         let (session, meta) = Session::create(&self.cwd, &self.cfg.model)?;
@@ -696,6 +802,8 @@ impl Agent {
         self.measured_at = 0;
         self.task.clear();
         self.jobs.clear();
+        self.notes.clear();
+        self.snap_warned = false;
         self.persist();
         Ok(())
     }
@@ -715,6 +823,7 @@ impl Agent {
         self.session = session;
         self.meta = meta;
         self.jobs.clear();
+        self.notes.clear();
         Ok(self.session.dir.clone())
     }
 
@@ -738,6 +847,7 @@ impl Agent {
         meta.updated = session::now();
         self.meta = meta;
         self.jobs.clear();
+        self.notes.clear();
         self.persist();
         Ok(())
     }
@@ -777,6 +887,55 @@ pub struct Snapshot {
     pub history: Vec<Msg>,
 }
 
+/// The one-line start of a task used as a checkpoint label.
+fn snapshot_label(task: &str) -> String {
+    let first = task.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or("");
+    if first.chars().count() > 80 {
+        let mut out: String = first.chars().take(79).collect();
+        out.push('…');
+        out
+    } else {
+        first.to_string()
+    }
+}
+
+/// Drops thinking blocks (and any message left empty) from an edited transcript.
+fn strip_thinking(history: Vec<Msg>) -> (Vec<Msg>, usize) {
+    let mut dropped = 0;
+    let mut out = Vec::with_capacity(history.len());
+    for mut msg in history {
+        let before = msg.blocks.len();
+        msg.blocks.retain(|block| !matches!(block, Block::Thinking(_)));
+        dropped += before - msg.blocks.len();
+        if !msg.blocks.is_empty() {
+            out.push(msg);
+        }
+    }
+    (out, dropped)
+}
+
+/// Models offered for Anthropic when `/model` has no service list.
+fn anthropic_models(current: &str) -> Vec<String> {
+    let mut models: Vec<String> =
+        ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+    if !current.is_empty() && !models.iter().any(|model| model == current) {
+        models.insert(0, current.to_string());
+    }
+    models
+}
+
+/// `low, medium, high, xhigh or max`.
+fn efforts_text(levels: &[&str]) -> String {
+    match levels {
+        [] => String::new(),
+        [one] => (*one).to_string(),
+        [rest @ .., last] => format!("{} or {last}", rest.join(", ")),
+    }
+}
+
 /// The first task of a history, which compaction keeps as its anchor.
 fn first_task(history: &[Msg]) -> String {
     for msg in history {
@@ -786,6 +945,7 @@ fn first_task(history: &[Msg]) -> String {
         for block in &msg.blocks {
             if let Block::Text(text) = block
                 && !text.starts_with("[meter] ")
+                && !text.starts_with("[harness] ")
                 && !text.starts_with("Summary of the work so far:")
                 && !text.starts_with("Your last reply was cut off")
             {
@@ -851,6 +1011,7 @@ mod tests {
         let cfg = crate::config::test_config();
         Agent {
             provider: providers::build(&cfg, reqwest::Client::new()),
+            client: reqwest::Client::new(),
             cfg,
             session: Session { dir: std::env::temp_dir() },
             meta: Meta::fresh("test".into(), std::env::temp_dir().as_path(), "test-model"),
@@ -867,7 +1028,26 @@ mod tests {
             started: Instant::now(),
             cancel: Arc::new(AtomicBool::new(false)),
             sink: Arc::new(Mutex::new(Box::new(crate::events::Null))),
+            notes: Vec::new(),
+            snap_warned: false,
         }
+    }
+
+    fn temp_agent(name: &str) -> (Agent, PathBuf) {
+        static COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let root = home.join("Scratch/rhand/tmp/agent-tests").join(format!("{}-{n}-{name}", std::process::id()));
+        let session_dir = root.join("session");
+        let work = root.join("work");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&session_dir).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        let mut a = agent();
+        a.session = Session { dir: session_dir.clone() };
+        a.meta = Meta::fresh("test".into(), &work, &a.cfg.model);
+        a.cwd = work;
+        (a, root)
     }
 
     fn result(n: u32, content: &str) -> Block {
@@ -1133,4 +1313,97 @@ mod tests {
         assert!(parsed.forget.is_empty());
         assert!(parsed.note.is_none());
     }
+    #[test]
+    fn snapshot_labels_are_the_first_line_cut_to_80() {
+        assert_eq!(snapshot_label("  fix it\nmore"), "fix it");
+        let long = "x".repeat(100);
+        let label = snapshot_label(&long);
+        assert_eq!(label.chars().count(), 80);
+        assert!(label.ends_with('…'));
+    }
+
+    #[test]
+    fn stripping_thinking_keeps_the_rest_of_the_transcript() {
+        let history = vec![
+            Msg::user_text("do it"),
+            Msg {
+                role: Role::Assistant,
+                blocks: vec![
+                    Block::Thinking(serde_json::json!({"type": "thinking", "thinking": "hm"})),
+                    Block::Text("done".into()),
+                ],
+            },
+            Msg { role: Role::Assistant, blocks: vec![Block::Thinking(serde_json::json!({"type": "thinking", "thinking": "only"}))] },
+        ];
+        let (cleaned, dropped) = strip_thinking(history);
+        assert_eq!(dropped, 2);
+        assert_eq!(cleaned.len(), 2);
+        assert!(cleaned.iter().all(|m| !m.blocks.iter().any(|b| matches!(b, Block::Thinking(_)))));
+    }
+
+    #[test]
+    fn anthropic_models_keep_the_current_one() {
+        let models = anthropic_models("claude-opus-5-5");
+        assert_eq!(models[0], "claude-opus-5-5");
+        let custom = anthropic_models("my-model");
+        assert_eq!(custom[0], "my-model");
+        assert!(custom.iter().any(|m| m == "claude-opus-5-5"));
+    }
+
+    #[test]
+    fn effort_text_lists_levels_readably() {
+        assert_eq!(efforts_text(&["low", "medium", "high"]), "low, medium or high");
+        assert_eq!(efforts_text(&["high"]), "high");
+    }
+
+    #[tokio::test]
+    async fn anthropic_model_list_works_without_the_network() {
+        let a = agent();
+        let models = a.list_models().await.unwrap();
+        assert!(models.iter().any(|m| m == "claude-opus-5-5"), "{models:?}");
+    }
+
+    #[test]
+    fn model_and_effort_changes_update_the_agent_and_its_session() {
+        let (mut a, root) = temp_agent("model-effort");
+        a.set_model("claude-sonnet-5-5").unwrap();
+        assert_eq!(a.cfg.model, "claude-sonnet-5-5");
+        assert_eq!(a.meta.model, "claude-sonnet-5-5");
+        assert_eq!(session::load_meta(&a.session.dir).unwrap().model, "claude-sonnet-5-5");
+        assert!(a.set_model("  ").is_err());
+
+        a.set_effort(Some("low")).unwrap();
+        assert_eq!(a.cfg.effort.as_deref(), Some("low"));
+        assert!(a.set_effort(Some("huge")).is_err());
+        a.set_effort(None).unwrap();
+        assert!(a.cfg.effort.is_none());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn edited_transcript_is_applied_without_thinking_blocks() {
+        let (mut a, root) = temp_agent("transcript");
+        a.history = vec![Msg::user_text("old")];
+        a.save_now();
+        let edited = vec![
+            Msg::user_text("new"),
+            Msg {
+                role: Role::Assistant,
+                blocks: vec![
+                    Block::Thinking(serde_json::json!({"type": "thinking", "thinking": "hm"})),
+                    Block::Text("kept".into()),
+                ],
+            },
+        ];
+        let (before, after, dropped) = a.apply_transcript(edited);
+        assert_eq!((before, after, dropped), (1, 2, 1));
+        assert_eq!(a.history.len(), 2);
+        assert!(a.history.iter().all(|m| m.blocks.iter().all(|b| !matches!(b, Block::Thinking(_)))));
+        assert!(a.notes.iter().any(|note| note.contains("edited transcript.json")));
+        let saved = session::load_transcript(&a.session.dir).unwrap();
+        assert_eq!(saved.len(), 2);
+        assert!(saved.iter().all(|m| m.blocks.iter().all(|b| !matches!(b, Block::Thinking(_)))));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
 }

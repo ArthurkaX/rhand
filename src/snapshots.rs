@@ -13,8 +13,6 @@
 //! before a turn, [`Snapshots::diff`] shows what changed since, and
 //! [`Snapshots::undo`] puts the files back as they were at a checkpoint.
 
-#![allow(dead_code)] // wired to the UI commands in the next step
-
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
@@ -102,6 +100,20 @@ impl Snapshots {
             .unwrap_or_default()
     }
 
+    /// The files that changed since `since`, as `(status, path)` pairs where
+    /// status is git's `A`, `M` or `D`.
+    pub fn changes(&self, since: &str) -> Result<Vec<(String, String)>> {
+        let since = since.trim();
+        if since.is_empty() {
+            bail!("no snapshot to compare against");
+        }
+        let now = self.commit("now")?;
+        let out = self.git(&["diff", "--name-status", "--no-renames", "-z", since, &now])?;
+        let parts: Vec<&str> = out.split('\0').filter(|p| !p.is_empty()).collect();
+        let (pairs, _) = parts.as_chunks::<2>();
+        Ok(pairs.iter().map(|[status, path]| (status.to_string(), path.to_string())).collect())
+    }
+
     /// Unified diff of what changed since `since`, optionally narrowed to
     /// `path` (a file or a folder inside the working directory).
     pub fn diff(&self, since: &str, path: Option<&str>) -> Result<String> {
@@ -133,7 +145,7 @@ impl Snapshots {
         if to.is_empty() {
             bail!("no snapshot to restore");
         }
-        let changes = self.changes_since(to)?;
+        let changes = self.changes(to)?;
         self.check_restore(&changes)?;
         let mut restored = Vec::with_capacity(changes.len());
         for (status, path) in changes {
@@ -254,14 +266,6 @@ impl Snapshots {
             .stderr(Stdio::null())
             .status()
             .is_ok_and(|status| status.success())
-    }
-
-    fn changes_since(&self, commit: &str) -> Result<Vec<(String, String)>> {
-        let now = self.commit("now")?;
-        let out = self.git(&["diff", "--name-status", "--no-renames", "-z", commit, &now])?;
-        let parts: Vec<&str> = out.split('\0').filter(|p| !p.is_empty()).collect();
-        let (pairs, _) = parts.as_chunks::<2>();
-        Ok(pairs.iter().map(|[status, path]| (status.to_string(), path.to_string())).collect())
     }
 
     fn checkout(&self, commit: &str, path: &str) -> Result<()> {
@@ -659,4 +663,26 @@ mod tests {
         assert_eq!(key(Path::new("/a/b")), key(Path::new("/a/b")));
         assert_ne!(key(Path::new("/a/b")), key(Path::new("/a/c")));
     }
+    #[test]
+    fn changes_lists_the_status_and_path_of_every_file() {
+        let f = Fixture::new("changes");
+        f.write("a.txt", "one\n");
+        f.write("gone.txt", "old\n");
+        let first = f.snaps.checkpoint("task").unwrap();
+        f.write("a.txt", "two\n");
+        std::fs::remove_file(f.work().join("gone.txt")).unwrap();
+        f.write("new.txt", "fresh\n");
+        let mut changes = f.snaps.changes(&first).unwrap();
+        changes.sort_by(|a, b| a.1.cmp(&b.1));
+        assert_eq!(
+            changes,
+            [
+                ("M".to_string(), "a.txt".to_string()),
+                ("D".to_string(), "gone.txt".to_string()),
+                ("A".to_string(), "new.txt".to_string()),
+            ]
+        );
+        assert!(f.snaps.changes("").is_err());
+    }
+
 }

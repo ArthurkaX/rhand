@@ -3,6 +3,7 @@
 
 pub mod app;
 pub mod feed;
+pub mod format;
 pub mod input;
 pub mod line;
 pub mod markdown;

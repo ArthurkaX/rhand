@@ -25,6 +25,12 @@ pub(super) enum Request {
     Rename(PathBuf, String),
     Delete(PathBuf),
     Open(PathBuf),
+    SetModel(String),
+    SetEffort(String),
+    ListModels,
+    CopyCode { text: String, which: String },
+    Undo { commit: String, label: String },
+    EditContext,
 }
 
 /// What a modal wants from the loop: nothing, closing rh, or a session change.
@@ -41,6 +47,7 @@ pub(super) enum Overlay {
     Picker(Picker),
     Prompt(Prompt),
     Confirm(Confirm),
+    Select(Select),
 }
 
 impl Overlay {
@@ -50,6 +57,92 @@ impl Overlay {
 
     pub(super) fn picker(startup: bool, cwd: &Path, current: &Path) -> Self {
         Overlay::Picker(Picker::new(startup, cwd, current))
+    }
+
+    pub(super) fn select_models(models: &[String], current: &str) -> Self {
+        let rows = models
+            .iter()
+            .map(|model| SelectRow {
+                label: model.clone(),
+                detail: if model == current { "current".into() } else { String::new() },
+                value: model.clone(),
+            })
+            .collect::<Vec<_>>();
+        let at = models.iter().position(|model| model == current).unwrap_or(0);
+        Overlay::Select(Select {
+            title: "Model".into(),
+            subtitle: "Used for this session and new ones · type a name the list does not have to use it"
+                .into(),
+            rows,
+            shown: (0..models.len()).collect(),
+            filter: String::new(),
+            at,
+            filterable: true,
+            allow_typed: true,
+            action: SelectAction::Model,
+        })
+    }
+
+    pub(super) fn select_efforts(levels: &[&str], current: Option<&str>) -> Self {
+        let rows = levels
+            .iter()
+            .map(|level| SelectRow {
+                label: (*level).to_string(),
+                detail: if Some(*level) == current { "current".into() } else { String::new() },
+                value: (*level).to_string(),
+            })
+            .collect::<Vec<_>>();
+        let at = current.and_then(|level| levels.iter().position(|l| *l == level)).unwrap_or(0);
+        Overlay::Select(Select {
+            title: "Reasoning effort".into(),
+            subtitle: String::new(),
+            rows,
+            shown: (0..levels.len()).collect(),
+            filter: String::new(),
+            at,
+            filterable: false,
+            allow_typed: false,
+            action: SelectAction::Effort,
+        })
+    }
+
+    pub(super) fn select_code(blocks: &[(String, String)], which: &str) -> Self {
+        let rows = blocks
+            .iter()
+            .enumerate()
+            .map(|(i, (lang, text))| {
+                let first = text.lines().next().unwrap_or("");
+                let lines = text.lines().count();
+                SelectRow {
+                    label: line::cut(first, 70),
+                    detail: format!("{} · {lines} line{}", if lang.is_empty() { "text" } else { lang }, if lines == 1 { "" } else { "s" }),
+                    value: i.to_string(),
+                }
+            })
+            .collect::<Vec<_>>();
+        Overlay::Select(Select {
+            title: "Copy which code block?".into(),
+            subtitle: format!("From the model's {which}"),
+            rows,
+            shown: (0..blocks.len()).collect(),
+            filter: String::new(),
+            at: 0,
+            filterable: false,
+            allow_typed: false,
+            action: SelectAction::Code { which: which.to_string(), blocks: blocks.to_vec() },
+        })
+    }
+
+    pub(super) fn confirm_undo(label: &str, commit: &str) -> Self {
+        Overlay::Confirm(Confirm {
+            title: "Undo these changes?".into(),
+            question: format!("Restore the files to how they were before “{label}”?"),
+            no: "No, keep them".into(),
+            yes: "Yes, restore these files".into(),
+            at: 0,
+            action: ConfirmAction::Undo { commit: commit.to_string(), label: label.to_string() },
+            back: None,
+        })
     }
 
     pub(super) fn prompt_rename_current(title: &str) -> Self {
@@ -108,6 +201,14 @@ impl Overlay {
                     Outcome::None
                 }
             },
+            Overlay::Select(mut select) => match select.key(key) {
+                SelectStep::Keep => {
+                    *self = Overlay::Select(select);
+                    Outcome::None
+                }
+                SelectStep::Close => Outcome::None,
+                SelectStep::Request(request) => Outcome::Request(request),
+            },
         }
     }
 
@@ -120,6 +221,7 @@ impl Overlay {
             Overlay::Picker(picker) => picker.view(content_width, room),
             Overlay::Prompt(prompt) => prompt.view(content_width),
             Overlay::Confirm(confirm) => confirm.view(content_width),
+            Overlay::Select(select) => select.view(content_width, room),
         };
         let height = (lines.len() as u16 + 2).min(area.height).max(4);
         let rect = Rect {
@@ -269,9 +371,12 @@ impl Picker {
                     };
                     let dir = entry.dir.clone();
                     return Step::Confirm(Confirm {
+                        title: "Delete a session".into(),
                         question: format!("Delete \"{title}\"?"),
+                        no: "No, keep it".into(),
+                        yes: "Yes, delete it (moved to .trash)".into(),
                         at: 0,
-                        dir,
+                        action: ConfirmAction::Delete(dir),
                         back: Some(self.clone()),
                     });
                 }
@@ -435,10 +540,18 @@ enum ConfirmStep {
 }
 
 pub(super) struct Confirm {
+    title: String,
     question: String,
+    no: String,
+    yes: String,
     at: usize,
-    dir: PathBuf,
+    action: ConfirmAction,
     back: Option<Picker>,
+}
+
+enum ConfirmAction {
+    Delete(PathBuf),
+    Undo { commit: String, label: String },
 }
 
 impl Confirm {
@@ -448,7 +561,13 @@ impl Confirm {
             KeyCode::Up | KeyCode::Down | KeyCode::Tab | KeyCode::BackTab => self.at = 1 - self.at,
             KeyCode::Enter => {
                 if self.at == 1 {
-                    return ConfirmStep::Request(Request::Delete(self.dir.clone()));
+                    return ConfirmStep::Request(match &self.action {
+                        ConfirmAction::Delete(dir) => Request::Delete(dir.clone()),
+                        ConfirmAction::Undo { commit, label } => Request::Undo {
+                            commit: commit.clone(),
+                            label: label.clone(),
+                        },
+                    });
                 }
                 return ConfirmStep::Close(self.back.take());
             }
@@ -465,7 +584,7 @@ impl Confirm {
             )),
             TextLine::default(),
         ];
-        for (i, label) in ["No, keep it", "Yes, delete it (moved to .trash)"].iter().enumerate() {
+        for (i, label) in [&self.no, &self.yes].iter().enumerate() {
             let selected = self.at == i;
             lines.push(TextLine::from(vec![
                 TextSpan::styled(if selected { " ❯ " } else { "   " }, line::accent_plain()),
@@ -480,7 +599,188 @@ impl Confirm {
             " ↑↓ choose · enter confirm · esc cancel",
             line::dim(),
         )));
-        ("Delete a session".to_string(), lines, None)
+        (self.title.clone(), lines, None)
+    }
+}
+
+struct SelectRow {
+    label: String,
+    detail: String,
+    value: String,
+}
+
+enum SelectAction {
+    Model,
+    Effort,
+    Code { which: String, blocks: Vec<(String, String)> },
+}
+
+enum SelectStep {
+    Keep,
+    Close,
+    Request(Request),
+}
+
+pub(super) struct Select {
+    title: String,
+    subtitle: String,
+    rows: Vec<SelectRow>,
+    shown: Vec<usize>,
+    filter: String,
+    at: usize,
+    filterable: bool,
+    allow_typed: bool,
+    action: SelectAction,
+}
+
+impl Select {
+    fn refilter(&mut self) {
+        let query = self.filter.trim().to_lowercase();
+        self.shown = self
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| {
+                query.is_empty()
+                    || row.label.to_lowercase().contains(&query)
+                    || row.value.to_lowercase().contains(&query)
+                    || row.detail.to_lowercase().contains(&query)
+            })
+            .map(|(i, _)| i)
+            .collect();
+        self.at = 0;
+    }
+
+    fn has_typed_row(&self) -> bool {
+        let typed = self.filter.trim();
+        self.allow_typed
+            && !typed.is_empty()
+            && !self.rows.iter().any(|row| row.value == typed)
+    }
+
+    fn total(&self) -> usize {
+        self.shown.len() + usize::from(self.has_typed_row())
+    }
+
+    fn step(&mut self, step: isize) {
+        let total = self.total();
+        if total == 0 {
+            self.at = 0;
+            return;
+        }
+        self.at = (self.at as isize + step).clamp(0, total as isize - 1) as usize;
+    }
+
+    fn chosen(&self) -> Option<&str> {
+        if let Some(index) = self.shown.get(self.at) {
+            return Some(&self.rows[*index].value);
+        }
+        self.has_typed_row().then(|| self.filter.trim())
+    }
+
+    fn key(&mut self, key: KeyEvent) -> SelectStep {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Esc => return SelectStep::Close,
+            KeyCode::Enter => {
+                let Some(value) = self.chosen().map(str::to_string) else {
+                    return SelectStep::Keep;
+                };
+                let request = match &self.action {
+                    SelectAction::Model => Request::SetModel(value),
+                    SelectAction::Effort => Request::SetEffort(value),
+                    SelectAction::Code { which, blocks } => {
+                        let index = value.parse::<usize>().unwrap_or(0);
+                        let text = blocks.get(index).map(|(_, text)| text.clone()).unwrap_or_default();
+                        Request::CopyCode { text, which: format!("code block from the {which}") }
+                    }
+                };
+                return SelectStep::Request(request);
+            }
+            KeyCode::Up => self.step(-1),
+            KeyCode::Char('p') if ctrl => self.step(-1),
+            KeyCode::Down => self.step(1),
+            KeyCode::Char('n') if ctrl => self.step(1),
+            KeyCode::PageUp => self.step(-10),
+            KeyCode::PageDown => self.step(10),
+            KeyCode::Backspace if self.filterable => {
+                self.filter.pop();
+                self.refilter();
+            }
+            KeyCode::Char('u') if ctrl && self.filterable => {
+                self.filter.clear();
+                self.refilter();
+            }
+            KeyCode::Char(c) if self.filterable && !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
+                self.filter.push(c);
+                self.refilter();
+            }
+            _ => {}
+        }
+        SelectStep::Keep
+    }
+
+    fn view(&self, width: usize, room: usize) -> (String, Vec<TextLine<'static>>, Option<(u16, u16)>) {
+        let mut lines = Vec::new();
+        if !self.subtitle.is_empty() {
+            lines.push(TextLine::from(TextSpan::styled(
+                line::cut(&self.subtitle, width),
+                line::dim(),
+            )));
+            lines.push(TextLine::default());
+        }
+        if self.filterable {
+            let filter = if self.filter.is_empty() {
+                TextSpan::styled(" type to filter or type a name", line::dim())
+            } else {
+                TextSpan::styled(line::cut(&format!(" filter: {}", self.filter), width), Style::default())
+            };
+            lines.push(TextLine::from(filter));
+            lines.push(TextLine::default());
+        }
+        let total = self.total();
+        if total == 0 {
+            lines.push(TextLine::from(TextSpan::styled("   no choices", line::dim())));
+        } else {
+            let count = total.min(room.saturating_sub(4).max(1));
+            let start = self.at.saturating_sub(count / 2).min(total.saturating_sub(count));
+            for pos in start..start + count {
+                let selected = pos == self.at;
+                let (label, detail) = if let Some(index) = self.shown.get(pos) {
+                    let row = &self.rows[*index];
+                    (row.label.clone(), row.detail.clone())
+                } else {
+                    (
+                        format!("Use “{}”", self.filter.trim()),
+                        "a name the service did not list".to_string(),
+                    )
+                };
+                let label = line::cut(&label, width.saturating_sub(24).max(12));
+                let mut line = TextLine::from(vec![
+                    TextSpan::styled(if selected { " ❯ " } else { "   " }, line::accent_plain()),
+                    TextSpan::styled(
+                        label.clone(),
+                        if selected { line::accent() } else { Style::default() },
+                    ),
+                ]);
+                let used = 3 + line::width(&label);
+                if !detail.is_empty() && width > used + 12 {
+                    line.push_span(TextSpan::styled(
+                        format!("  {}", line::cut(&detail, width - used - 2)),
+                        line::dim(),
+                    ));
+                }
+                lines.push(line);
+            }
+        }
+        lines.push(TextLine::default());
+        let hint = if self.filterable {
+            " ↑↓ move · enter choose · esc cancel · typing filters"
+        } else {
+            " ↑↓ move · enter choose · esc cancel"
+        };
+        lines.push(TextLine::from(TextSpan::styled(line::cut(hint, width), line::dim())));
+        (self.title.clone(), lines, None)
     }
 }
 
@@ -639,4 +939,70 @@ mod tests {
             Outcome::Request(Request::RenameCurrent(title)) if title == "old!!"
         ));
     }
+    #[test]
+    fn model_picker_filters_and_accepts_a_typed_name() {
+        let models = vec!["alpha".to_string(), "beta".to_string()];
+        let mut overlay = Overlay::select_models(&models, "beta");
+        let Overlay::Select(select) = &overlay else { panic!("a model picker") };
+        assert_eq!(select.at, 1);
+        overlay.key(key(KeyCode::Up));
+        assert!(matches!(
+            overlay.key(key(KeyCode::Enter)),
+            Outcome::Request(Request::SetModel(model)) if model == "alpha"
+        ));
+
+        let mut overlay = Overlay::select_models(&models, "alpha");
+        for ch in "custom".chars() {
+            overlay.key(key(KeyCode::Char(ch)));
+        }
+        assert!(matches!(
+            overlay.key(key(KeyCode::Enter)),
+            Outcome::Request(Request::SetModel(model)) if model == "custom"
+        ));
+    }
+
+    #[test]
+    fn effort_picker_starts_at_the_current_level() {
+        let levels = ["low", "medium", "high"];
+        let mut overlay = Overlay::select_efforts(&levels, Some("medium"));
+        overlay.key(key(KeyCode::Down));
+        assert!(matches!(
+            overlay.key(key(KeyCode::Enter)),
+            Outcome::Request(Request::SetEffort(level)) if level == "high"
+        ));
+        let mut overlay = Overlay::select_efforts(&levels, None);
+        assert!(matches!(overlay.key(key(KeyCode::Esc)), Outcome::None));
+        assert!(!overlay.is_open());
+    }
+
+    #[test]
+    fn code_picker_returns_the_chosen_block() {
+        let blocks = vec![
+            ("rust".to_string(), "fn main() {}".to_string()),
+            (String::new(), "plain text".to_string()),
+        ];
+        let mut overlay = Overlay::select_code(&blocks, "last reply");
+        overlay.key(key(KeyCode::Down));
+        assert!(matches!(
+            overlay.key(key(KeyCode::Enter)),
+            Outcome::Request(Request::CopyCode { text, which })
+                if text == "plain text" && which == "code block from the last reply"
+        ));
+    }
+
+    #[test]
+    fn undo_confirmation_defaults_to_keeping_the_files() {
+        let mut overlay = Overlay::confirm_undo("fix it", "abc123");
+        assert!(matches!(overlay.key(key(KeyCode::Enter)), Outcome::None));
+        assert!(!overlay.is_open());
+
+        let mut overlay = Overlay::confirm_undo("fix it", "abc123");
+        overlay.key(key(KeyCode::Down));
+        assert!(matches!(
+            overlay.key(key(KeyCode::Enter)),
+            Outcome::Request(Request::Undo { commit, label })
+                if commit == "abc123" && label == "fix it"
+        ));
+    }
+
 }

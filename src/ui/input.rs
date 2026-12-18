@@ -3,9 +3,16 @@
 
 use std::path::{Path, PathBuf};
 
-pub const COMMANDS: [(&str, &str); 8] = [
+pub const COMMANDS: [(&str, &str); 15] = [
     ("/help", "shortcuts and commands"),
     ("/clear", "clear the feed"),
+    ("/diff", "file changes since your last message"),
+    ("/undo", "put the files back before your last message"),
+    ("/copy", "copy the model's last reply"),
+    ("/context", "edit the model's transcript in $EDITOR"),
+    ("/model", "switch the model"),
+    ("/effort", "reasoning effort"),
+    ("/status", "model, context and session"),
     ("/new", "start a fresh session"),
     ("/resume", "pick an earlier session"),
     ("/fork", "copy this session and continue there"),

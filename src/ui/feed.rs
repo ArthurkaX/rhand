@@ -28,6 +28,7 @@ pub struct Call {
 pub enum NoticeKind {
     Note,
     Warn,
+    Ok,
 }
 
 pub enum Receipt {
@@ -54,6 +55,10 @@ pub enum Item {
     Shell { command: String, output: String, exit: Option<i32> },
     /// A command's answer, rendered as Markdown outside a turn.
     Local(String),
+    /// `/diff`: the file list and the unified diff since a checkpoint.
+    Diff { since: String, text: String },
+    /// `/status`: a two-column grid of labels and values.
+    Info(Vec<(String, String)>),
 }
 
 #[derive(Default)]
@@ -262,6 +267,7 @@ fn branch_lines(lines: &mut Vec<LogLine>, item: &Item, width: usize, expanded: b
             let style = match kind {
                 NoticeKind::Note => line::dim(),
                 NoticeKind::Warn => line::warn(),
+                NoticeKind::Ok => line::ok(),
             };
             for line in line::wrap(
                 &[Span::new(text.clone(), style)],
@@ -330,6 +336,7 @@ fn outside_lines(lines: &mut Vec<LogLine>, item: &Item, width: usize, expanded: 
             let style = match kind {
                 NoticeKind::Note => line::dim(),
                 NoticeKind::Warn => line::warn(),
+                NoticeKind::Ok => line::ok(),
             };
             for line in line::wrap(&[Span::new(text.clone(), style)], width.saturating_sub(2), &[], &[]) {
                 let mut out = LogLine::new("  ", Style::default());
@@ -359,7 +366,171 @@ fn outside_lines(lines: &mut Vec<LogLine>, item: &Item, width: usize, expanded: 
             }
         }
         Item::ToolRun(calls) => tool_run(lines, calls, width, expanded),
+        Item::Diff { since, text } => diff_view(lines, since, text, width),
+        Item::Info(rows) => info_view(lines, rows, width),
         other => branch_lines(lines, other, width, expanded),
+    }
+}
+
+const DIFF_LINES: usize = 400;
+
+struct ChangedFile {
+    path: String,
+    status: char,
+    added: usize,
+    deleted: usize,
+    binary: bool,
+}
+
+fn diff_files(text: &str) -> Vec<ChangedFile> {
+    let mut files: Vec<ChangedFile> = Vec::new();
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            let path = rest.split(" b/").last().unwrap_or(rest).to_string();
+            files.push(ChangedFile { path, status: 'M', added: 0, deleted: 0, binary: false });
+            continue;
+        }
+        let Some(file) = files.last_mut() else {
+            continue;
+        };
+        if line.starts_with("new file mode") {
+            file.status = 'A';
+        } else if line.starts_with("deleted file mode") {
+            file.status = 'D';
+        } else if line.starts_with("Binary files ") {
+            file.binary = true;
+        } else if line.starts_with('+') && !line.starts_with("+++ ") {
+            file.added += 1;
+        } else if line.starts_with('-') && !line.starts_with("--- ") {
+            file.deleted += 1;
+        }
+    }
+    files
+}
+
+fn diff_view(lines: &mut Vec<LogLine>, since: &str, text: &str, width: usize) {
+    let files = diff_files(text);
+    let added: usize = files.iter().filter(|f| !f.binary).map(|f| f.added).sum();
+    let deleted: usize = files.iter().filter(|f| !f.binary).map(|f| f.deleted).sum();
+    let mut head = LogLine::new("  ", Style::default());
+    head.push(
+        format!("{} file{} changed ", files.len(), if files.len() == 1 { "" } else { "s" }),
+        line::dim(),
+    );
+    head.push(since.to_string(), line::dim());
+    head.push(" · ", line::dim());
+    head.push(format!("+{added}"), line::ok());
+    head.push(" ", Style::default());
+    head.push(format!("−{deleted}"), line::error());
+    lines.push(head);
+
+    let path_w = files
+        .iter()
+        .map(|f| line::width(&f.path))
+        .max()
+        .unwrap_or(0)
+        .min(width.saturating_sub(24).max(12));
+    for file in &files {
+        let (mark, style) = match file.status {
+            'A' => ("A", line::ok()),
+            'D' => ("D", line::error()),
+            _ => ("M", line::warn()),
+        };
+        let mut row = LogLine::new("  ", Style::default());
+        row.push(mark, style);
+        row.push(" ", Style::default());
+        let path = line::cut(&file.path, path_w);
+        row.push(path.clone(), Style::default());
+        let used = 4 + line::width(&path);
+        if file.binary {
+            if width > used + 8 {
+                row.push("  binary", line::dim());
+            }
+        } else {
+            if file.added > 0 {
+                row.push(format!(" +{}", file.added), line::ok());
+            }
+            if file.deleted > 0 {
+                row.push(format!(" −{}", file.deleted), line::error());
+            }
+        }
+        lines.push(row);
+    }
+
+    let mut shown = 0usize;
+    let mut body = false;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            let path = rest.split(" b/").last().unwrap_or(rest);
+            lines.push(LogLine::default());
+            lines.push(LogLine::new(
+                format!("  {}", line::cut(path, width.saturating_sub(2))),
+                line::accent(),
+            ));
+            body = true;
+            continue;
+        }
+        if line.starts_with("index ")
+            || line.starts_with("--- ")
+            || line.starts_with("+++ ")
+            || line.starts_with("new file mode")
+            || line.starts_with("deleted file mode")
+            || line.starts_with("old mode")
+            || line.starts_with("new mode")
+            || line.starts_with("similarity index")
+        {
+            continue;
+        }
+        shown += 1;
+        if shown > DIFF_LINES {
+            lines.push(LogLine::new(
+                "  … more lines · /diff PATH shows one file or folder",
+                line::dim(),
+            ));
+            break;
+        }
+        let clean = line::clean(line, 0);
+        let cut = line::cut(&clean, width.saturating_sub(2));
+        let style = if line.starts_with("@@") {
+            line::accent_plain()
+        } else if line.starts_with('+') {
+            line::ok()
+        } else if line.starts_with('-') {
+            line::error()
+        } else if line.starts_with('\\') || line.starts_with("Binary") {
+            line::dim()
+        } else {
+            Style::default()
+        };
+        lines.push(LogLine::new(format!("  {cut}"), style));
+    }
+    if !body && !text.trim().is_empty() {
+        lines.push(LogLine::new("  (empty diff)", line::dim()));
+    }
+}
+
+fn info_view(lines: &mut Vec<LogLine>, rows: &[(String, String)], width: usize) {
+    let label_w = rows.iter().map(|(label, _)| line::width(label)).max().unwrap_or(0);
+    for (label, value) in rows {
+        let used = 2 + label_w + 3;
+        let room = width.saturating_sub(used).max(8);
+        let mut wrapped = line::wrap(&[Span::new(value.clone(), line::text())], room, &[], &[]);
+        if wrapped.is_empty() {
+            wrapped.push(LogLine::default());
+        }
+        for (i, row) in wrapped.into_iter().enumerate() {
+            let mut out = LogLine::new("  ", Style::default());
+            if i == 0 {
+                out.push(label.clone(), line::dim());
+                out.push(" ".repeat(label_w - line::width(label) + 3), Style::default());
+            } else {
+                out.push(" ".repeat(label_w + 3), Style::default());
+            }
+            for span in row.spans {
+                out.push(span.text, span.style);
+            }
+            lines.push(out);
+        }
     }
 }
 
@@ -803,4 +974,35 @@ mod tests {
         assert!(header.ends_with("1.2s"), "{header}");
         assert!(lines.iter().any(|l| l.contains("│    … +2 earlier lines")), "{lines:?}");
     }
+    #[test]
+    fn diff_summary_counts_files_and_lines() {
+        let diff = "diff --git a/a.txt b/a.txt\nindex 1..2 100644\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1,2 @@\n-old\n+new\n+more\ndiff --git a/b.txt b/b.txt\nnew file mode 100644\n--- /dev/null\n+++ b/b.txt\n@@ -0,0 +1 @@\n+hello\n";
+        let files = diff_files(diff);
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0].path, "a.txt");
+        assert_eq!(files[0].status, 'M');
+        assert_eq!((files[0].added, files[0].deleted), (2, 1));
+        assert_eq!(files[1].path, "b.txt");
+        assert_eq!(files[1].status, 'A');
+        assert_eq!((files[1].added, files[1].deleted), (1, 0));
+
+        let mut lines = Vec::new();
+        diff_view(&mut lines, "since your last message, “x”", diff, 80);
+        let text = lines.iter().map(LogLine::plain).collect::<Vec<_>>().join("\n");
+        assert!(text.contains("2 files changed since your last message, “x” · +3 −1"), "{text}");
+        assert!(text.contains("M a.txt +2 −1"), "{text}");
+        assert!(text.contains("A b.txt +1"), "{text}");
+        assert!(text.contains("+new"), "{text}");
+    }
+
+    #[test]
+    fn info_aligns_labels_and_values() {
+        let rows = vec![("Model".to_string(), "m · high".to_string()), ("Session".to_string(), "/tmp/s".to_string())];
+        let mut lines = Vec::new();
+        info_view(&mut lines, &rows, 60);
+        let text = lines.iter().map(LogLine::plain).collect::<Vec<_>>().join("\n");
+        assert!(text.contains("  Model     m · high"), "{text}");
+        assert!(text.contains("  Session   /tmp/s"), "{text}");
+    }
+
 }

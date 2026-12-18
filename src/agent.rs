@@ -191,8 +191,12 @@ impl Agent {
     ) -> Result<Self> {
         bash::ensure_cwd(&cwd)?;
         let system = system_prompt(&session);
-        let tool_description =
-            provider::tool_description(&provider::current_user(), &cwd, cfg.check_interval);
+        let tool_description = provider::tool_description(
+            &provider::current_user(),
+            &cwd,
+            cfg.check_interval,
+            cfg.watch,
+        );
         let schema = format!("{}{}", tool_description, provider::tool_parameters());
         let size = est_tokens(&system) + est_tokens(&schema);
         sink.emit(Event::Startup {
@@ -459,6 +463,7 @@ impl Agent {
             &provider::current_user(),
             &self.cwd,
             self.cfg.check_interval,
+            self.cfg.watch,
         );
         let provider: &dyn Provider = &*self.provider;
         let result = provider
@@ -1401,6 +1406,7 @@ impl Agent {
                 &provider::current_user(),
                 &self.cwd,
                 self.cfg.check_interval,
+                self.cfg.watch,
             );
             let schema = format!("{}{}", tool_description, provider::tool_parameters());
             est_tokens(&self.system)

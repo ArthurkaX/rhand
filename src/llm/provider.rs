@@ -289,7 +289,26 @@ pub trait Provider: Send + Sync {
 }
 
 /// The description shown to the model for the bash tool.
-pub fn tool_description(user: &str, cwd: &std::path::Path, check_interval: u64) -> String {
+pub fn tool_description(
+    user: &str,
+    cwd: &std::path::Path,
+    check_interval: u64,
+    watch: bool,
+) -> String {
+    if watch {
+        return format!(
+            "Run a bash command (bash -lc) as {user} in {}. The command has NO time limit: it can \
+             run for minutes or hours. Returns combined stdout+stderr and the exit code. The \
+             harness watches it for you and returns control when the command finishes or needs \
+             attention; then you get its output, and if it is still running [running ...; job N \
+             ...] with a [watch: reason] line. Call bash with job=N to wait again (the harness \
+             watches it again), do something else, or kill -- -PGID. To wait for something, \
+             start ONE command that waits for the condition itself (e.g. timeout 600 bash -c \
+             'until CHECK; do sleep 5; done'), then wait for it with job=N. Do not split waiting \
+             into repeated \"sleep N; check\" calls — it saves nothing.",
+            cwd.display()
+        );
+    }
     format!(
         "Run a bash command (bash -lc) as {user} in {}. The command has NO time limit: it can \
          run for minutes or hours. Returns combined stdout+stderr and the exit code. Every \
@@ -461,8 +480,8 @@ mod tests {
     }
 
     #[test]
-    fn tool_description_names_user_folder_and_check_interval() {
-        let d = tool_description("artur", std::path::Path::new("/work/repo"), 45);
+    fn tool_description_names_user_folder_and_check_interval_without_watch() {
+        let d = tool_description("artur", std::path::Path::new("/work/repo"), 45, false);
         assert!(
             d.contains("Run a bash command (bash -lc) as artur in /work/repo."),
             "{d}"
@@ -487,6 +506,37 @@ mod tests {
             ),
             "{d}"
         );
+        assert!(!d.contains("tail --pid"), "{d}");
+    }
+
+    #[test]
+    fn tool_description_describes_watch() {
+        let d = tool_description("artur", std::path::Path::new("/work/repo"), 45, true);
+        assert!(
+            d.contains("Run a bash command (bash -lc) as artur in /work/repo."),
+            "{d}"
+        );
+        assert!(d.contains("NO time limit"), "{d}");
+        assert!(d.contains("harness watches it"), "{d}");
+        assert!(d.contains("[running ...; job N ...]"), "{d}");
+        assert!(d.contains("[watch: reason]"), "{d}");
+        assert!(d.contains("job=N"), "{d}");
+        assert!(d.contains("kill -- -PGID"), "{d}");
+        assert!(d.contains("Do not split waiting"), "{d}");
+        assert!(d.contains("saves nothing"), "{d}");
+        assert!(
+            d.contains(
+                "start ONE command that waits for the condition itself (e.g. timeout 600 bash -c \
+                 'until CHECK; do sleep 5; done'), then wait for it with job=N."
+            ),
+            "{d}"
+        );
+        assert!(!d.contains("Every 45 seconds"), "{d}");
+        assert!(!d.contains("intermediate check"), "{d}");
+        assert!(!d.contains("another 45 seconds"), "{d}");
+        assert!(!d.contains("nohup"), "{d}");
+        assert!(!d.contains("timeout_s"), "{d}");
+        assert!(!d.contains("check_s"), "{d}");
         assert!(!d.contains("tail --pid"), "{d}");
     }
 

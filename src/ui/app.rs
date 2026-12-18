@@ -21,9 +21,10 @@ use unicode_width::UnicodeWidthChar;
 use crate::events::{Event, ToolResult};
 use crate::history::{Block as MsgBlock, Msg, Role};
 use crate::session::Meta;
-use crate::ui::feed::{Feed, Item};
+use crate::ui::feed::{Feed, Item, NoticeKind, Receipt};
 use crate::ui::input::{self, Completion, Editor, History};
 use crate::ui::line::{self, LogLine};
+use crate::ui::markdown;
 use crate::ui::overlay::{Outcome, Overlay, Request};
 use crate::ui::repl::{State, Status};
 
@@ -93,6 +94,8 @@ pub struct App {
     status: Status,
     status_state: State,
     flash: Option<(String, Instant)>,
+    /// The last percentage the context warning was printed at.
+    warned_pct: u64,
     quit: bool,
     ctrl_c: Option<Instant>,
     feed_area: Rect,
@@ -130,6 +133,7 @@ impl App {
             status: Status::new(true),
             status_state: State::Idle,
             flash: None,
+            warned_pct: 0,
             quit: false,
             ctrl_c: None,
             feed_area: Rect::default(),
@@ -173,6 +177,7 @@ impl App {
         self.context = meta.context;
         self.turn = meta.turns;
         self.title = meta.title.clone();
+        self.warned_pct = 0;
         self.queue.clear();
         self.menu = None;
         self.selection = None;
@@ -214,9 +219,9 @@ impl App {
                     },
                     MsgBlock::Thinking(value) => {
                         if let Some(text) = value.get("thinking").and_then(|v| v.as_str())
-                            && !text.trim().is_empty()
+                            && let Some(title) = markdown::thinking_title(text)
                         {
-                            self.feed.push(Item::Thinking(text.to_string()));
+                            self.feed.thinking(title);
                         }
                     }
                     MsgBlock::ToolUse { id, input, .. } => {
@@ -228,16 +233,28 @@ impl App {
                     MsgBlock::ToolResult { id, n, content, is_error } => {
                         let (command, detach) = pending.remove(id).unwrap_or_default();
                         let result = tool_result(content, *n, *is_error);
-                        self.feed.push(Item::Tool {
-                            n: *n,
-                            command,
-                            detach,
-                            started: Instant::now(),
-                            result: Some(result),
-                        });
+                        self.feed.start_tool(*n, command, detach);
+                        self.feed.finish_tool(*n, result);
                     }
                 }
             }
+        }
+    }
+
+    /// One warning when the context passes 85%, again only after it grows.
+    fn warn_context(&mut self) {
+        if self.window == 0 {
+            return;
+        }
+        let pct = self.context.saturating_mul(100) / self.window;
+        if pct >= 85 && pct > self.warned_pct {
+            self.warned_pct = pct;
+            self.feed.push(Item::Notice {
+                text: format!(
+                    "The context is {pct}% full. The model sees this too and can trim its transcript."
+                ),
+                kind: NoticeKind::Warn,
+            });
         }
     }
 
@@ -246,7 +263,8 @@ impl App {
     }
 
     fn notice(&mut self, text: impl Into<String>) {
-        self.feed.push(Item::Notice(text.into()));
+        self.feed
+            .push(Item::Notice { text: text.into(), kind: NoticeKind::Note });
     }
 
     /// Feedback from the event loop after a session change.
@@ -266,7 +284,8 @@ impl App {
     }
 
     pub(super) fn show_error(&mut self, text: impl Into<String>) {
-        self.feed.push(Item::Error(text.into()));
+        self.feed
+            .push(Item::Notice { text: text.into(), kind: NoticeKind::Warn });
     }
 
     pub(super) fn open_picker(&mut self, startup: bool) {
@@ -295,36 +314,36 @@ impl App {
     }
 
     pub(super) fn end_turn(&mut self, outcome: &TurnOutcome) {
+        let elapsed = self.turn_start.map(|start| start.elapsed()).unwrap_or_default();
         self.turn_start = None;
         self.phase = Phase::Idle;
         self.streamed = 0;
         self.files = None;
         // An interrupted or failed reply must not be extended by the next one.
         self.feed.end_text();
-        match outcome {
+        let receipt = match outcome {
             TurnOutcome::Done(Ok(_)) => {
                 self.set_status(State::Done);
-                self.flash("done");
+                Receipt::Success
             }
             TurnOutcome::Done(Err(e)) => {
-                self.feed.push(Item::Error(format!("{e:#}")));
                 self.set_status(State::Error);
+                Receipt::Error(format!("{e:#}"))
             }
             TurnOutcome::Interrupted => {
-                self.feed.push(Item::Notice(
-                    "Interrupted · tell the model what to do instead".into(),
-                ));
                 self.set_status(State::Idle);
+                Receipt::Interrupted
             }
-        }
+        };
+        self.feed.push(Item::Receipt { receipt, elapsed });
     }
 
     pub(super) fn on_event(&mut self, event: Event) {
         match event {
-            Event::Startup { tokens, model: _, session } => self.feed.push(Item::Notice(format!(
+            Event::Startup { tokens, model: _, session } => self.notice(format!(
                 "prompt + tool schema ≈ {tokens} tokens · session {}",
                 session.display()
-            ))),
+            )),
             Event::Text(text) => {
                 self.streamed += text.chars().count();
                 self.feed.append_text(&text);
@@ -333,23 +352,21 @@ impl App {
                 }
             }
             Event::TextEnd => self.feed.end_text(),
-            Event::Thinking(text) => self.feed.push(Item::Thinking(text)),
+            Event::Thinking(text) => {
+                if let Some(title) = markdown::thinking_title(&text) {
+                    self.feed.thinking(title);
+                }
+            }
             Event::ToolStart { n, command, detach } => {
                 self.phase = Phase::Running { command: command.clone(), started: Instant::now() };
                 // A detached job gets its own line when it starts; it never finishes.
                 if !detach {
-                    self.feed.push(Item::Tool {
-                        n,
-                        command,
-                        detach,
-                        started: Instant::now(),
-                        result: None,
-                    });
+                    self.feed.start_tool(n, command, detach);
                 }
             }
             Event::ToolDone(result) => {
                 if !self.feed.finish_tool(result.n, result.clone()) {
-                    self.feed.push(Item::Error(result.head));
+                    self.show_error(result.head);
                 }
                 self.phase = Phase::Thinking;
             }
@@ -358,6 +375,13 @@ impl App {
                 self.phase = Phase::Thinking;
             }
             Event::Prune { n, report } => self.feed.push(Item::Prune { n, report }),
+            Event::Compacting { .. } => {}
+            Event::Compacted { before, after, .. } => self.feed.push(Item::Notice {
+                text: format!(
+                    "Context nearly full, compacted as a fallback: {before} → ~{after} tokens; original transcript archived"
+                ),
+                kind: NoticeKind::Note,
+            }),
             Event::Meter(meter) => {
                 self.context = meter.context;
                 if meter.window > 0 {
@@ -365,8 +389,9 @@ impl App {
                 }
                 self.turn = meter.turn;
                 self.phase = Phase::Thinking;
+                self.warn_context();
             }
-            Event::Notice(text) => self.feed.push(Item::Notice(text)),
+            Event::Notice(text) => self.notice(text),
         }
     }
 
@@ -473,6 +498,10 @@ impl App {
                 self.input.kill_line();
                 self.refresh_menu();
             }
+            KeyCode::Char('o') if ctrl => {
+                let expanded = self.feed.toggle_expanded();
+                self.flash(if expanded { "every command and its output" } else { "summaries" });
+            }
             KeyCode::Char('a') if ctrl => self.input.home(),
             KeyCode::Char('e') if ctrl => self.input.end(),
             KeyCode::Char(c) if !ctrl && !alt => {
@@ -547,6 +576,7 @@ impl App {
                 self.flash("interrupt the turn before switching sessions");
                 return Action::None;
             }
+            self.feed.push(Item::Command(text.trim().to_string()));
             match name {
                 "quit" | "exit" => return Action::Quit,
                 "help" => self.feed.push(Item::Local(HELP.into())),
@@ -561,9 +591,15 @@ impl App {
                     self.overlay = Overlay::prompt_rename_current(&self.title);
                 }
                 "rename" => self.requests.push_back(Request::RenameCurrent(arg.to_string())),
-                other => self.feed.push(Item::Error(format!(
-                    "unknown command /{other} · try /help"
-                ))),
+                other => {
+                    self.feed.push(Item::Notice {
+                        text: format!(
+                            "No command /{other}. /help lists them; a space first sends it to the model."
+                        ),
+                        kind: NoticeKind::Warn,
+                    });
+                    self.input.set_text(&text);
+                }
             }
             return Action::None;
         }
@@ -740,7 +776,7 @@ impl App {
             frame.render_widget(Paragraph::new(lines), rows[2]);
         }
 
-        let rule = TextLine::from(TextSpan::styled("─".repeat(width), line::dim()));
+        let rule = TextLine::from(TextSpan::styled("─".repeat(width), line::rule()));
         frame.render_widget(Paragraph::new(rule.clone()), rows[3]);
 
         self.render_input(frame, rows[4]);
@@ -1219,13 +1255,7 @@ mod tests {
         app.begin_turn("first");
         app.phase = Phase::Running { command: "cargo test".into(), started: Instant::now() };
         app.queue.push_back("second".into());
-        app.feed.push(Item::Tool {
-            n: 1,
-            command: "cargo test".into(),
-            detach: false,
-            started: Instant::now(),
-            result: None,
-        });
+        app.feed.start_tool(1, "cargo test".into(), false);
         let mut terminal = Terminal::new(TestBackend::new(70, 18)).unwrap();
         terminal.draw(|frame| app.render(frame)).unwrap();
         let screen = screen_text(&terminal).join("\n");
@@ -1250,7 +1280,7 @@ mod tests {
         app.input.set_text("/nope");
         assert_eq!(app.submit(), Action::None);
         let text: String = app.feed.lines(60).iter().map(LogLine::plain).collect::<Vec<_>>().join("\n");
-        assert!(text.contains("unknown command /nope"), "{text}");
+        assert!(text.contains("No command /nope"), "{text}");
 
         app.input.set_text("/quit");
         assert_eq!(app.submit(), Action::Quit);
@@ -1365,9 +1395,9 @@ mod tests {
         let text = flat(&mut app);
         assert!(text.contains("do it"), "{text}");
         assert!(text.contains("looking"), "{text}");
-        assert!(text.contains("pondering"), "{text}");
+        assert!(text.contains("pondered"), "{text}");
         assert!(text.contains("$ ls -l"), "{text}");
-        assert!(text.contains("exit=0 · 0.2s"), "{text}");
+        assert!(text.contains("0.2s"), "{text}");
         assert!(text.contains("file.txt"), "{text}");
         assert!(text.contains("done"), "{text}");
         assert!(!text.contains("[meter]"), "{text}");

@@ -46,6 +46,7 @@ pub struct File {
     api_key_env: Option<String>,
     max_tokens: Option<u32>,
     effort: Option<String>,
+    theme: Option<String>,
     context_window: Option<u64>,
     compact_at: Option<f64>,
     max_turns: Option<u32>,
@@ -64,6 +65,8 @@ pub struct Config {
     pub auth_bearer: bool,
     pub max_tokens: u32,
     pub effort: Option<String>,
+    /// "auto" (the terminal background), "dark" or "light".
+    pub theme: Option<String>,
     #[allow(dead_code)] // used by fallback compaction in step 3
     pub context_window: u64,
     /// Fraction of `context_window` at which fallback compaction runs.
@@ -123,6 +126,12 @@ pub fn load(path: Option<PathBuf>, provider: Option<ProviderKind>, model: Option
             },
         },
     };
+    let theme = file.theme.clone();
+    if let Some(mode) = &theme
+        && !matches!(mode.as_str(), "auto" | "dark" | "light")
+    {
+        bail!("theme must be auto, dark or light, not {mode:?}");
+    }
     let price = file.price.or_else(|| known_price(&model));
     let context_window = file.context_window.unwrap_or(match provider {
         ProviderKind::Anthropic if model != "claude-haiku-4-5" => 1_000_000,
@@ -140,6 +149,7 @@ pub fn load(path: Option<PathBuf>, provider: Option<ProviderKind>, model: Option
             ProviderKind::Anthropic => Some("high".into()),
             ProviderKind::Openai => None,
         }),
+        theme,
         context_window,
         compact_at: file.compact_at.unwrap_or(0.8),
         max_turns: file.max_turns.unwrap_or(300),
@@ -189,6 +199,7 @@ pub fn test_config() -> Config {
         auth_bearer: false,
         max_tokens: 32_000,
         effort: Some("high".into()),
+        theme: None,
         context_window: 1_000_000,
         compact_at: 0.8,
         max_turns: 300,
@@ -210,6 +221,16 @@ mod tests {
 
     fn load_file(cfg: &std::path::Path) -> Result<Config> {
         load(Some(cfg.to_path_buf()), None, None)
+    }
+
+    #[test]
+    fn reads_the_theme_setting() {
+        let cfg = temp("theme.toml", "provider = \"openai\"\nmodel = \"gpt-5\"\napi_key = \"k\"\ntheme = \"light\"\n");
+        assert_eq!(load_file(&cfg).unwrap().theme.as_deref(), Some("light"));
+        let _ = std::fs::remove_file(cfg);
+        let bad = temp("theme-bad.toml", "provider = \"openai\"\nmodel = \"gpt-5\"\napi_key = \"k\"\ntheme = \"sepia\"\n");
+        assert!(load_file(&bad).is_err());
+        let _ = std::fs::remove_file(bad);
     }
 
     #[test]

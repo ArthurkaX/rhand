@@ -1,23 +1,56 @@
-//! The scrolling feed: conversation items rendered to styled lines at a width.
+//! The scrolling feed: a turn is a thread (`├─` branches, `╰─` receipt), your
+//! message a band, tool calls a summary. Rendering only; the TUI owns keys.
 
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::Duration;
+
 use ratatui::style::Style;
 
 use crate::events::ToolResult;
 use crate::ui::line::{self, LogLine, Span};
 use crate::ui::markdown;
+use crate::ui::theme;
+
+const FAILED_SHOWN: usize = 3;
+const FAILED_LINES: usize = 8;
+const TAIL_LINES: usize = 3;
+const EXPANDED_LINES: usize = 500;
+const USER_LINES: usize = 12;
+
+pub struct Call {
+    pub n: u32,
+    pub command: String,
+    pub detach: bool,
+    pub result: Option<ToolResult>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum NoticeKind {
+    Note,
+    Warn,
+}
+
+pub enum Receipt {
+    Success,
+    Interrupted,
+    Error(String),
+}
 
 pub enum Item {
+    /// What you sent: a band across the screen.
     User(String),
+    /// A slash command as it was typed, outside any turn.
+    Command(String),
     Assistant { text: String, done: bool },
+    /// A reasoning step's title, as `◇` in the thread.
     Thinking(String),
-    Tool { n: u32, command: String, detach: bool, started: Instant, result: Option<ToolResult> },
+    ToolRun(Vec<Call>),
     Detached { n: u32, job: u32, pid: u32, log: PathBuf },
     Prune { n: u32, report: String },
-    Notice(String),
-    Error(String),
-    /// A command's answer (`/help`), rendered as Markdown.
+    Notice { text: String, kind: NoticeKind },
+    /// The turn's last branch: how it ended.
+    Receipt { receipt: Receipt, elapsed: Duration },
+    /// A command's answer, rendered as Markdown outside a turn.
     Local(String),
 }
 
@@ -25,6 +58,8 @@ pub enum Item {
 pub struct Feed {
     items: Vec<Item>,
     cache: Option<(usize, Vec<LogLine>)>,
+    /// Ctrl-O: every command and its whole output.
+    expanded: bool,
 }
 
 impl Feed {
@@ -36,6 +71,12 @@ impl Feed {
     pub fn clear(&mut self) {
         self.items.clear();
         self.cache = None;
+    }
+
+    pub fn toggle_expanded(&mut self) -> bool {
+        self.expanded = !self.expanded;
+        self.cache = None;
+        self.expanded
     }
 
     pub fn append_text(&mut self, text: &str) {
@@ -53,14 +94,27 @@ impl Feed {
         }
     }
 
-    /// Attaches an outcome to its running tool; false when there was no such call.
+    pub fn thinking(&mut self, title: String) {
+        self.push(Item::Thinking(title));
+    }
+
+    pub fn start_tool(&mut self, n: u32, command: String, detach: bool) {
+        let call = Call { n, command, detach, result: None };
+        if let Some(Item::ToolRun(calls)) = self.items.last_mut() {
+            calls.push(call);
+        } else {
+            self.items.push(Item::ToolRun(vec![call]));
+        }
+        self.cache = None;
+    }
+
+    /// Attaches an outcome to its running call; false when there was no such call.
     pub fn finish_tool(&mut self, n: u32, result: ToolResult) -> bool {
         for item in self.items.iter_mut().rev() {
-            if let Item::Tool { n: id, result: slot, .. } = item
-                && *id == n
-                && slot.is_none()
+            if let Item::ToolRun(calls) = item
+                && let Some(call) = calls.iter_mut().find(|c| c.n == n && c.result.is_none())
             {
-                *slot = Some(result);
+                call.result = Some(result);
                 self.cache = None;
                 return true;
             }
@@ -70,10 +124,9 @@ impl Feed {
 
     /// The lines for `width`, rebuilt when the feed or the width changed.
     pub fn lines(&mut self, width: usize) -> &[LogLine] {
-        let running = self
-            .items
-            .iter()
-            .any(|i| matches!(i, Item::Tool { result: None, .. }));
+        let running = self.items.iter().any(|i| {
+            matches!(i, Item::ToolRun(calls) if calls.iter().any(|c| c.result.is_none()))
+        });
         let stale = running
             || match &self.cache {
                 Some((cached, _)) => *cached != width,
@@ -86,178 +139,522 @@ impl Feed {
     }
 
     fn rebuild(&mut self, width: usize) {
-        let width = width.max(16);
+        let width = width.max(20);
         let mut lines = Vec::new();
+        let mut in_turn = false;
+        let mut printed = false;
+        let mut previous: Option<&Item> = None;
         for item in &self.items {
-            let rendered = render(item, width);
-            if rendered.is_empty() {
-                continue;
+            match item {
+                Item::User(text) => {
+                    if !lines.is_empty() {
+                        lines.push(LogLine::default());
+                    }
+                    user_band(&mut lines, text, width);
+                    in_turn = true;
+                    printed = true;
+                }
+                Item::Receipt { receipt, elapsed } => {
+                    if in_turn && printed {
+                        lines.push(pipe_line());
+                    }
+                    lines.push(receipt_line(receipt, *elapsed));
+                    in_turn = false;
+                    printed = false;
+                }
+                branch => {
+                    if in_turn {
+                        if printed {
+                            lines.push(pipe_line());
+                        }
+                        branch_lines(&mut lines, branch, width, self.expanded);
+                    } else {
+                        let follows_command = matches!(
+                            (previous, branch),
+                            (Some(Item::Command(_)), Item::Local(_))
+                        );
+                        if !lines.is_empty() && !follows_command {
+                            lines.push(LogLine::default());
+                        }
+                        outside_lines(&mut lines, branch, width, self.expanded);
+                    }
+                    printed = true;
+                }
             }
-            if !lines.is_empty() {
-                lines.push(LogLine::default());
-            }
-            lines.extend(rendered);
+            previous = Some(item);
         }
         self.cache = Some((width, lines));
     }
 }
 
-fn render(item: &Item, width: usize) -> Vec<LogLine> {
-    match item {
-        Item::User(text) => line::wrap(
-            &[Span::new(text.clone(), line::bold())],
-            width,
-            &[Span::new("› ", line::accent())],
-            &[Span::new("  ", Style::default())],
-        ),
-        Item::Assistant { text, .. } | Item::Local(text) => markdown::render(text, width),
-        Item::Thinking(text) => {
-            let mut lines = line::wrap(
-                &[Span::new(text.clone(), line::italic_dim())],
-                width,
-                &[Span::new("✻ ", line::dim())],
-                &[Span::new("  ", Style::default())],
-            );
-            if lines.len() > 6 {
-                lines.truncate(6);
-                lines.push(LogLine::new("  …", line::dim()));
+fn pipe_line() -> LogLine {
+    LogLine::new(" │", line::rule())
+}
+
+/// A run of styled pieces on one line, for the tool summary.
+fn pieces(parts: &[(&str, Style)]) -> LogLine {
+    let mut line = LogLine::default();
+    for (text, style) in parts {
+        line.push((*text).to_string(), *style);
+    }
+    line
+}
+
+fn user_band(lines: &mut Vec<LogLine>, text: &str, width: usize) {
+    let band = theme::current().band;
+    let mark = line::accent().bg(band);
+    let body = line::bold().bg(band);
+    let rest = line::band();
+    let mut source: Vec<String> = text.lines().map(str::to_string).collect();
+    if source.is_empty() {
+        source.push(String::new());
+    }
+    if source.len() > USER_LINES {
+        let more = source.len() - 9;
+        let mut shown: Vec<String> = source.iter().take(6).cloned().collect();
+        shown.push(format!("… {more} more lines"));
+        shown.extend(source.iter().skip(source.len() - 3).cloned());
+        source = shown;
+    }
+    for (i, row) in source.iter().enumerate() {
+        let (first, rest_mark) = if i == 0 {
+            (vec![Span::new(" › ", mark)], vec![Span::new("   ", rest)])
+        } else {
+            (vec![Span::new("   ", rest)], vec![Span::new("   ", rest)])
+        };
+        let mut wrapped = line::wrap(&[Span::new(row.clone(), body)], width, &first, &rest_mark);
+        if wrapped.is_empty() {
+            wrapped.push(LogLine::default());
+        }
+        for mut line in wrapped {
+            let used = line.width();
+            if used < width {
+                line.push(" ".repeat(width - used), rest);
             }
-            lines
+            lines.push(line);
         }
-        Item::Tool { command, detach, started, result, .. } => {
-            tool(*started, command, *detach, result.as_ref(), width)
-        }
-        Item::Detached { n, job, pid, log } => {
-            let mut lines = Vec::new();
-            let mut head = LogLine::default();
-            head.push("╭ ", line::dim());
-            head.push("$ ", line::accent_plain());
-            head.push(format!("job {job}"), Style::default());
-            head.push(format!("  detached from #{n}"), line::dim());
-            lines.push(head);
-            lines.push(LogLine::new(format!("│ pid {pid}"), line::dim()));
-            lines.push(LogLine::new(format!("│ log {}", log.display()), line::dim()));
-            lines
-        }
-        Item::Prune { n, report } => line::wrap(
-            &[Span::new(report.clone(), line::dim())],
-            width,
-            &[
-                Span::new("◇ ", line::accent_plain()),
-                Span::new(format!("#{n} prune: "), line::dim()),
-            ],
-            &[Span::new("  ", Style::default())],
-        ),
-        Item::Notice(text) => wrap_prefixed("· ", line::dim(), text, line::dim(), width),
-        Item::Error(text) => wrap_prefixed("✖ ", line::error(), text, line::error(), width),
     }
 }
 
-fn tool(started: Instant, command: &str, detach: bool, result: Option<&ToolResult>, width: usize) -> Vec<LogLine> {
-    let (status, status_style) = match result {
-        None => (format!("running {:.0}s", started.elapsed().as_secs_f64()), line::warn()),
-        Some(r) => match (&r.error, r.cancelled, r.timed_out, r.exit) {
-            (Some(_), _, _, _) => ("failed".to_string(), line::error()),
-            (_, true, _, _) => ("stopped".to_string(), line::warn()),
-            (_, _, true, _) => ("timeout".to_string(), line::error()),
-            (_, _, _, Some(code)) => (
-                format!("exit={code} · {:.1}s", r.elapsed.as_secs_f64()),
-                if code == 0 { line::ok() } else { line::error() },
-            ),
-            _ => (format!("exit=? · {:.1}s", r.elapsed.as_secs_f64()), line::dim()),
-        },
+fn branch_lines(lines: &mut Vec<LogLine>, item: &Item, width: usize, expanded: bool) {
+    let content = match item {
+        Item::Assistant { text, .. } | Item::Local(text) => {
+            markdown::render(text, width.saturating_sub(4))
+        }
+        Item::Thinking(title) => {
+            let mut line = LogLine::new(" ◇ ", line::text());
+            line.push(line::cut(title, width.saturating_sub(4)), line::text());
+            lines.push(line);
+            return;
+        }
+        Item::Notice { text, kind } => {
+            let style = match kind {
+                NoticeKind::Note => line::dim(),
+                NoticeKind::Warn => line::warn(),
+            };
+            for line in line::wrap(
+                &[Span::new(text.clone(), style)],
+                width.saturating_sub(4),
+                &[],
+                &[],
+            ) {
+                let mut out = LogLine::new(" │  ", line::rule());
+                for span in line.spans {
+                    out.push(span.text, span.style);
+                }
+                lines.push(out);
+            }
+            return;
+        }
+        Item::ToolRun(calls) => {
+            tool_run(lines, calls, width, expanded);
+            return;
+        }
+        Item::Detached { n, job, pid, log } => {
+            lines.push(pieces(&[
+                (" ├─ ", line::rule()),
+                ("$ job ", line::shell()),
+                (&format!("{job}"), Style::default()),
+                (&format!("  detached from #{n}"), line::dim()),
+            ]));
+            lines.push(LogLine::new(format!(" │    pid {pid} · log {}", log.display()), line::dim()));
+            return;
+        }
+        Item::Prune { n, report } => {
+            lines.push(LogLine::new(
+                format!(" ├─ ◇ #{n} prune: {report}"),
+                line::dim(),
+            ));
+            return;
+        }
+        _ => Vec::new(),
     };
-    let prefix = "╭ ";
-    let marker = "$ ";
-    let room = width.saturating_sub(line::width(prefix) + line::width(marker) + status.len() + 2);
-    let first = command.lines().next().unwrap_or("");
-    let more = command.lines().nth(1).is_some();
-    let mut shown = cut(&line::clean(first, 0), room.max(8));
+    for (i, line) in content.into_iter().enumerate() {
+        let mut out = LogLine::new(if i == 0 { " ├─ " } else { " │  " }, line::rule());
+        for span in line.spans {
+            out.push(span.text, span.style);
+        }
+        lines.push(out);
+    }
+}
+
+fn outside_lines(lines: &mut Vec<LogLine>, item: &Item, width: usize, expanded: bool) {
+    match item {
+        Item::Command(text) => {
+            let mut line = LogLine::default();
+            line.push(" › ", line::accent());
+            line.push(text.clone(), line::text());
+            lines.push(line);
+        }
+        Item::Local(text) => {
+            for line in markdown::render(text, width.saturating_sub(3)) {
+                let mut out = LogLine::new("   ", line::rule());
+                for span in line.spans {
+                    out.push(span.text, span.style);
+                }
+                lines.push(out);
+            }
+        }
+        Item::Notice { text, kind } => {
+            let style = match kind {
+                NoticeKind::Note => line::dim(),
+                NoticeKind::Warn => line::warn(),
+            };
+            for line in line::wrap(&[Span::new(text.clone(), style)], width.saturating_sub(2), &[], &[]) {
+                let mut out = LogLine::new("  ", Style::default());
+                for span in line.spans {
+                    out.push(span.text, span.style);
+                }
+                lines.push(out);
+            }
+        }
+        Item::ToolRun(calls) => tool_run(lines, calls, width, expanded),
+        other => branch_lines(lines, other, width, expanded),
+    }
+}
+
+fn receipt_line(receipt: &Receipt, elapsed: Duration) -> LogLine {
+    let mut line = LogLine::new(" ╰─ ", line::rule());
+    match receipt {
+        Receipt::Success => {
+            line.push("✓ ", line::ok());
+            line.push(format!("Worked for {}", duration(elapsed)), line::dim());
+        }
+        Receipt::Interrupted => {
+            line.push("Interrupted", line::error());
+            line.push(" · tell the model what to do instead", line::dim());
+        }
+        Receipt::Error(text) => line.push(format!("error: {text}"), line::error()),
+    }
+    line
+}
+
+fn tool_run(lines: &mut Vec<LogLine>, calls: &[Call], width: usize, expanded: bool) {
+    let active = calls.iter().any(|c| c.result.is_none());
+    let failed: Vec<&Call> = calls
+        .iter()
+        .filter(|c| c.result.as_ref().is_some_and(|r| !ok(r)))
+        .collect();
+    let single = calls.len() == 1 && !calls[0].detach;
+
+    if single && (calls[0].result.is_some() || !active) {
+        call_header(lines, &calls[0], width);
+        if let Some(result) = &calls[0].result {
+            call_output(lines, result, width, if ok(result) { TAIL_LINES } else { FAILED_LINES }, false, !ok(result));
+        }
+        return;
+    }
+    if expanded {
+        for (i, call) in calls.iter().enumerate() {
+            if i > 0 {
+                lines.push(pipe_line());
+            }
+            call_header(lines, call, width);
+            if let Some(result) = &call.result {
+                call_output(lines, result, width, EXPANDED_LINES, true, false);
+            }
+        }
+        return;
+    }
+
+    let mut summary = LogLine::new(" ├─ ", line::rule());
+    for span in summary_text(calls, active) {
+        summary.push(span.text, span.style);
+    }
+    if !active
+        && failed.is_empty()
+        && let Some(call) = calls.first()
+        && let Some(result) = &call.result
+    {
+        let status = status_text(result);
+        let used = summary.width() + status.0.len();
+        if used + 2 < width {
+            summary.push(" ".repeat(width.min(110).saturating_sub(used + 1)), Style::default());
+            summary.push(status.0, status.1);
+        }
+    }
+    if !failed.is_empty() {
+        summary.push(format!(" · {} failed", failed.len()), line::error());
+    }
+    if calls
+        .iter()
+        .any(|c| c.result.as_ref().is_some_and(|r| r.cancelled))
+    {
+        summary.push(" · stopped", line::dim());
+    }
+    lines.push(summary);
+    for call in failed.iter().take(FAILED_SHOWN) {
+        call_failure(lines, call, width);
+    }
+    if failed.len() > FAILED_SHOWN {
+        lines.push(LogLine::new(
+            format!(" │    … and {} more failed", failed.len() - FAILED_SHOWN),
+            line::dim(),
+        ));
+    }
+}
+
+fn call_header(lines: &mut Vec<LogLine>, call: &Call, width: usize) {
+    let status = match &call.result {
+        None => ("running".to_string(), line::warn()),
+        Some(result) if call.detach => ("detached".to_string(), line::dim()),
+        Some(result) => status_text(result),
+    };
+    let first = call.command.lines().next().unwrap_or("");
+    let more = call.command.lines().nth(1).is_some();
+    let marker = if call.detach { " · detached" } else { "" };
+    let room = width
+        .min(110)
+        .saturating_sub(4 + line::width(&status.0) + marker.len() + 2);
+    let mut shown = line::cut(&line::clean(first, 0), room.max(8));
     if more {
         shown.push_str(" …");
     }
-    let mut head = LogLine::default();
-    head.push(prefix, line::dim());
-    head.push(marker, line::accent_plain());
+    let mut head = LogLine::new(" ├─ ", line::rule());
+    head.push("$ ", line::shell());
     head.push(shown, Style::default());
-    if detach {
-        head.push(" · detached", line::dim());
-    }
-    let used = head.width() + status.len();
-    if used < width {
-        head.push(" ".repeat(width - used), Style::default());
+    head.push(marker.to_string(), line::dim());
+    let edge = width.min(110);
+    let used = head.width() + status.0.len();
+    if used < edge {
+        head.push(" ".repeat(edge - used), Style::default());
     } else {
         head.push(" ", Style::default());
     }
-    head.push(status, status_style);
+    head.push(status.0, status.1);
+    lines.push(head);
+}
 
-    let mut lines = vec![head];
-    let Some(r) = result else {
-        return lines;
+fn call_failure(lines: &mut Vec<LogLine>, call: &Call, width: usize) {
+    let Some(result) = &call.result else {
+        return;
     };
-    if let Some(error) = &r.error {
-        for text in error.lines().take(3) {
-            let text = line::clean(text, 0);
+    let status = status_text(result);
+    let first = call.command.lines().next().unwrap_or("");
+    let room = width
+        .min(110)
+        .saturating_sub(8 + line::width(&status.0) + 2);
+    let mut head = LogLine::new(" │    ", line::rule());
+    head.push("$ ", line::shell());
+    head.push(line::cut(&line::clean(first, 0), room.max(8)), Style::default());
+    if call.command.lines().nth(1).is_some() {
+        head.push(" …", line::dim());
+    }
+    let used = head.width() + status.0.len();
+    if used + 2 < width.min(110) {
+        head.push(" ".repeat(width.min(110) - used - 1), Style::default());
+    }
+    head.push(status.0, status.1);
+    lines.push(head);
+    call_output(lines, result, width, FAILED_LINES, false, true);
+}
+
+fn call_output(lines: &mut Vec<LogLine>, result: &ToolResult, width: usize, keep: usize, everything: bool, deep: bool) {
+    let indent = if deep { " │      " } else { " │    " };
+    let room = if deep { 9 } else { 6 };
+    if let Some(error) = &result.error {
+        for text in error.lines().take(keep) {
             lines.push(LogLine::new(
-                format!("│ {}", cut(&text, width.saturating_sub(2))),
+                format!("{indent}{}", line::cut(&line::clean(text, 0), width.saturating_sub(room))),
                 line::error(),
             ));
         }
-        return lines;
+        return;
     }
-    let body: Vec<&str> = r.output.lines().collect();
+    let body: Vec<&str> = result.output.lines().collect();
     if body.is_empty() {
-        lines.push(LogLine::new("│ (no output)", line::dim()));
+        lines.push(LogLine::new(format!("{indent}(no output)"), line::rule()));
     } else {
-        if body.len() > 3 {
-            lines.push(LogLine::new(format!("│ … +{} lines", body.len() - 3), line::dim()));
-        }
-        for text in &body[body.len().saturating_sub(3)..] {
-            let text = line::clean(text, 0);
+        let tail = if everything { body.len() } else { keep };
+        let start = body.len().saturating_sub(tail);
+        if start > 0 {
             lines.push(LogLine::new(
-                format!("│ {}", cut(&text, width.saturating_sub(2))),
+                format!("{indent}… +{start} earlier lines"),
+                line::rule(),
+            ));
+        }
+        for text in &body[start..] {
+            lines.push(LogLine::new(
+                format!("{indent}{}", line::cut(&line::clean(text, 0), width.saturating_sub(room))),
                 line::dim(),
             ));
         }
     }
-    if let Some(path) = &r.full {
-        lines.push(LogLine::new(format!("│ full: {}", path.display()), line::dim()));
+    if let Some(path) = &result.full {
+        lines.push(LogLine::new(format!("{indent}full: {}", path.display()), line::rule()));
     }
-    if let Some(report) = &r.forget {
+    if let Some(report) = &result.forget {
         lines.push(LogLine::new(
-            format!("│ ⚑ {}", cut(&line::clean(report, 0), width.saturating_sub(4))),
+            format!("{indent}⚑ {}", line::cut(&line::clean(report, 0), width.saturating_sub(room + 2))),
             line::dim(),
         ));
     }
-    lines
 }
 
-fn wrap_prefixed(marker: &str, marker_style: Style, text: &str, text_style: Style, width: usize) -> Vec<LogLine> {
-    line::wrap(
-        &[Span::new(text.to_string(), text_style)],
-        width,
-        &[Span::new(marker.to_string(), marker_style)],
-        &[Span::new(" ".repeat(line::width(marker)), Style::default())],
-    )
+fn ok(result: &ToolResult) -> bool {
+    result.error.is_none() && !result.timed_out && !result.cancelled && result.exit.unwrap_or(0) == 0
 }
 
-fn cut(text: &str, width: usize) -> String {
-    let text = text.trim_end();
-    if line::width(text) <= width {
-        return text.to_string();
+fn status_text(result: &ToolResult) -> (String, Style) {
+    let time = format!("{:.1}s", result.elapsed.as_secs_f64());
+    if let Some(_error) = &result.error {
+        return ("failed".to_string(), line::error());
     }
-    let mut out = String::new();
-    let mut used = 0;
-    for ch in text.chars() {
-        let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
-        if used + w > width.saturating_sub(1) {
-            break;
+    if result.cancelled {
+        return (format!("{time} · stopped"), line::warn());
+    }
+    if result.timed_out {
+        return (format!("{time} · timeout"), line::error());
+    }
+    match result.exit {
+        Some(0) => (time, line::dim()),
+        Some(code) => (format!("{time} · exit {code}"), line::error()),
+        None => (format!("{time} · exit ?"), line::dim()),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Search,
+    Read,
+    List,
+    Run,
+}
+
+const KINDS: [Kind; 4] = [Kind::Search, Kind::Read, Kind::List, Kind::Run];
+
+fn command_kind(command: &str) -> Kind {
+    if writes(command) {
+        return Kind::Run;
+    }
+    for segment in command.trim().split([';', '|', '\n', '&']) {
+        let segment = segment.trim();
+        if segment.is_empty() {
+            continue;
         }
-        used += w;
-        out.push(ch);
+        let mut words = segment.split_whitespace();
+        let Some(first) = words.next() else {
+            continue;
+        };
+        if matches!(first, "cd" | "export" | "set" | "source" | "." | "pushd" | "popd") {
+            continue;
+        }
+        if first == "git" && words.next() == Some("grep") {
+            return Kind::Search;
+        }
+        return match first {
+            "grep" | "rg" | "ag" | "ack" | "find" | "fd" => Kind::Search,
+            "cat" | "head" | "tail" | "less" | "more" | "nl" | "wc" | "bat" => Kind::Read,
+            "ls" | "tree" | "du" | "exa" | "eza" => Kind::List,
+            _ => Kind::Run,
+        };
     }
-    out.push('…');
-    out
+    Kind::Run
+}
+
+/// A command that writes a file is `run`, not a read: `>`, `>>`, `tee`, `sed -i`.
+fn writes(command: &str) -> bool {
+    let words: Vec<&str> = command.split_whitespace().collect();
+    if words.contains(&"tee") {
+        return true;
+    }
+    if words.windows(2).any(|w| w[0] == "sed" && w[1].starts_with("-i")) {
+        return true;
+    }
+    let bytes = command.as_bytes();
+    for (i, b) in bytes.iter().enumerate() {
+        if *b != b'>' {
+            continue;
+        }
+        if i > 0 && (bytes[i - 1].is_ascii_digit() || bytes[i - 1] == b'&') {
+            continue;
+        }
+        let after = &command[i + 1..];
+        let target = after.trim_start_matches('>').trim_start();
+        if target.starts_with('&') || target.starts_with("/dev/null") || target.is_empty() {
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
+fn summary_text(calls: &[Call], active: bool) -> Vec<Span> {
+    let mut counts: Vec<(Kind, usize)> = Vec::new();
+    for call in calls {
+        let kind = command_kind(&call.command);
+        match counts.iter_mut().find(|(k, _)| *k == kind) {
+            Some((_, n)) => *n += 1,
+            None => counts.push((kind, 1)),
+        }
+    }
+    let present: Vec<(Kind, usize)> = KINDS
+        .iter()
+        .filter_map(|k| counts.iter().find(|(kind, _)| kind == k).copied())
+        .collect();
+    let mut spans = Vec::new();
+    for (i, (kind, n)) in present.iter().enumerate() {
+        let (doing, did, one) = match kind {
+            Kind::Search => ("Searching for", "Searched for", "pattern"),
+            Kind::Read => ("Reading", "Read", "file"),
+            Kind::List => ("Listing", "Listed", "directory"),
+            Kind::Run => ("Running", "Ran", "shell command"),
+        };
+        let verb = if active { doing } else { did };
+        let verb = if i == 0 {
+            verb.to_string()
+        } else {
+            let mut chars = verb.chars();
+            chars
+                .next()
+                .map(|c| c.to_lowercase().collect::<String>() + chars.as_str())
+                .unwrap_or_default()
+        };
+        spans.push(Span::new(format!("{verb} "), line::dim()));
+        spans.push(Span::new(n.to_string(), line::bold()));
+        spans.push(Span::new(
+            format!(" {}{}", one, if *n == 1 { "" } else { "s" }),
+            line::dim(),
+        ));
+        if i + 1 < present.len() {
+            spans.push(Span::new(", ", line::dim()));
+        }
+    }
+    if active {
+        spans.push(Span::new("…", line::dim()));
+    }
+    spans
+}
+
+fn duration(d: Duration) -> String {
+    let s = d.as_secs();
+    if s < 60 {
+        format!("{s}s")
+    } else if s < 3600 {
+        format!("{}m {:02}s", s / 60, s % 60)
+    } else {
+        format!("{}h {:02}m", s / 3600, (s % 3600) / 60)
+    }
 }
 
 #[cfg(test)]
@@ -280,81 +677,100 @@ mod tests {
         }
     }
 
+    fn call(n: u32, command: &str) -> Call {
+        Call { n, command: command.into(), detach: false, result: None }
+    }
+
     fn plain(feed: &mut Feed, width: usize) -> Vec<String> {
         feed.lines(width).iter().map(LogLine::plain).collect()
     }
 
     #[test]
-    fn renders_a_user_turn_with_a_gutter() {
+    fn a_turn_opens_with_a_band_and_closes_with_a_receipt() {
         let mut feed = Feed::default();
         feed.push(Item::User("hello there".into()));
-        assert_eq!(plain(&mut feed, 40), ["› hello there"]);
-    }
-
-    #[test]
-    fn tool_lines_show_the_command_status_and_the_tail() {
-        let mut feed = Feed::default();
-        feed.push(Item::Tool { n: 1, command: "seq 1 10".into(), detach: false, started: Instant::now(), result: None });
-        feed.finish_tool(1, result("1\n2\n3\n4\n5\n", Some(0)));
-        let lines = plain(&mut feed, 60);
-        assert!(lines[0].starts_with("╭ $ seq 1 10"), "{lines:?}");
-        assert!(lines[0].trim_end().ends_with("exit=0 · 1.2s"), "{lines:?}");
-        assert!(lines.iter().any(|l| l == "│ … +2 lines"), "{lines:?}");
-        assert!(lines.iter().any(|l| l == "│ 5"), "{lines:?}");
-    }
-
-    #[test]
-    fn tabs_in_tool_output_are_expanded() {
-        let mut feed = Feed::default();
-        feed.push(Item::Tool {
-            n: 1,
-            command: "find -printf '%s\\t%p'".into(),
-            detach: false,
-            started: Instant::now(),
-            result: None,
-        });
-        feed.finish_tool(1, result("1422818\t/etc/passwd\n17\t/etc/shadow\n", Some(0)));
-        let lines = plain(&mut feed, 60);
-        assert!(lines.iter().any(|l| l == "│ 1422818 /etc/passwd"), "{lines:?}");
-        assert!(lines.iter().any(|l| l == "│ 17      /etc/shadow"), "{lines:?}");
-    }
-
-    #[test]
-    fn failed_tool_keeps_its_reason() {
-        let mut feed = Feed::default();
-        feed.push(Item::Tool { n: 1, command: "nope".into(), detach: false, started: Instant::now(), result: None });
-        let mut r = result("", None);
-        r.error = Some("failed to run: no pty".into());
-        feed.finish_tool(1, r);
-        let lines = plain(&mut feed, 60);
-        assert!(lines[0].contains("failed"), "{lines:?}");
-        assert!(lines.iter().any(|l| l.contains("failed to run: no pty")), "{lines:?}");
-    }
-
-    #[test]
-    fn assistant_text_is_rendered_as_markdown() {
-        let mut feed = Feed::default();
-        feed.push(Item::Assistant { text: "# Done\n\n- one\n- two".into(), done: true });
+        feed.push(Item::Assistant { text: "hi".into(), done: true });
+        feed.push(Item::Receipt { receipt: Receipt::Success, elapsed: Duration::from_millis(1200) });
         let lines = plain(&mut feed, 40);
-        assert_eq!(lines[0], "Done");
-        assert!(lines.iter().any(|l| l == "• one"), "{lines:?}");
+        assert!(lines[0].starts_with(" › hello there"), "{lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with(" ├─ hi")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with(" ╰─ ✓ Worked for 1s")), "{lines:?}");
     }
 
     #[test]
-    fn streaming_appends_to_one_assistant_item() {
-        let mut feed = Feed::default();
-        feed.append_text("hel");
-        feed.append_text("lo");
-        feed.end_text();
-        feed.append_text("! next");
-        assert_eq!(plain(&mut feed, 40), ["hello", "", "! next"]);
-    }
-
-    #[test]
-    fn items_are_separated_by_a_blank_line() {
+    fn the_user_band_fills_the_width_with_a_background() {
         let mut feed = Feed::default();
         feed.push(Item::User("hi".into()));
-        feed.push(Item::Notice("note".into()));
-        assert_eq!(plain(&mut feed, 40), ["› hi", "", "· note"]);
+        let lines = feed.lines(30);
+        let line = &lines[0];
+        assert_eq!(line.width(), 30);
+        assert!(line.spans.iter().all(|s| s.style.bg.is_some()), "{line:?}");
+    }
+
+    #[test]
+    fn long_user_messages_are_collapsed() {
+        let mut feed = Feed::default();
+        let text = (1..=20).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
+        feed.push(Item::User(text));
+        let lines = plain(&mut feed, 60);
+        assert!(lines.iter().any(|l| l.contains("… 11 more lines")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("line 18")), "{lines:?}");
+        assert!(!lines.iter().any(|l| l.contains("line 10")), "{lines:?}");
+    }
+
+    #[test]
+    fn failures_are_expanded_under_the_summary() {
+        let mut feed = Feed::default();
+        feed.push(Item::User("go".into()));
+        feed.start_tool(1, "cargo test".into(), false);
+        feed.start_tool(2, "cargo clippy".into(), false);
+        let mut failed = result("error[E0308]\nboom", Some(1));
+        failed.n = 2;
+        feed.finish_tool(1, result("ok", Some(0)));
+        feed.finish_tool(2, failed);
+        let lines = plain(&mut feed, 80);
+        assert!(lines.iter().any(|l| l.contains("Ran 2 shell commands")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("1 failed")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("$ cargo clippy") && l.contains("2s · exit 1")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("boom")), "{lines:?}");
+    }
+
+    #[test]
+    fn kinds_and_summaries() {
+        assert_eq!(command_kind("rg -n foo"), Kind::Search);
+        assert_eq!(command_kind("cat a b"), Kind::Read);
+        assert_eq!(command_kind("ls -la"), Kind::List);
+        assert_eq!(command_kind("cargo test"), Kind::Run);
+        assert_eq!(command_kind("cd src && grep x *"), Kind::Search);
+        assert_eq!(command_kind("echo hi > out.txt"), Kind::Run);
+        let calls = vec![call(1, "cat a"), call(2, "rg x"), call(3, "ls")];
+        let text: String = summary_text(&calls, false).iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(text, "Searched for 1 pattern, read 1 file, listed 1 directory");
+        let text: String = summary_text(&calls, true).iter().map(|s| s.text.as_str()).collect();
+        assert!(text.ends_with('…'), "{text}");
+    }
+
+    #[test]
+    fn commands_and_notices_stay_outside_the_thread() {
+        let mut feed = Feed::default();
+        feed.push(Item::Command("/help".into()));
+        feed.push(Item::Local("- a".into()));
+        feed.push(Item::Notice { text: "note".into(), kind: NoticeKind::Note });
+        let lines = plain(&mut feed, 40);
+        assert_eq!(lines[0], " › /help");
+        assert!(lines.iter().any(|l| l.trim_start().contains("a")), "{lines:?}");
+        assert!(lines.iter().any(|l| l == "  note"), "{lines:?}");
+    }
+
+    #[test]
+    fn a_single_tool_call_keeps_its_command_and_time() {
+        let mut feed = Feed::default();
+        feed.push(Item::User("go".into()));
+        feed.start_tool(1, "seq 1 10".into(), false);
+        feed.finish_tool(1, result("1\n2\n3\n4\n5\n", Some(0)));
+        let lines = plain(&mut feed, 60);
+        let header = lines.iter().find(|l| l.contains("$ seq 1 10")).unwrap();
+        assert!(header.ends_with("1.2s"), "{header}");
+        assert!(lines.iter().any(|l| l.contains("│    … +2 earlier lines")), "{lines:?}");
     }
 }

@@ -513,6 +513,7 @@ mod tests {
     #[tokio::test]
     async fn lists_models_from_the_service() {
         let (base, server) = one_http_response("200 OK", r#"{"object":"list","data":[{"id":"gpt-a"},{"id":"gpt-b"}]}"#);
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let models = list_models(&client, &base, "sk-test").await.unwrap();
@@ -525,6 +526,7 @@ mod tests {
     #[tokio::test]
     async fn reports_http_errors_from_models() {
         let (base, server) = one_http_response("401 Unauthorized", r#"{"error":{"message":"bad key"}}"#);
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let err = list_models(&client, &base, "wrong").await.unwrap_err().to_string();

@@ -1,7 +1,9 @@
 //! Styled lines of the feed: the one type the Markdown renderer and the feed
 //! produce, plus the wrapper they share. Everything here is pure logic.
 
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
+
+use crate::ui::theme;
 use unicode_width::UnicodeWidthChar;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -123,40 +125,54 @@ pub fn clean(text: &str, start: usize) -> String {
 }
 
 pub fn accent() -> Style {
-    Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD)
+    Style::new().fg(theme::current().accent).add_modifier(Modifier::BOLD)
 }
 
 pub fn accent_plain() -> Style {
-    Style::new().fg(Color::Cyan)
+    Style::new().fg(theme::current().accent)
+}
+
+pub fn text() -> Style {
+    Style::new().fg(theme::current().text)
 }
 
 pub fn bold() -> Style {
-    Style::new().add_modifier(Modifier::BOLD)
+    Style::new().fg(theme::current().text).add_modifier(Modifier::BOLD)
 }
 
 pub fn dim() -> Style {
-    Style::new().fg(Color::DarkGray)
+    Style::new().fg(theme::current().dim)
 }
 
-pub fn italic_dim() -> Style {
-    Style::new().fg(Color::DarkGray).add_modifier(Modifier::ITALIC)
+pub fn rule() -> Style {
+    Style::new().fg(theme::current().rule)
 }
 
 pub fn error() -> Style {
-    Style::new().fg(Color::Red)
+    Style::new().fg(theme::current().err)
 }
 
 pub fn ok() -> Style {
-    Style::new().fg(Color::Green)
+    Style::new().fg(theme::current().ok)
 }
 
 pub fn warn() -> Style {
-    Style::new().fg(Color::Yellow)
+    Style::new().fg(theme::current().warn)
+}
+
+pub fn shell() -> Style {
+    Style::new().fg(theme::current().shell)
 }
 
 pub fn code() -> Style {
-    Style::new().fg(Color::Cyan)
+    Style::new().fg(theme::current().code)
 }
+
+/// The user's band: the background colour alone, text on top of it.
+pub fn band() -> Style {
+    Style::new().bg(theme::current().band)
+}
+
 
 /// Wraps styled spans to `width` cells, putting `first` on the first line and
 /// `rest` on every continuation line. Words longer than the available space are

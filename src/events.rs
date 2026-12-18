@@ -62,6 +62,10 @@ pub enum Event {
     Detached { n: u32, job: u32, pid: u32, log: PathBuf },
     /// A prune-only call: nothing ran.
     Prune { n: u32, report: String },
+    /// Fallback compaction is starting.
+    Compacting { estimated: u64, limit: u64, percent: u8, window: u64 },
+    /// It finished: the old context became a summary.
+    Compacted { before: u64, after: u64, summary_chars: usize },
     Meter(Meter),
     /// Anything worth a line of its own: retries, compaction, job exits.
     Notice(String),
@@ -136,6 +140,12 @@ impl Sink for Headless {
                 eprintln!("#{n} detached job {job} pid {pid} log {}", log.display());
             }
             Event::Prune { n, report } => eprintln!("#{n} prune: {report}"),
+            Event::Compacting { estimated, limit, percent, window } => eprintln!(
+                "[rh] compaction: estimated context {estimated} > {limit} ({percent}% of {window})"
+            ),
+            Event::Compacted { before, after, summary_chars } => eprintln!(
+                "[rh] compaction done: {summary_chars} chars of summary, history reset to task + summary ({before} → ~{after} tokens)"
+            ),
             Event::Meter(m) => eprintln!("{}", m.line()),
             Event::Notice(text) => {
                 if self.streaming {

@@ -147,7 +147,7 @@ async fn real_main() -> Result<()> {
     }
 
     let cwd = std::env::current_dir().context("current directory")?;
-    let info = (cfg.model.clone(), cfg.effort.clone(), cfg.context_window);
+    let info = (cfg.model.clone(), cfg.effort.clone(), cfg.context_window, cfg.theme.clone());
     let client = reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(30))
         .build()
@@ -195,7 +195,8 @@ async fn real_main() -> Result<()> {
         agent::Agent::new(cfg, client, session, cwd, sink)?
     };
     if interactive {
-        let (model, effort, window) = info;
+        let (model, effort, window, theme) = info;
+        ui::theme::install(ui::theme::detect(theme.as_deref()));
         return ui::tui::run(
             agent,
             events.expect("the channel of the interactive run"),

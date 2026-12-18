@@ -516,11 +516,12 @@ impl Agent {
         if estimated <= limit {
             return Ok(());
         }
-        self.sink.emit(Event::Notice(format!(
-            "compaction: estimated context {estimated} > {limit} ({:.0}% of {})",
-            self.cfg.compact_at * 100.0,
-            self.cfg.context_window
-        )));
+        self.sink.emit(Event::Compacting {
+            estimated,
+            limit,
+            percent: (self.cfg.compact_at * 100.0).round() as u8,
+            window: self.cfg.context_window,
+        });
 
         let mut retried = false;
         loop {
@@ -548,11 +549,13 @@ impl Agent {
                     ];
                     self.last_context = 0;
                     self.measured_at = 0;
+                    let after: u64 = self.history.iter().map(est_msg_tokens).sum();
                     self.persist();
-                    self.sink.emit(Event::Notice(format!(
-                        "compaction done: {} chars of summary, history reset to task + summary",
-                        summary.len()
-                    )));
+                    self.sink.emit(Event::Compacted {
+                        before: estimated,
+                        after,
+                        summary_chars: summary.len(),
+                    });
                     return Ok(());
                 }
                 Err(e) if !retried && is_length_error(&e) => {

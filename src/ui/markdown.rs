@@ -248,7 +248,7 @@ impl Renderer {
         if text.is_empty() {
             return;
         }
-        let mut style = Style::default();
+        let mut style = line::text();
         if self.fmt.strong {
             style = style.add_modifier(Modifier::BOLD);
         }
@@ -447,12 +447,124 @@ fn fit(cell: &LogLine, width: usize) -> LogLine {
     out
 }
 
+/// A reasoning step's title: the bold lead (`**Clarifying the task**`) or,
+/// failing that, its first line. Past tense once the step is done.
+pub fn thinking_title(text: &str) -> Option<String> {
+    let trimmed = text.trim_start();
+    if let Some(rest) = trimmed.strip_prefix("**")
+        && let Some(end) = rest.find("**")
+    {
+        let title = clean_title(&rest[..end], 100);
+        if !title.is_empty() {
+            return Some(past_tense(&title));
+        }
+    }
+    let first = text.lines().map(str::trim).find(|line| !line.is_empty())?;
+    let title = clean_title(first, 100);
+    (!title.is_empty()).then(|| past_tense(&title))
+}
+
+fn clean_title(text: &str, limit: usize) -> String {
+    let plain: String = text
+        .chars()
+        .filter(|c| !matches!(c, '*' | '#' | '`' | '_'))
+        .collect();
+    let words = plain.split_whitespace().collect::<Vec<_>>().join(" ");
+    if words.chars().count() > limit {
+        let mut cut: String = words.chars().take(limit).collect();
+        cut.push('…');
+        cut
+    } else {
+        words
+    }
+}
+
+const NOT_VERBS: [&str; 12] = [
+    "anything", "billing", "ceiling", "evening", "everything", "morning", "nothing", "pricing",
+    "something", "spring", "string", "things",
+];
+
+/// "Clarifying the task" -> "Clarified the task": only a leading -ing word
+/// changes (and one joined by "and" or "or"); anything else stays as it is.
+pub fn past_tense(title: &str) -> String {
+    let mut words: Vec<String> = title.split(' ').map(str::to_string).collect();
+    let Some(first) = words.first().and_then(|w| past(w)) else {
+        return title.to_string();
+    };
+    words[0] = first;
+    let mut i = 1;
+    while i + 1 < words.len() {
+        if (words[i] == "and" || words[i] == "or")
+            && let Some(done) = past(&words[i + 1])
+        {
+            words[i + 1] = done;
+        }
+        i += 1;
+    }
+    words.join(" ")
+}
+
+fn past(word: &str) -> Option<String> {
+    let low = word.to_lowercase();
+    if !low.ends_with("ing") || low.len() < 5 || !low.chars().all(char::is_alphabetic) {
+        return None;
+    }
+    if NOT_VERBS.contains(&low.as_str()) {
+        return None;
+    }
+    let irregular = [
+        ("being", "was"), ("beginning", "began"), ("breaking", "broke"), ("bringing", "brought"),
+        ("building", "built"), ("buying", "bought"), ("catching", "caught"), ("choosing", "chose"),
+        ("coming", "came"), ("cutting", "cut"), ("dealing", "dealt"), ("digging", "dug"),
+        ("doing", "did"), ("drawing", "drew"), ("feeling", "felt"), ("finding", "found"),
+        ("getting", "got"), ("giving", "gave"), ("going", "went"), ("having", "had"),
+        ("hitting", "hit"), ("holding", "held"), ("keeping", "kept"), ("knowing", "knew"),
+        ("laying", "laid"), ("leading", "led"), ("leaving", "left"), ("letting", "let"),
+        ("losing", "lost"), ("making", "made"), ("meaning", "meant"), ("meeting", "met"),
+        ("paying", "paid"), ("putting", "put"), ("reading", "read"), ("running", "ran"),
+        ("saying", "said"), ("seeing", "saw"), ("seeking", "sought"), ("selling", "sold"),
+        ("sending", "sent"), ("setting", "set"), ("shooting", "shot"), ("showing", "showed"),
+        ("sitting", "sat"), ("speaking", "spoke"), ("spending", "spent"), ("splitting", "split"),
+        ("standing", "stood"), ("sticking", "stuck"), ("taking", "took"), ("teaching", "taught"),
+        ("telling", "told"), ("thinking", "thought"), ("understanding", "understood"),
+        ("winning", "won"), ("writing", "wrote"),
+    ];
+    let done = if let Some((_, done)) = irregular.iter().find(|(ing, _)| *ing == low) {
+        (*done).to_string()
+    } else {
+        let stem = &low[..low.len() - 3];
+        if stem.ends_with('y') && !stem[stem.len() - 2..].starts_with(['a', 'e', 'i', 'o', 'u']) {
+            format!("{}ied", &stem[..stem.len() - 1])
+        } else if stem.ends_with('e') {
+            format!("{stem}d")
+        } else {
+            format!("{stem}ed")
+        }
+    };
+    let mut chars = done.chars();
+    let mut out = chars.next().map(|c| c.to_string()).unwrap_or_default();
+    if word.chars().next().is_some_and(char::is_uppercase) {
+        out = out.to_uppercase();
+    }
+    out.push_str(chars.as_str());
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn plain(lines: &[LogLine]) -> Vec<String> {
         lines.iter().map(LogLine::plain).collect()
+    }
+
+    #[test]
+    fn thinking_titles_are_past_tense() {
+        assert_eq!(thinking_title("**Clarifying the task**\n\nThe request is vague.").as_deref(), Some("Clarified the task"));
+        assert_eq!(thinking_title("**Running the tests**").as_deref(), Some("Ran the tests"));
+        assert_eq!(thinking_title("Checking and fixing").as_deref(), Some("Checked and fixed"));
+        assert_eq!(thinking_title("\n\n  ").as_deref(), None);
+        assert_eq!(thinking_title("Reading the file").as_deref(), Some("Read the file"));
     }
 
     #[test]

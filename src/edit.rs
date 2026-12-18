@@ -93,8 +93,10 @@ fn create(full: &Path, path: &str, new: &str) -> Result<Outcome> {
 }
 
 fn replace(full: &Path, path: &str, old: &str, new: &str) -> Result<Outcome> {
-    let bytes = fs::read(full).with_context(|| format!("reading {path}"))?;
-    let permissions = fs::metadata(full)
+    // Follow a symlink so the edit changes its target and not the link itself.
+    let full = fs::canonicalize(full).with_context(|| format!("resolving {path}"))?;
+    let bytes = fs::read(&full).with_context(|| format!("reading {path}"))?;
+    let permissions = fs::metadata(&full)
         .with_context(|| format!("reading metadata of {path}"))?
         .permissions();
     let text = String::from_utf8(bytes).map_err(|_| anyhow!("{path} is not valid UTF-8"))?;
@@ -109,7 +111,7 @@ fn replace(full: &Path, path: &str, old: &str, new: &str) -> Result<Outcome> {
     let prefix = &text[..pos];
     let suffix = &text[pos + old.len()..];
     let after = format!("{prefix}{new}{suffix}");
-    write_atomic(full, after.as_bytes(), Some(permissions))?;
+    write_atomic(&full, after.as_bytes(), Some(permissions))?;
 
     let start = prefix.bytes().filter(|b| *b == b'\n').count() + 1;
     let new_lines = new.lines().count();
@@ -303,6 +305,27 @@ mod tests {
         let mode = fs::metadata(&file).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o751);
         assert_eq!(fs::read_to_string(&file).unwrap(), "echo new\n");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn editing_through_a_symlink_changes_the_target() {
+        use std::os::unix::fs::symlink;
+        let dir = temp_dir("symlink");
+        let real = dir.join("real.txt");
+        fs::write(&real, "old\n").unwrap();
+        let link = dir.join("link");
+        symlink("real.txt", &link).unwrap();
+        let out = apply(&dir, "link", "old", "new").unwrap();
+        assert_eq!(out.content, "edited link: lines 1-1\n1: new");
+        assert_eq!(fs::read_to_string(&real).unwrap(), "new\n");
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
         let _ = fs::remove_dir_all(dir);
     }
 

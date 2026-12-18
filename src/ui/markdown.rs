@@ -1,7 +1,7 @@
 //! Markdown for the feed: headings, lists, quotes, rules, inline styles and
 //! fenced code, rendered to styled lines without syntax highlighting.
 
-use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use ratatui::style::{Modifier, Style};
 
 use crate::ui::line::{self, LogLine, Span};
@@ -18,7 +18,7 @@ pub fn render(text: &str, width: usize) -> Vec<LogLine> {
         item: None,
         heading: None,
         code: None,
-        table: false,
+        table: None,
     };
     let mut options = Options::empty();
     options.insert(Options::ENABLE_STRIKETHROUGH);
@@ -44,6 +44,16 @@ struct Item {
     rest: Vec<Span>,
 }
 
+/// Rows collected while a table is being parsed.
+#[derive(Default)]
+struct Table {
+    aligns: Vec<Alignment>,
+    rows: Vec<Vec<LogLine>>,
+    row: Vec<LogLine>,
+    /// How many of the first rows are the header.
+    head: usize,
+}
+
 struct Renderer {
     width: usize,
     out: Vec<LogLine>,
@@ -56,7 +66,7 @@ struct Renderer {
     heading: Option<HeadingLevel>,
     /// Language of the open fenced code block (empty when there is none).
     code: Option<String>,
-    table: bool,
+    table: Option<Table>,
 }
 
 impl Renderer {
@@ -146,16 +156,16 @@ impl Renderer {
             Tag::Strong => self.fmt.strong = true,
             Tag::Strikethrough => self.fmt.strike = true,
             Tag::Link { .. } => self.fmt.link = true,
-            Tag::Table(_) => {
+            Tag::Table(aligns) => {
                 self.flush_paragraph();
-                self.table = true;
+                self.table = Some(Table { aligns, ..Table::default() });
             }
             Tag::TableHead | Tag::TableRow => {
-                self.flush_paragraph();
+                if let Some(table) = &mut self.table {
+                    table.row.clear();
+                }
             }
-            Tag::TableCell if !self.inline.is_empty() => {
-                self.inline.push(Span::new("  ", line::dim()));
-            }
+            Tag::TableCell => self.begin(),
             _ => {}
         }
     }
@@ -195,14 +205,35 @@ impl Renderer {
             TagEnd::Strong => self.fmt.strong = false,
             TagEnd::Strikethrough => self.fmt.strike = false,
             TagEnd::Link => self.fmt.link = false,
-            TagEnd::TableHead | TagEnd::TableRow => {
-                self.flush_paragraph();
-            }
             TagEnd::TableCell => {
-                self.inline.push(Span::new("  ", Style::default()));
+                let mut cell = LogLine::default();
+                for span in std::mem::take(&mut self.inline) {
+                    cell.spans.push(span);
+                }
+                if let Some(table) = &mut self.table {
+                    table.row.push(cell);
+                }
+            }
+            TagEnd::TableHead => {
+                if let Some(table) = &mut self.table {
+                    let row = std::mem::take(&mut table.row);
+                    table.rows.push(row);
+                    table.head = table.rows.len();
+                }
+            }
+            TagEnd::TableRow => {
+                if let Some(table) = &mut self.table {
+                    let row = std::mem::take(&mut table.row);
+                    if !row.is_empty() {
+                        table.rows.push(row);
+                    }
+                }
             }
             TagEnd::Table => {
-                self.table = false;
+                if let Some(table) = self.table.take() {
+                    let lines = table_lines(table, self.width);
+                    self.out.extend(lines);
+                }
                 self.gap();
             }
             _ => {}
@@ -312,6 +343,110 @@ impl Renderer {
     }
 }
 
+/// A table as a box: `┌──┬──┐`, padded and aligned cells, `├──┼──┤` under the
+/// header and `└──┴──┘`. Columns shrink and cells are cut when the table does
+/// not fit `width`.
+fn table_lines(table: Table, width: usize) -> Vec<LogLine> {
+    let cols = table.rows.iter().map(Vec::len).max().unwrap_or(0);
+    if cols == 0 {
+        return Vec::new();
+    }
+    let mut widths = vec![1usize; cols];
+    for row in &table.rows {
+        for (i, cell) in row.iter().enumerate() {
+            widths[i] = widths[i].max(cell.width());
+        }
+    }
+    let cap = (width / 2).max(6);
+    for w in &mut widths {
+        *w = (*w).min(cap);
+    }
+    let overhead = 3 * cols + 1;
+    let avail = width.saturating_sub(overhead).max(cols);
+    while widths.iter().sum::<usize>() > avail {
+        let Some(widest) = widths
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| **w > 3)
+            .max_by_key(|(_, w)| **w)
+            .map(|(i, _)| i)
+        else {
+            break;
+        };
+        widths[widest] -= 1;
+    }
+
+    let mut lines = vec![border(&widths, '┌', '┬', '┐')];
+    for (r, row) in table.rows.iter().enumerate() {
+        lines.push(row_line(row, &widths, &table.aligns, r < table.head));
+        if table.head > 0 && r + 1 == table.head && r + 1 < table.rows.len() {
+            lines.push(border(&widths, '├', '┼', '┤'));
+        }
+    }
+    lines.push(border(&widths, '└', '┴', '┘'));
+    lines
+}
+
+fn border(widths: &[usize], left: char, middle: char, right: char) -> LogLine {
+    let mut line = LogLine::new(left.to_string(), line::dim());
+    for (i, width) in widths.iter().enumerate() {
+        line.push("─".repeat(width + 2), line::dim());
+        line.push(
+            if i + 1 == widths.len() { right } else { middle }.to_string(),
+            line::dim(),
+        );
+    }
+    line
+}
+
+fn row_line(row: &[LogLine], widths: &[usize], aligns: &[Alignment], head: bool) -> LogLine {
+    let mut out = LogLine::new("│", line::dim());
+    for (i, width) in widths.iter().enumerate() {
+        let cell = row.get(i).cloned().unwrap_or_default();
+        let cell = fit(&cell, *width);
+        let pad = width.saturating_sub(cell.width());
+        let (before, after) = match aligns.get(i) {
+            Some(Alignment::Right) => (pad, 0),
+            Some(Alignment::Center) => (pad / 2, pad - pad / 2),
+            _ => (0, pad),
+        };
+        out.push(" ", Style::default());
+        out.push(" ".repeat(before), Style::default());
+        for span in cell.spans {
+            let style = if head { span.style.add_modifier(Modifier::BOLD) } else { span.style };
+            out.push(span.text, style);
+        }
+        out.push(" ".repeat(after), Style::default());
+        out.push(" ", Style::default());
+        out.push("│", line::dim());
+    }
+    out
+}
+
+fn fit(cell: &LogLine, width: usize) -> LogLine {
+    if cell.width() <= width {
+        return cell.clone();
+    }
+    let mut out = LogLine::default();
+    let mut col = 0usize;
+    let keep = width.saturating_sub(1);
+    'outer: for span in &cell.spans {
+        let mut run = String::new();
+        for ch in span.text.chars() {
+            let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+            if col + w > keep {
+                out.push(run, span.style);
+                break 'outer;
+            }
+            col += w;
+            run.push(ch);
+        }
+        out.push(run, span.style);
+    }
+    out.push("…", line::dim());
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -359,6 +494,35 @@ mod tests {
         assert!(!joined.contains("**"), "{joined}");
         assert!(!joined.contains('`'), "{joined}");
         assert!(!joined.contains("~~"), "{joined}");
+    }
+
+    #[test]
+    fn tables_are_drawn_as_aligned_columns() {
+        let md = "| name | id |\n|:-----|----:|\n| alpha | 7 |\n| b | 42 |\n";
+        let lines = render(md, 40);
+        let text = plain(&lines);
+        assert!(text[0].starts_with('┌'), "{text:?}");
+        assert!(text.last().unwrap().starts_with('└'), "{text:?}");
+        assert!(text.iter().any(|l| l.contains("name") && l.contains('│') && l.contains("id")), "{text:?}");
+        assert!(text.iter().any(|l| l.starts_with('├') && l.contains('┼')), "{text:?}");
+        let width = lines[0].width();
+        assert!(width <= 40, "{width}");
+        assert!(lines.iter().all(|l| l.width() == width), "{text:?}");
+        // `id` is right aligned: its values end at the same column.
+        let rows: Vec<&String> = text.iter().filter(|l| l.contains('│')).collect();
+        let ends: Vec<usize> = rows.iter().map(|l| l.rfind('│').unwrap()).collect();
+        assert!(ends.windows(2).all(|w| w[0] == w[1]), "{text:?}");
+    }
+
+    #[test]
+    fn wide_tables_shrink_and_cut_cells() {
+        let md = "| aaaaaaaaaa | bbbbbbbbbb |\n|---|---|\n| cccccccccc | dddddddddd |\n";
+        let lines = render(md, 24);
+        let text = plain(&lines);
+        assert!(lines.iter().all(|l| l.width() <= 24), "{text:?}");
+        assert!(text.iter().any(|l| l.contains('…')), "{text:?}");
+        let width = lines[0].width();
+        assert!(lines.iter().all(|l| l.width() == width), "{text:?}");
     }
 
     #[test]

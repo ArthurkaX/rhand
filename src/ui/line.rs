@@ -67,6 +67,42 @@ pub fn width(text: &str) -> usize {
     text.chars().map(|c| c.width().unwrap_or(0)).sum()
 }
 
+/// Width of one tab stop: tabs land on multiples of this column.
+pub const TAB: usize = 8;
+
+/// Tabs to the next tab stop and every other control character to a space, so
+/// columns from tools such as `find -printf '%s\t%p'` stay aligned and
+/// nothing disappears to glue words together. `start` is the display column
+/// the text begins at.
+pub fn clean(text: &str, start: usize) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut col = start;
+    for ch in text.chars() {
+        match ch {
+            '\n' => {
+                out.push('\n');
+                col = 0;
+            }
+            '\t' => {
+                let pad = TAB - col % TAB;
+                for _ in 0..pad {
+                    out.push(' ');
+                }
+                col += pad;
+            }
+            c if c.is_control() => {
+                out.push(' ');
+                col += 1;
+            }
+            c => {
+                out.push(c);
+                col += c.width().unwrap_or(0);
+            }
+        }
+    }
+    out
+}
+
 pub fn accent() -> Style {
     Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD)
 }
@@ -115,8 +151,7 @@ pub fn wrap(spans: &[Span], width: usize, first: &[Span], rest: &[Span]) -> Vec<
     let mut tokens: Vec<Vec<(char, Style)>> = Vec::new();
     let mut word: Vec<(char, Style)> = Vec::new();
     for span in spans {
-        for ch in span.text.chars() {
-            let ch = if ch == '\t' { ' ' } else { ch };
+        for ch in clean(&span.text, 0).chars() {
             if ch.is_whitespace() {
                 if !word.is_empty() {
                     tokens.push(std::mem::take(&mut word));
@@ -235,6 +270,25 @@ mod tests {
         assert_eq!(line.slice(1, 4), "b c");
         assert_eq!(line.slice(0, 100), "ab cd");
         assert_eq!(line.width(), 5);
+    }
+
+    #[test]
+    fn expands_tabs_to_tab_stops() {
+        assert_eq!(clean("a\tb", 0), "a       b");
+        assert_eq!(clean("1422818\t/etc/passwd", 0), "1422818 /etc/passwd");
+        assert_eq!(clean("abc\tdef", 2), "abc   def");
+        assert_eq!(clean("a\nb\tc", 0), "a\nb       c");
+    }
+
+    #[test]
+    fn control_characters_become_spaces() {
+        assert_eq!(clean("a\u{7}b\r\u{1b}c", 0), "a b  c");
+    }
+
+    #[test]
+    fn wrapping_never_keeps_control_characters() {
+        let lines = wrap(&[Span::new("a\u{7}b\tc", Style::default())], 20, &[], &[]);
+        assert_eq!(plain(&lines), ["a b c"]);
     }
 
     #[test]

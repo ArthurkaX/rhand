@@ -172,7 +172,7 @@ fn tool(started: Instant, command: &str, detach: bool, result: Option<&ToolResul
     let room = width.saturating_sub(line::width(prefix) + line::width(marker) + status.len() + 2);
     let first = command.lines().next().unwrap_or("");
     let more = command.lines().nth(1).is_some();
-    let mut shown = cut(first, room.max(8));
+    let mut shown = cut(&line::clean(first, 0), room.max(8));
     if more {
         shown.push_str(" …");
     }
@@ -196,8 +196,12 @@ fn tool(started: Instant, command: &str, detach: bool, result: Option<&ToolResul
         return lines;
     };
     if let Some(error) = &r.error {
-        for line in error.lines().take(3) {
-            lines.push(LogLine::new(format!("│ {}", cut(line, width.saturating_sub(2))), line::error()));
+        for text in error.lines().take(3) {
+            let text = line::clean(text, 0);
+            lines.push(LogLine::new(
+                format!("│ {}", cut(&text, width.saturating_sub(2))),
+                line::error(),
+            ));
         }
         return lines;
     }
@@ -208,15 +212,22 @@ fn tool(started: Instant, command: &str, detach: bool, result: Option<&ToolResul
         if body.len() > 3 {
             lines.push(LogLine::new(format!("│ … +{} lines", body.len() - 3), line::dim()));
         }
-        for line in &body[body.len().saturating_sub(3)..] {
-            lines.push(LogLine::new(format!("│ {}", cut(line, width.saturating_sub(2))), line::dim()));
+        for text in &body[body.len().saturating_sub(3)..] {
+            let text = line::clean(text, 0);
+            lines.push(LogLine::new(
+                format!("│ {}", cut(&text, width.saturating_sub(2))),
+                line::dim(),
+            ));
         }
     }
     if let Some(path) = &r.full {
         lines.push(LogLine::new(format!("│ full: {}", path.display()), line::dim()));
     }
     if let Some(report) = &r.forget {
-        lines.push(LogLine::new(format!("│ ⚑ {}", cut(report, width.saturating_sub(4))), line::dim()));
+        lines.push(LogLine::new(
+            format!("│ ⚑ {}", cut(&line::clean(report, 0), width.saturating_sub(4))),
+            line::dim(),
+        ));
     }
     lines
 }
@@ -290,6 +301,22 @@ mod tests {
         assert!(lines[0].trim_end().ends_with("exit=0 · 1.2s"), "{lines:?}");
         assert!(lines.iter().any(|l| l == "│ … +2 lines"), "{lines:?}");
         assert!(lines.iter().any(|l| l == "│ 5"), "{lines:?}");
+    }
+
+    #[test]
+    fn tabs_in_tool_output_are_expanded() {
+        let mut feed = Feed::default();
+        feed.push(Item::Tool {
+            n: 1,
+            command: "find -printf '%s\\t%p'".into(),
+            detach: false,
+            started: Instant::now(),
+            result: None,
+        });
+        feed.finish_tool(1, result("1422818\t/etc/passwd\n17\t/etc/shadow\n", Some(0)));
+        let lines = plain(&mut feed, 60);
+        assert!(lines.iter().any(|l| l == "│ 1422818 /etc/passwd"), "{lines:?}");
+        assert!(lines.iter().any(|l| l == "│ 17      /etc/shadow"), "{lines:?}");
     }
 
     #[test]

@@ -214,6 +214,8 @@ async fn real_main() -> Result<()> {
             (session, meta, Vec::new(), cwd)
         }
     };
+    // Mark which session this process holds, so `rh-viz` can show it as active.
+    session::write_pid(&session.dir)?;
     let resumed = meta.turns > 0 || !history.is_empty();
 
     let (sink, events): (Box<dyn events::Sink>, _) = if interactive {

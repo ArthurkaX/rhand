@@ -17,6 +17,8 @@ pub const META_FILE: &str = "session.json";
 pub const TRANSCRIPT_FILE: &str = "transcript.json";
 pub const LAST_GOOD_FILE: &str = "transcript.last_good.json";
 pub const PREFERENCES_FILE: &str = "preferences.json";
+/// Written by a running `rh` that holds this session; rh-viz uses it to spot active sessions.
+pub const PID_FILE: &str = "rh.pid";
 
 /// User choices made in the interface that outlive a single run.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -158,6 +160,37 @@ impl Session {
     pub fn job_log(&self, id: u32) -> PathBuf {
         self.dir.join("jobs").join(format!("job{id}.log"))
     }
+}
+
+pub fn pid_path(dir: &Path) -> PathBuf {
+    dir.join(PID_FILE)
+}
+
+/// Marks the session directory as held by this process.
+pub fn write_pid(dir: &Path) -> Result<()> {
+    let path = pid_path(dir);
+    std::fs::write(&path, format!("{}\n", std::process::id()))
+        .with_context(|| format!("writing {}", path.display()))
+}
+
+/// Removes `rh.pid` only when it still names this process, so a newer holder is untouched.
+pub fn release_pid(dir: &Path) {
+    let path = pid_path(dir);
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    if text.trim().parse::<u32>().ok() == Some(std::process::id()) {
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+#[cfg(test)]
+pub fn read_pid(dir: &Path) -> Option<u32> {
+    std::fs::read_to_string(pid_path(dir))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
 }
 
 pub fn base() -> PathBuf {
@@ -880,6 +913,26 @@ mod tests {
         } else {
             eprintln!("git is unavailable; skipping the repository clause");
         }
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn pid_file_is_written_and_removed_only_by_its_owner() {
+        let base = temp();
+        let (session, _) = Session::create_in(&base, Path::new("/work"), "m").unwrap();
+        assert_eq!(read_pid(&session.dir), None);
+        write_pid(&session.dir).unwrap();
+        assert_eq!(read_pid(&session.dir), Some(std::process::id()));
+        release_pid(&session.dir);
+        assert!(!pid_path(&session.dir).exists());
+
+        std::fs::write(pid_path(&session.dir), "1\n").unwrap();
+        release_pid(&session.dir);
+        assert_eq!(
+            read_pid(&session.dir),
+            Some(1),
+            "another process's marker stays"
+        );
         let _ = std::fs::remove_dir_all(base);
     }
 

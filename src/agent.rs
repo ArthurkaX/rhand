@@ -1259,6 +1259,7 @@ impl Agent {
     /// `/new`: a fresh directory, an empty history; the provider stays.
     pub fn new_session(&mut self) -> Result<()> {
         let (session, meta) = Session::create(&self.cwd, &self.cfg.model)?;
+        session::release_pid(&self.session.dir);
         self.session = session;
         self.meta = meta;
         self.history.clear();
@@ -1275,6 +1276,7 @@ impl Agent {
         self.saved_len = 0;
         self.edited_pending = false;
         self.system = system_prompt(&self.session);
+        session::write_pid(&self.session.dir)?;
         self.persist();
         Ok(())
     }
@@ -1297,6 +1299,7 @@ impl Agent {
         if !self.edited_pending {
             session::copy_last_good(&session.dir)?;
         }
+        session::release_pid(&self.session.dir);
         self.session = session;
         self.meta = meta;
         self.transcript_sha = sha;
@@ -1304,6 +1307,7 @@ impl Agent {
         self.jobs.clear();
         self.notes.clear();
         self.system = system_prompt(&self.session);
+        session::write_pid(&self.session.dir)?;
         Ok(self.session.dir.clone())
     }
 
@@ -1375,6 +1379,7 @@ impl Agent {
             self.cwd = cwd;
             self.emit(Event::Notice(format!("working in {}", self.cwd.display())));
         }
+        session::release_pid(&self.session.dir);
         self.session = Session {
             dir: dir.to_path_buf(),
         };
@@ -1400,6 +1405,7 @@ impl Agent {
         self.meta = meta;
         self.jobs.clear();
         self.notes.clear();
+        session::write_pid(&self.session.dir)?;
         self.persist();
         Ok(())
     }
@@ -1452,6 +1458,12 @@ impl Agent {
         if let Err(e) = session::save_meta(&self.session.dir, &self.meta) {
             self.emit(Event::Notice(format!("session not saved: {e:#}")));
         }
+    }
+}
+
+impl Drop for Agent {
+    fn drop(&mut self) {
+        session::release_pid(&self.session.dir);
     }
 }
 

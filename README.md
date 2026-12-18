@@ -2,7 +2,7 @@
 
 A coding agent in Rust built on the [Freehand](https://github.com/microsoft/FreeHand) approach: one `bash` tool, a short prompt, a meter after every turn, and the model manages its own context. A few ideas come from [a0lite](https://github.com/agent0ai/a0lite).
 
-Status: MVP steps 1–3 plus steps A, B and C of the interface: a full-screen TUI with sessions, per-turn file snapshots, clipboard copy and model/effort controls. The plan is in [PLAN.md](PLAN.md).
+Status: the MVP from [PLAN.md](PLAN.md) except layered settings (folder and chat on top of the global config), plus per-turn undo.
 
 ## Build and run
 
@@ -23,7 +23,7 @@ Options: `--config <path>`, `-p, --provider anthropic|openai`, `-m, --model <id>
 
 ```
  feed: your task, the model's Markdown answer, compact tool calls with the tail
- of their output, dim thinking summaries and prune notes (wheel or PgUp/PgDn,
+ of their output, dim thinking summaries (wheel or PgUp/PgDn,
  drag to select and copy)
 
  ┆
@@ -142,4 +142,4 @@ x-custom-session-2 = "ses_example_12345"
 
 ## The tool
 
-`bash` with `command`, `timeout` (seconds, chosen by the model), `detach` (run in its own session, output to a log file), and `forget: [N...]` / `note` for pruning history. Every call is a fresh `bash` in a PTY, so the shell state does not persist between calls.
+`bash` with `command`, `description` (shown to the person instead of the command) and `timeout_s` (default `default_timeout`). Every call is a fresh `bash -lc` in a PTY, so shell state does not persist; a job that must keep running is started with `nohup … &` and its log read later. The result ends with `[exit N, X.Xs]`, and after each turn a `[harness]` line gives the turn, context size, tokens, cost and time. The model manages its context by editing `transcript.json` itself; autocompaction is the fallback.

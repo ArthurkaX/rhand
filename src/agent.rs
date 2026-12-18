@@ -188,7 +188,7 @@ impl Agent {
         bash::ensure_cwd(&cwd)?;
         let system = system_prompt(&session);
         let tool_description =
-            provider::tool_description(&provider::current_user(), &cwd, cfg.default_timeout);
+            provider::tool_description(&provider::current_user(), &cwd, cfg.check_interval);
         let schema = format!("{}{}", tool_description, provider::tool_parameters());
         let size = est_tokens(&system) + est_tokens(&schema);
         sink.emit(Event::Startup {
@@ -454,7 +454,7 @@ impl Agent {
         let tool_description = provider::tool_description(
             &provider::current_user(),
             &self.cwd,
-            self.cfg.default_timeout,
+            self.cfg.check_interval,
         );
         let provider: &dyn Provider = &*self.provider;
         let result = provider
@@ -675,7 +675,7 @@ impl Agent {
             detach: false,
         });
         let expected_s = match parsed.timeout_s.or(parsed.timeout) {
-            Some(0) | None => self.cfg.default_timeout,
+            Some(0) | None => self.cfg.check_interval,
             Some(t) => t,
         };
         let check_s = match parsed.check_s {
@@ -1148,7 +1148,7 @@ impl Agent {
             let tool_description = provider::tool_description(
                 &provider::current_user(),
                 &self.cwd,
-                self.cfg.default_timeout,
+                self.cfg.check_interval,
             );
             let schema = format!("{}{}", tool_description, provider::tool_parameters());
             est_tokens(&self.system)

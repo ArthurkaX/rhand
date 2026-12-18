@@ -215,6 +215,10 @@ pub struct File {
     compact_at: Option<toml::Value>,
     max_turns: Option<u32>,
     output_limit: Option<usize>,
+    /// Seconds a bash command or job wait runs before returning control.
+    check_interval: Option<u64>,
+    /// Deprecated: parsed for compatibility with old configs and ignored.
+    #[allow(dead_code)]
     default_timeout: Option<u64>,
     price: Option<Price>,
     #[serde(default)]
@@ -242,6 +246,7 @@ impl File {
             compact_at,
             max_turns,
             output_limit,
+            check_interval,
             default_timeout,
             price
         );
@@ -298,7 +303,8 @@ pub struct Config {
     pub max_turns: u32,
     /// Max characters of tool output kept in history (head + tail).
     pub output_limit: usize,
-    pub default_timeout: u64,
+    /// Seconds a bash command or job wait runs before returning control.
+    pub check_interval: u64,
     #[allow(dead_code)] // used by the meter in step 3
     pub price: Option<Price>,
     /// Extra headers sent with every provider request (`[headers]`).
@@ -427,7 +433,7 @@ fn load_layers(
         autocompact,
         max_turns: file.max_turns.unwrap_or(300),
         output_limit: file.output_limit.unwrap_or(40_000),
-        default_timeout: file.default_timeout.unwrap_or(120),
+        check_interval: file.check_interval.filter(|&s| s > 0).unwrap_or(60),
         price,
         headers,
     })
@@ -496,7 +502,7 @@ pub fn test_config() -> Config {
         autocompact: None,
         max_turns: 300,
         output_limit: 40_000,
-        default_timeout: 120,
+        check_interval: 60,
         price: None,
         headers: HeaderMap::new(),
     }
@@ -514,6 +520,29 @@ mod tests {
 
     fn load_file(cfg: &std::path::Path) -> Result<Config> {
         load(Some(cfg.to_path_buf()), None, None)
+    }
+
+    #[test]
+    fn reads_check_interval_and_ignores_deprecated_default_timeout() {
+        let cfg = temp(
+            "check-interval.toml",
+            "provider = \"openai\"\nmodel = \"gpt-5\"\napi_key = \"k\"\ncheck_interval = 15\ndefault_timeout = 5\n",
+        );
+        let loaded = load_file(&cfg).unwrap();
+        assert_eq!(loaded.check_interval, 15);
+        let _ = std::fs::remove_file(cfg);
+        let default = temp(
+            "check-interval-default.toml",
+            "provider = \"openai\"\nmodel = \"gpt-5\"\napi_key = \"k\"\n",
+        );
+        assert_eq!(load_file(&default).unwrap().check_interval, 60);
+        let _ = std::fs::remove_file(default);
+        let zero = temp(
+            "check-interval-zero.toml",
+            "provider = \"openai\"\nmodel = \"gpt-5\"\napi_key = \"k\"\ncheck_interval = 0\n",
+        );
+        assert_eq!(load_file(&zero).unwrap().check_interval, 60);
+        let _ = std::fs::remove_file(zero);
     }
 
     #[test]

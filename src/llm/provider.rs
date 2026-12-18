@@ -276,17 +276,17 @@ pub trait Provider: Send + Sync {
 }
 
 /// The description shown to the model for the bash tool.
-pub fn tool_description(user: &str, cwd: &std::path::Path, default_timeout: u64) -> String {
+pub fn tool_description(user: &str, cwd: &std::path::Path, check_interval: u64) -> String {
     format!(
         "Run a bash command (bash -lc) as {user} in {}. Returns combined stdout+stderr and the \
-         exit code. timeout_s is the expected duration (default {default_timeout}s, set by \
-         default_timeout in the rh config), not a kill limit: the command is not killed, reports \
-         show the overdue time, and you can stop it with kill -- -PGID. If the command is still \
-         running after check_s seconds (default 60), it keeps running in the background with \
-         output in its job log and you get the tail plus its job number; call bash with job=N \
-         (and check_s) to wait for it and get the new output and exit code. For something that \
-         does not end with a command of yours (a VM, a remote service), wait on the condition \
-         with a cap instead of a fixed sleep: timeout 600 bash -c 'until CHECK; do sleep 5; done'.",
+         exit code. Returns control no later than {check_interval} seconds: if the command is \
+         still running, you get the tail of its output, the elapsed time and job N with its \
+         pgid; the command keeps running in the background with output in its job log. Call \
+         bash with job=N to wait up to another {check_interval} seconds for it and get the new \
+         output and exit code; decide for yourself whether to wait, do something else, or stop \
+         it with kill -- -PGID. For something that does not end with a command of yours (a VM, a \
+         remote service), wait on the condition with a cap instead of a fixed sleep: timeout 600 \
+         bash -c 'until CHECK; do sleep 5; done'.",
         cwd.display()
     )
 }
@@ -305,14 +305,6 @@ pub fn tool_parameters() -> Value {
         "type": "object",
         "properties": {
             "command": {"type": "string"},
-            "timeout_s": {
-                "type": "integer",
-                "description": "expected duration in seconds; the command is not killed"
-            },
-            "check_s": {
-                "type": "integer",
-                "description": "seconds to wait before returning control for a still-running command (default 60)"
-            },
             "job": {
                 "type": "integer",
                 "description": "id of a running background job to wait for instead of starting a command"
@@ -433,13 +425,10 @@ mod tests {
         assert_eq!(p["required"], json!(["description"]));
         assert_eq!(p["additionalProperties"], false);
         assert_eq!(p["properties"]["command"]["type"], "string");
-        assert_eq!(p["properties"]["timeout_s"]["type"], "integer");
-        assert_eq!(p["properties"]["check_s"]["type"], "integer");
         assert_eq!(p["properties"]["job"]["type"], "integer");
-        assert_eq!(
-            p["properties"]["timeout_s"]["description"],
-            "expected duration in seconds; the command is not killed"
-        );
+        assert!(p["properties"].get("timeout_s").is_none());
+        assert!(p["properties"].get("check_s").is_none());
+        assert_eq!(p["properties"].as_object().unwrap().len(), 3);
         let description = p["properties"]["description"]["description"]
             .as_str()
             .unwrap();
@@ -458,21 +447,22 @@ mod tests {
     }
 
     #[test]
-    fn tool_description_names_user_folder_and_rh_setting() {
-        let d = tool_description("artur", std::path::Path::new("/work/repo"), 120);
+    fn tool_description_names_user_folder_and_check_interval() {
+        let d = tool_description("artur", std::path::Path::new("/work/repo"), 45);
         assert!(
             d.contains("Run a bash command (bash -lc) as artur in /work/repo."),
             "{d}"
         );
-        assert!(d.contains("default 120s"), "{d}");
-        assert!(d.contains("default_timeout in the rh config"), "{d}");
-        assert!(!d.contains("nohup"), "{d}");
-        assert!(!d.contains("killed after timeout_s"), "{d}");
-        assert!(d.contains("expected duration"), "{d}");
-        assert!(d.contains("not a kill limit"), "{d}");
+        assert!(d.contains("no later than 45 seconds"), "{d}");
+        assert!(d.contains("another 45 seconds"), "{d}");
+        assert!(d.contains("job N with its pgid"), "{d}");
+        assert!(d.contains("job=N"), "{d}");
         assert!(d.contains("kill -- -PGID"), "{d}");
-        assert!(d.contains("after check_s"), "{d}");
-        assert!(d.contains("call bash with job=N"), "{d}");
+        assert!(!d.contains("nohup"), "{d}");
+        assert!(!d.contains("timeout_s"), "{d}");
+        assert!(!d.contains("check_s"), "{d}");
+        assert!(d.contains("tail of its output"), "{d}");
+        assert!(d.contains("elapsed time"), "{d}");
         assert!(
             d.contains(
                 "For something that does not end with a command of yours (a VM, a remote \

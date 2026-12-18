@@ -62,7 +62,7 @@ while the model works is queued for the next step. Big pastes become
 pages it, Esc or `?` closes); `/help` prints the command groups and keys into the
 feed. Ctrl-R searches what you sent, Ctrl-G (or Ctrl-X Ctrl-E) edits the input in
 `$EDITOR`, Ctrl-F searches the screen (`enter`/`n` older, `N` newer), Alt-P picks
-the model, Ctrl-V pastes text from the clipboard, Alt-↑/↓ jumps between your
+the model, Ctrl-V pastes text or an image from the clipboard, Alt-↑/↓ jumps between your
 messages, Ctrl-O expands every command and its output, Ctrl-L redraws, Ctrl-Z
 suspends. The welcome at the top names the model and the folder; leaving rh
 prints the conversation back to the terminal and a `Session saved · N in · M out

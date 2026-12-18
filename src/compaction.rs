@@ -221,15 +221,21 @@ pub fn serialize(items: &[Msg]) -> String {
         match item.role {
             Role::User => {
                 for block in &item.blocks {
-                    if let Block::ToolResult { content, .. } = block {
-                        let count = content.chars().count();
-                        let output = if count > 2000 {
-                            let head: String = content.chars().take(2000).collect();
-                            format!("{head}\n[... {} more characters truncated]", count - 2000)
-                        } else {
-                            content.clone()
-                        };
-                        lines.push(format!("[Tool result]: {output}"));
+                    match block {
+                        Block::ToolResult { content, .. } => {
+                            let count = content.chars().count();
+                            let output = if count > 2000 {
+                                let head: String = content.chars().take(2000).collect();
+                                format!("{head}\n[... {} more characters truncated]", count - 2000)
+                            } else {
+                                content.clone()
+                            };
+                            lines.push(format!("[Tool result]: {output}"));
+                        }
+                        Block::Image { media_type, .. } => {
+                            lines.push(format!("[Image]: {media_type}"));
+                        }
+                        _ => {}
                     }
                 }
                 let content = text(item);
@@ -256,6 +262,9 @@ pub fn serialize(items: &[Msg]) -> String {
                             lines.push(format!("[Assistant tool call]: {name}({arguments})"));
                         }
                         Block::ToolResult { .. } => {}
+                        Block::Image { media_type, .. } => {
+                            text_part.push_str(&format!("[Image: {media_type}]"));
+                        }
                     }
                 }
                 if !text_part.is_empty() {
@@ -482,6 +491,24 @@ mod tests {
         assert!(!out.contains("secret"));
         assert!(out.contains("[... 5 more characters truncated]"));
         assert!(out.ends_with("[User]: [harness] turn 1"));
+    }
+
+    #[test]
+    fn serializing_skips_image_base64() {
+        let items = vec![Msg {
+            role: Role::User,
+            blocks: vec![
+                Block::Text("see ".into()),
+                Block::Image {
+                    media_type: "image/png".into(),
+                    data: "SECRETBASE64".into(),
+                },
+            ],
+        }];
+        let out = serialize(&items);
+        assert!(out.contains("[Image]: image/png"), "{out}");
+        assert!(out.contains("[User]: see "), "{out}");
+        assert!(!out.contains("SECRETBASE64"), "{out}");
     }
 
     #[test]

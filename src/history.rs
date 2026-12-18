@@ -26,6 +26,11 @@ pub enum Block {
         content: String,
         is_error: bool,
     },
+    /// An image in a user message; `data` is base64 of the image bytes.
+    Image {
+        media_type: String,
+        data: String,
+    },
 }
 
 /// `type` of a thinking block holding `reasoning_content` from an OpenAI-compatible API.
@@ -68,6 +73,9 @@ impl Msg {
     }
 }
 
+/// Rough token cost of one image, standing in for its real pixel-based count.
+pub const IMAGE_TOKENS: u64 = 1_000;
+
 /// Rough token estimate (≈4 chars per token) for text not yet measured by the provider.
 pub fn est_tokens(s: &str) -> u64 {
     (s.len() as u64).div_ceil(4)
@@ -81,6 +89,7 @@ pub fn est_msg_tokens(m: &Msg) -> u64 {
             Block::Thinking(v) => est_tokens(&v.to_string()),
             Block::ToolUse { input, .. } => est_tokens(&input.to_string()) + 10,
             Block::ToolResult { content, .. } => est_tokens(content) + 10,
+            Block::Image { .. } => IMAGE_TOKENS,
         })
         .sum()
 }

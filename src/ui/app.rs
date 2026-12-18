@@ -410,6 +410,7 @@ impl App {
                         self.feed.start_tool(*n, command, description, detach);
                         self.feed.finish_tool(*n, result);
                     }
+                    MsgBlock::Image { .. } => {}
                 }
             }
         }

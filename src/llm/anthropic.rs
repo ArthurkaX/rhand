@@ -118,6 +118,16 @@ fn messages_json(history: &[Msg]) -> Vec<Value> {
                         "is_error": is_error,
                     }));
                 }
+                Block::Image { media_type, data } => {
+                    content.push(json!({
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": media_type,
+                            "data": data,
+                        },
+                    }));
+                }
             }
         }
         if content.is_empty() {
@@ -466,6 +476,45 @@ mod tests {
         let json = messages_json(&history);
         assert_eq!(json[0]["content"][0]["cache_control"]["type"], "ephemeral");
         assert!(json[0]["content"][1].get("cache_control").is_none());
+    }
+
+    #[test]
+    fn serializes_an_image_block() {
+        let history = vec![Msg {
+            role: Role::User,
+            blocks: vec![
+                Block::Text("look: ".into()),
+                Block::Image {
+                    media_type: "image/png".into(),
+                    data: "iVBORw0KGgo=".into(),
+                },
+                Block::Text(" compare".into()),
+            ],
+        }];
+        let json = messages_json(&history);
+        assert_eq!(
+            json[0]["content"][0],
+            json!({"type": "text", "text": "look: "})
+        );
+        assert_eq!(
+            json[0]["content"][1],
+            json!({
+                "type": "image",
+                "source": {
+                    "type": "base64",
+                    "media_type": "image/png",
+                    "data": "iVBORw0KGgo=",
+                },
+            })
+        );
+        assert_eq!(
+            json[0]["content"][2],
+            json!({
+                "type": "text",
+                "text": " compare",
+                "cache_control": {"type": "ephemeral"},
+            })
+        );
     }
 
     #[test]

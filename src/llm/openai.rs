@@ -207,9 +207,32 @@ fn messages_json(history: &[Msg], reasoning: Reasoning) -> Vec<Value> {
                         out.push(json!({"role": "tool", "tool_call_id": id, "content": content}));
                     }
                 }
-                let text = join_text(&msg.blocks);
-                if !text.is_empty() {
-                    out.push(json!({"role": "user", "content": text}));
+                let has_images = msg.blocks.iter().any(|b| matches!(b, Block::Image { .. }));
+                if has_images {
+                    let mut parts = Vec::new();
+                    for b in &msg.blocks {
+                        match b {
+                            Block::Text(t) if !t.is_empty() => {
+                                parts.push(json!({"type": "text", "text": t}));
+                            }
+                            Block::Image { media_type, data } => {
+                                let url = format!("data:{media_type};base64,{data}");
+                                parts.push(json!({
+                                    "type": "image_url",
+                                    "image_url": {"url": url},
+                                }));
+                            }
+                            _ => {}
+                        }
+                    }
+                    if !parts.is_empty() {
+                        out.push(json!({"role": "user", "content": parts}));
+                    }
+                } else {
+                    let text = join_text(&msg.blocks);
+                    if !text.is_empty() {
+                        out.push(json!({"role": "user", "content": text}));
+                    }
                 }
             }
             Role::Assistant => {
@@ -637,6 +660,35 @@ mod tests {
         assert_eq!(
             msgs[3],
             json!({"role": "user", "content": "and then continue"})
+        );
+    }
+
+    #[test]
+    fn serializes_an_image_block_as_a_data_url() {
+        let history = vec![Msg {
+            role: Role::User,
+            blocks: vec![
+                Block::Text("look: ".into()),
+                Block::Image {
+                    media_type: "image/png".into(),
+                    data: "iVBORw0KGgo=".into(),
+                },
+                Block::Text(" compare".into()),
+            ],
+        }];
+        let msgs = messages_json(&history, Reasoning::default());
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0]["role"], "user");
+        assert_eq!(
+            msgs[0]["content"],
+            json!([
+                {"type": "text", "text": "look: "},
+                {
+                    "type": "image_url",
+                    "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="},
+                },
+                {"type": "text", "text": " compare"},
+            ])
         );
     }
 

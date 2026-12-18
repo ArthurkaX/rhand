@@ -25,7 +25,7 @@ const CONTENT_CHARS: usize = 6000;
 const PID_FILE: &str = "rh.pid";
 const SUMMARY_PREFIX: &str = "The conversation history before this point was compacted into the following summary:\n\n<summary>\n";
 
-const CATEGORIES: [(&str, &str); 8] = [
+const CATEGORIES: [(&str, &str); 9] = [
     ("system", "system + tools + прочее"),
     ("context", "<context>-преамбула"),
     ("user", "текст пользователя"),
@@ -33,6 +33,7 @@ const CATEGORIES: [(&str, &str); 8] = [
     ("thinking", "thinking"),
     ("tool_use", "команды bash (ToolUse)"),
     ("tool_result", "вывод команд (ToolResult)"),
+    ("image", "картинки"),
     ("summary", "сводка сжатия"),
 ];
 
@@ -325,6 +326,7 @@ fn category(role: Role, block: &Block) -> &'static str {
         Block::Thinking(_) => "thinking",
         Block::ToolUse { .. } => "tool_use",
         Block::ToolResult { .. } => "tool_result",
+        Block::Image { .. } => "image",
     }
 }
 
@@ -335,6 +337,7 @@ fn block_tokens(block: &Block) -> u64 {
         Block::Thinking(value) => est_tokens(&value.to_string()),
         Block::ToolUse { input, .. } => est_tokens(&input.to_string()),
         Block::ToolResult { content, .. } => est_tokens(content),
+        Block::Image { .. } => history::IMAGE_TOKENS,
     }
 }
 
@@ -364,6 +367,7 @@ fn block_content(block: &Block) -> String {
             out
         }
         Block::ToolResult { content, .. } => content.clone(),
+        Block::Image { media_type, .. } => format!("[image: {media_type}]"),
     }
 }
 

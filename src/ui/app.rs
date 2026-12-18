@@ -6,10 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use crossterm::event::{
-    Event as TermEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
-    MouseEventKind,
-};
+use crossterm::event::{Event as TermEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -36,10 +33,11 @@ use crate::ui::overlay::{Outcome, Overlay, Request};
 use crate::ui::theme;
 use crate::ui::repl::{State, Status};
 
+mod nav;
 mod text;
-use text::{find_matches, strip_marks, to_text_line};
+use text::{find_matches, to_text_line};
 #[cfg(test)]
-use text::selected_cell;
+use text::{selected_cell, strip_marks};
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Action {
@@ -132,6 +130,10 @@ pub struct App {
     turn: u32,
     title: String,
     feed: Feed,
+    /// A command whose modal can still be cancelled: its echo then goes too.
+    pending_echo: Option<String>,
+    /// The band of your message Alt-↑/↓ last jumped to, highlighted while it is in view.
+    focused_message: Option<usize>,
     input: Editor,
     history: History,
     history_path: PathBuf,
@@ -196,6 +198,8 @@ impl App {
             turn: 0,
             title: String::new(),
             feed: Feed::default(),
+            pending_echo: None,
+            focused_message: None,
             input: Editor::default(),
             history: History::load(&history_path),
             history_path,
@@ -273,6 +277,8 @@ impl App {
         self.queue.clear();
         self.menu = None;
         self.selection = None;
+        self.focused_message = None;
+        self.pending_echo = None;
         self.input.clear();
         self.scroll = 0;
     }
@@ -409,8 +415,20 @@ impl App {
         self.flash = None;
     }
 
+    /// A command that opened no modal after all keeps its echo.
+    pub(super) fn clear_pending_echo(&mut self) {
+        self.pending_echo = None;
+    }
+
+    fn cancel_pending_echo(&mut self) {
+        if let Some(text) = self.pending_echo.take() {
+            self.feed.remove_command(&text);
+        }
+    }
+
     pub(super) fn open_model_picker(&mut self, models: &[String]) {
         if models.is_empty() {
+            self.clear_pending_echo();
             self.say("/model NAME switches to another model.");
             return;
         }
@@ -456,6 +474,7 @@ impl App {
         self.feed.push(Item::Shell { command: command.to_string(), output: String::new(), exit: None });
         self.scroll = 0;
         self.selection = None;
+        self.focused_message = None;
         self.set_status(State::Working);
     }
 
@@ -539,6 +558,7 @@ impl App {
     }
 
     pub(super) fn open_rewind_picker(&mut self, turns: &[(usize, String)]) {
+        self.pending_echo = None;
         self.overlay = Overlay::select_turns(turns);
     }
 
@@ -615,6 +635,7 @@ impl App {
         self.feed.push(Item::User(task.to_string()));
         self.scroll = 0;
         self.selection = None;
+        self.focused_message = None;
         self.set_status(State::Working);
     }
 
@@ -739,6 +760,12 @@ impl App {
         if key.kind == KeyEventKind::Release {
             return Action::None;
         }
+        let jump = (key.modifiers.contains(KeyModifiers::ALT)
+            || key.modifiers.contains(KeyModifiers::CONTROL))
+            && matches!(key.code, KeyCode::Up | KeyCode::Down);
+        if !jump {
+            self.focused_message = None;
+        }
         if self.overlay.is_open() {
             return self.overlay_key(key);
         }
@@ -791,6 +818,7 @@ impl App {
             return Action::Clear;
         }
         if ctrl && key.code == KeyCode::Char('r') {
+            self.pending_echo = None;
             let entries = self.history.recent();
             if entries.is_empty() {
                 self.flash("Nothing sent yet");
@@ -871,6 +899,7 @@ impl App {
 
         if key.code == KeyCode::Char('?') && !ctrl && !alt && self.input.is_blank() {
             self.menu = None;
+            self.pending_echo = None;
             self.overlay = Overlay::help();
             return Action::None;
         }
@@ -1060,10 +1089,15 @@ impl App {
     }
 
     fn overlay_key(&mut self, key: KeyEvent) -> Action {
-        match self.overlay.key(key) {
+        let outcome = self.overlay.key(key);
+        if matches!(outcome, Outcome::None) && !self.overlay.is_open() {
+            self.cancel_pending_echo();
+        }
+        match outcome {
             Outcome::None => Action::None,
             Outcome::Quit => Action::Quit,
             Outcome::Request(request) => {
+                self.pending_echo = None;
                 self.requests.push_back(request);
                 Action::None
             }
@@ -1077,6 +1111,7 @@ impl App {
             self.menu = None;
             return Action::None;
         }
+        self.pending_echo = None;
         if let Some(command) = text.strip_prefix('!') {
             let command = command.trim_start_matches('!').trim().to_string();
             self.input.clear();
@@ -1122,6 +1157,15 @@ impl App {
                 return Action::None;
             }
             self.feed.push(Item::Command(text.trim().to_string()));
+            let cancelable = match name {
+                "resume" | "undo" => true,
+                "rename" | "effort" | "model" => arg.is_empty(),
+                "copy" => arg == "code" || arg.starts_with("code "),
+                _ => false,
+            };
+            if cancelable {
+                self.pending_echo = Some(text.trim().to_string());
+            }
             match name {
                 "quit" | "exit" => return Action::Quit,
                 "help" => self.feed.push(Item::Help),
@@ -1162,6 +1206,12 @@ impl App {
                     });
                     self.input.set_text(&text);
                 }
+            }
+            if self.pending_echo.is_some()
+                && !self.overlay.is_open()
+                && !(name == "model" && arg.is_empty())
+            {
+                self.pending_echo = None;
             }
             return Action::None;
         }
@@ -1399,109 +1449,6 @@ impl App {
         }
     }
 
-    /// Alt-↑/↓ or Ctrl-↑/↓: scroll to the start of one of your messages.
-    fn jump_message(&mut self, step: isize) {
-        let width = self.feed_area.width as usize;
-        let height = self.feed_area.height as usize;
-        let total = self.feed.lines(width.max(16)).len();
-        self.scroll = self.scroll.min(total.saturating_sub(height));
-        let top = total.saturating_sub(height + self.scroll);
-        let marks = self.feed.user_marks().to_vec();
-        let target = if step < 0 {
-            marks.iter().rev().find(|mark| **mark < top).copied()
-        } else {
-            marks.iter().find(|mark| **mark > top).copied()
-        };
-        match target {
-            Some(mark) => {
-                self.scroll = total.saturating_sub(height + mark);
-            }
-            None if step > 0 => {
-                if self.scroll > 0 {
-                    self.scroll = 0;
-                }
-            }
-            None => self.flash("No earlier message of yours"),
-        }
-    }
-
-    fn scroll_up(&mut self, n: usize) {
-        self.scroll = self.scroll.saturating_add(n);
-    }
-
-    fn scroll_down(&mut self, n: usize) {
-        self.scroll = self.scroll.saturating_sub(n);
-    }
-
-    fn on_mouse(&mut self, mouse: MouseEvent) {
-        match mouse.kind {
-            MouseEventKind::ScrollUp => self.scroll_up(3),
-            MouseEventKind::ScrollDown => self.scroll_down(3),
-            MouseEventKind::Down(MouseButton::Left) => {
-                if let Some(point) = self.feed_point(mouse.column, mouse.row) {
-                    self.selection = Some(Selection { anchor: point, head: point });
-                }
-            }
-            MouseEventKind::Drag(MouseButton::Left) => {
-                if let Some(point) = self.feed_point(mouse.column, mouse.row)
-                    && let Some(selection) = &mut self.selection
-                {
-                    selection.head = point;
-                }
-            }
-            MouseEventKind::Up(MouseButton::Left) => {
-                if let Some(selection) = self.selection.take()
-                    && selection.anchor != selection.head
-                {
-                    self.copy_selection(selection);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn feed_point(&self, column: u16, row: u16) -> Option<(usize, usize)> {
-        let area = self.feed_area;
-        if column < area.x
-            || column >= area.x + area.width
-            || row < area.y
-            || row >= area.y + area.height
-        {
-            return None;
-        }
-        let index = self.view_start + (row - area.y) as usize;
-        Some((index, (column - area.x) as usize))
-    }
-
-    fn copy_selection(&mut self, selection: Selection) {
-        let ((first, start), (last, end)) = selection.ordered();
-        let width = self.feed_area.width as usize;
-        let lines = self.feed.lines(width.max(16));
-        if lines.is_empty() {
-            return;
-        }
-        let last = last.min(lines.len() - 1);
-        let mut parts = Vec::new();
-        for (i, line) in lines.iter().enumerate().take(last + 1).skip(first) {
-            let text = if i == first && i == last {
-                line.slice(start, end)
-            } else if i == first {
-                line.slice(start, usize::MAX)
-            } else if i == last {
-                line.slice(0, end)
-            } else {
-                line.slice(0, usize::MAX)
-            };
-            parts.push(strip_marks(&text));
-        }
-        let text = parts.join("\n").trim_end().to_string();
-        if text.is_empty() {
-            return;
-        }
-        send_to_clipboard(&text);
-        self.flash(format!("Copied {} characters", text.chars().count()));
-    }
-
     pub(super) fn render(&mut self, frame: &mut Frame) {
         let area = frame.area();
         let width = area.width as usize;
@@ -1589,6 +1536,7 @@ impl App {
             Some(search) => (search.matches.clone(), search.current(), search.query.chars().count()),
             None => (Vec::new(), None, 0),
         };
+        let band = self.focused_message.and_then(|index| self.feed.user_band_at(index));
         let lines = self.feed.lines(width);
         let total = lines.len();
         self.scroll = self.scroll.min(total.saturating_sub(height));
@@ -1602,13 +1550,24 @@ impl App {
         let start = total.saturating_sub(height + self.scroll);
         self.view_start = start;
         let end = (start + height).min(total);
-        lines[start..end]
+        let mut out: Vec<TextLine<'static>> = lines[start..end]
             .iter()
             .enumerate()
             .map(|(offset, line)| {
-                to_text_line(line, selection, start + offset, &matches, query_len, current)
+                let index = start + offset;
+                let focused = band.is_some_and(|(first, last)| index >= first && index < last);
+                to_text_line(line, selection, index, &matches, query_len, current, focused)
             })
-            .collect()
+            .collect();
+        if self.scroll > 0 && !out.is_empty() {
+            let hint = format!(
+                "  ↓ {} newer lines · PgDn or Ctrl-End",
+                self.scroll
+            );
+            *out.last_mut().expect("a visible line") =
+                TextLine::from(TextSpan::styled(line::cut(&hint, width), line::dim()));
+        }
+        out
     }
 
     fn render_search(&mut self, frame: &mut Frame, area: Rect) {

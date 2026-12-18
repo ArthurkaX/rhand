@@ -12,6 +12,7 @@ pub(super) fn to_text_line(
     matches: &[(usize, usize)],
     query_len: usize,
     current: Option<(usize, usize)>,
+    focused: bool,
 ) -> TextLine<'static> {
     let mut spans = Vec::new();
     let mut run = String::new();
@@ -37,7 +38,7 @@ pub(super) fn to_text_line(
             }
             _ => {}
         }
-        if selected {
+        if selected || focused {
             out = out.add_modifier(Modifier::REVERSED);
         }
         out

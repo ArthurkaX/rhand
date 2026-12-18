@@ -220,7 +220,10 @@ async fn apply_requests(
                 app.clear_flash();
                 match result {
                     Ok(models) => app.open_model_picker(&models),
-                    Err(e) => app.show_error(format!("Listing the models: {e:#}")),
+                    Err(e) => {
+                        app.clear_pending_echo();
+                        app.show_error(format!("Listing the models: {e:#}"));
+                    }
                 }
             }
             Request::SetModel(model) => match agent.set_model(&model) {

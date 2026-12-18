@@ -211,12 +211,74 @@ fn alt_up_and_down_jump_between_my_messages() {
     terminal.draw(|frame| app.render(frame)).unwrap();
     let top = app.view_start;
     assert!(app.feed.user_marks().contains(&top), "the message is at the top");
+    let rows = screen_text(&terminal);
+    let feed_bottom = rows[app.feed_area.height as usize - 1].clone();
+    assert!(feed_bottom.contains("newer lines"), "{feed_bottom}");
+    let buffer = terminal.backend().buffer();
+    let highlighted = buffer
+        .cell(ratatui::layout::Position { x: 5, y: app.feed_area.y })
+        .is_some_and(|cell| cell.modifier.contains(ratatui::style::Modifier::REVERSED));
+    assert!(highlighted, "the message jumped to is highlighted");
     for _ in 0..10 {
         app.on_key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
     }
     terminal.draw(|frame| app.render(frame)).unwrap();
     assert!(app.feed.user_marks().contains(&app.view_start));
     assert_eq!(app.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::ALT)), Action::None);
+}
+
+#[test]
+fn a_jump_highlights_the_message_even_when_the_whole_feed_fits() {
+    let mut app = App::new("m".into(), None, 1000, String::new());
+    for n in 1..=2 {
+        app.feed.push(Item::User(format!("short {n}")));
+        app.feed.push(Item::Assistant { text: format!("reply {n}"), done: true });
+    }
+    let mut terminal = Terminal::new(TestBackend::new(60, 20)).unwrap();
+    terminal.draw(|frame| app.render(frame)).unwrap();
+    assert_eq!(app.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::ALT)), Action::None);
+    terminal.draw(|frame| app.render(frame)).unwrap();
+    let rows = screen_text(&terminal);
+    assert!(rows.iter().any(|row| row.contains("short 2")), "{rows:?}");
+    let buffer = terminal.backend().buffer();
+    let band = app.feed.user_band_at(1).expect("the second message band");
+    let highlighted = buffer
+        .cell(ratatui::layout::Position { x: 5, y: band.0 as u16 })
+        .is_some_and(|cell| cell.modifier.contains(ratatui::style::Modifier::REVERSED));
+    assert!(highlighted, "the jumped-to band is highlighted without scrolling");
+}
+
+#[test]
+fn canceling_a_picker_removes_the_command_echo() {
+    let mut app = App::new("m".into(), None, 1000, String::new());
+    app.input.set_text("/model");
+    assert_eq!(app.submit(), Action::None);
+    assert_eq!(app.next_request(), Some(Request::ListModels));
+    assert!(flat(&mut app).contains("› /model"));
+    app.open_model_picker(&["a".into(), "b".into()]);
+    assert_eq!(app.on_key(press(KeyCode::Esc)), Action::None);
+    assert!(!app.overlay.is_open());
+    assert!(!flat(&mut app).contains("› /model"), "{}", flat(&mut app));
+
+    app.input.set_text("/model");
+    app.submit();
+    assert_eq!(app.next_request(), Some(Request::ListModels));
+    app.open_model_picker(&["a".into(), "b".into()]);
+    assert_eq!(app.on_key(press(KeyCode::Enter)), Action::None);
+    assert_eq!(app.next_request(), Some(Request::SetModel("a".into())));
+    assert!(flat(&mut app).contains("› /model"), "choosing keeps the echo");
+
+    app.input.set_text("/effort");
+    app.submit();
+    assert!(app.overlay.is_open());
+    app.on_key(press(KeyCode::Esc));
+    assert!(!flat(&mut app).contains("› /effort"), "{}", flat(&mut app));
+
+    app.input.set_text("/rename");
+    app.submit();
+    assert!(app.overlay.is_open());
+    app.on_key(press(KeyCode::Esc));
+    assert!(!flat(&mut app).contains("› /rename"), "{}", flat(&mut app));
 }
 
 #[test]

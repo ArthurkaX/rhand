@@ -74,6 +74,8 @@ pub struct Feed {
     expanded: bool,
     /// The line each of your messages starts on, for Alt-↑/↓.
     marks: Vec<usize>,
+    /// Each of your messages as the half-open line range of its band.
+    bands: Vec<(usize, usize)>,
 }
 
 impl Feed {
@@ -86,10 +88,28 @@ impl Feed {
         self.items.clear();
         self.cache = None;
         self.marks.clear();
+        self.bands.clear();
     }
 
     pub fn user_marks(&self) -> &[usize] {
         &self.marks
+    }
+
+    /// The band lines of the `index`th message of yours, oldest first.
+    pub fn user_band_at(&self, index: usize) -> Option<(usize, usize)> {
+        self.bands.get(index).copied()
+    }
+
+    /// Takes back the echo of a command that was cancelled before it did anything.
+    pub fn remove_command(&mut self, text: &str) -> bool {
+        let Some(index) = self.items.iter().rposition(|item| {
+            matches!(item, Item::Command(command) if command == text)
+        }) else {
+            return false;
+        };
+        self.items.remove(index);
+        self.cache = None;
+        true
     }
 
     pub fn toggle_expanded(&mut self) -> bool {
@@ -169,6 +189,7 @@ impl Feed {
         let width = width.max(20);
         let mut lines = Vec::new();
         let mut marks = Vec::new();
+        let mut bands = Vec::new();
         let mut in_turn = false;
         let mut printed = false;
         for item in &self.items {
@@ -178,7 +199,9 @@ impl Feed {
                         lines.push(LogLine::default());
                     }
                     marks.push(lines.len());
+                    let start = lines.len();
                     user_band(&mut lines, text, width);
+                    bands.push((start, lines.len()));
                     in_turn = true;
                     printed = true;
                 }
@@ -211,6 +234,7 @@ impl Feed {
             }
         }
         self.marks = marks;
+        self.bands = bands;
         self.cache = Some((width, lines));
     }
 }

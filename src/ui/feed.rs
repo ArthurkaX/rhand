@@ -57,6 +57,8 @@ pub enum Item {
     Diff { since: String, text: String },
     /// `/status`: a two-column grid of labels and values.
     Info(Vec<(String, String)>),
+    /// The welcome at the top of a fresh screen.
+    Banner { name: String, meta: String, cwd: String },
 }
 
 #[derive(Default)]
@@ -308,6 +310,14 @@ fn branch_lines(lines: &mut Vec<LogLine>, item: &Item, width: usize, expanded: b
 
 fn outside_lines(lines: &mut Vec<LogLine>, item: &Item, width: usize, expanded: bool) {
     match item {
+        Item::Banner { name, meta, cwd } => {
+            let mut line = LogLine::default();
+            line.push(" ⌁ ", line::accent());
+            line.push(name.clone(), line::bold());
+            line.push(format!(" · {meta}"), line::dim());
+            lines.push(line);
+            lines.push(LogLine::new(format!("   {cwd}"), line::dim()));
+        }
         Item::Command(text) => {
             let mut line = LogLine::default();
             line.push(" › ", line::accent());

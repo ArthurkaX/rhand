@@ -29,6 +29,7 @@ use crate::ui::format::{
 };
 use crate::ui::input::{self, Completion, Editor, History};
 use crate::ui::line::{self, LogLine};
+use crate::ui::format;
 use crate::ui::markdown;
 use crate::ui::overlay::{Outcome, Overlay, Request};
 use crate::ui::theme;
@@ -424,6 +425,36 @@ impl App {
     }
 
     /// Puts text into the input (from the history search or a rewind).
+    /// The welcome at the top of the screen: name, model, effort, provider, cwd.
+    pub(super) fn banner(&mut self) {
+        let mut meta = self.model.clone();
+        if let Some(effort) = &self.effort
+            && !effort.is_empty()
+        {
+            meta.push_str(" · ");
+            meta.push_str(effort);
+        }
+        if !self.provider.is_empty() {
+            meta.push_str(" · ");
+            meta.push_str(&self.provider);
+        }
+        self.feed.push(Item::Banner {
+            name: format!("rh {}", env!("CARGO_PKG_VERSION")),
+            meta,
+            cwd: format::short_path(&self.cwd),
+        });
+    }
+
+    /// The last lines of the feed, printed to the scrollback on the way out.
+    pub(super) fn dump(&mut self, width: usize) -> Vec<String> {
+        let lines = self.feed.lines(width.max(20));
+        let start = lines.len().saturating_sub(5000);
+        lines[start..]
+            .iter()
+            .map(|line| line.plain().trim_end().to_string())
+            .collect()
+    }
+
     pub(super) fn set_input(&mut self, text: &str) {
         self.input.set_text(text);
         self.refresh_menu();
@@ -511,10 +542,8 @@ impl App {
     pub(super) fn on_event(&mut self, event: Event) {
         self.last_event = Instant::now();
         match event {
-            Event::Startup { tokens, model: _, session } => self.notice(format!(
-                "prompt + tool schema ≈ {tokens} tokens · session {}",
-                session.display()
-            )),
+            // The banner says who and where; the prompt size is a headless detail.
+            Event::Startup { .. } => {}
             Event::Text(text) => {
                 self.streamed += text.chars().count();
                 self.current_reply.push_str(&text);
@@ -1282,15 +1311,14 @@ impl App {
             } else {
                 line.slice(0, usize::MAX)
             };
-            parts.push(text);
+            parts.push(strip_marks(&text));
         }
-        let text = parts.join("\n");
-        let text = text.trim_end().to_string();
+        let text = parts.join("\n").trim_end().to_string();
         if text.is_empty() {
             return;
         }
         send_to_clipboard(&text);
-        self.flash(format!("copied {} chars", text.chars().count()));
+        self.flash(format!("Copied {} characters", text.chars().count()));
     }
 
     pub(super) fn render(&mut self, frame: &mut Frame) {
@@ -1797,6 +1825,22 @@ fn find_matches(lines: &[LogLine], query: &str) -> Vec<(usize, usize)> {
     }
     found
 }
+/// Drops the thread and prompt marks from a copied line, so a drag takes
+/// the text and not the interface.
+fn strip_marks(text: &str) -> String {
+    const MARKS: [&str; 9] = [
+        " ╰─ ", " ├─ ", " │      ", " │    ", " │  ", " │", " › ", " ! ", " ⌕ ",
+    ];
+    let mut out = text;
+    for mark in MARKS {
+        if let Some(rest) = out.strip_prefix(mark) {
+            out = rest;
+            break;
+        }
+    }
+    out.trim_end().to_string()
+}
+
 fn selected_cell(index: usize, col: usize, width: usize, range: ((usize, usize), (usize, usize))) -> bool {
     let ((first, start), (last, end)) = range;
     if index < first || index > last {

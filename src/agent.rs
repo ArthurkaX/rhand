@@ -699,6 +699,11 @@ impl Agent {
     }
 
     /// The provider's name, for `/status`.
+    /// Prompt and completion tokens over the whole session.
+    pub fn totals(&self) -> (u64, u64) {
+        (self.total.prompt(), self.total.output)
+    }
+
     pub fn provider_name(&self) -> &'static str {
         match self.cfg.provider {
             ProviderKind::Anthropic => "anthropic",

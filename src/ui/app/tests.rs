@@ -32,6 +32,28 @@ fn ctrl_f_searches_and_moves_between_matches() {
 }
 
 #[test]
+fn copies_without_the_thread_marks() {
+    assert_eq!(strip_marks(" ├─ hello"), "hello");
+    assert_eq!(strip_marks(" │    output"), "output");
+    assert_eq!(strip_marks(" │  continued"), "continued");
+    assert_eq!(strip_marks(" ╰─ ✓ Worked for 1s"), "✓ Worked for 1s");
+    assert_eq!(strip_marks(" › my message"), "my message");
+    assert_eq!(strip_marks("plain"), "plain");
+}
+
+#[test]
+fn the_banner_names_the_model_and_the_folder() {
+    let mut app = App::new("test-model".into(), Some("high".into()), 1000, String::new());
+    app.set_provider("anthropic");
+    app.set_cwd(Path::new("/work"));
+    app.banner();
+    let text = flat(&mut app);
+    assert!(text.contains("⌁ rh "), "{text}");
+    assert!(text.contains("test-model · high · anthropic"), "{text}");
+    assert!(text.contains("   /work"), "{text}");
+}
+
+#[test]
 fn selection_covers_partial_first_and_last_lines() {
     let range = ((1, 4), (3, 2));
     assert!(!selected_cell(0, 0, 1, range));

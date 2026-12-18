@@ -28,6 +28,20 @@ pub(super) fn tokens_text(n: u64) -> String {
     }
 }
 
+/// A path with the home directory written as `~`.
+pub(super) fn short_path(path: &std::path::Path) -> String {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    if let Some(home) = home
+        && let Ok(rest) = path.strip_prefix(&home)
+    {
+        if rest.as_os_str().is_empty() {
+            return "~".to_string();
+        }
+        return format!("~/{}", rest.display());
+    }
+    path.display().to_string()
+}
+
 /// Cells in the footer's context bar, 0 when the terminal is too narrow.
 pub(super) fn bar_width(columns: usize) -> usize {
     if columns < 72 {
@@ -200,6 +214,18 @@ pub(super) fn code_blocks(text: &str) -> Vec<(String, String)> {
 
 #[cfg(test)]
 mod tests {
+    use super::short_path;
+    use std::path::Path;
+
+    #[test]
+    fn shortens_the_home_directory() {
+        let home = std::env::var("HOME").expect("HOME");
+        let path = Path::new(&home).join("Projects/rh");
+        assert_eq!(short_path(&path), "~/Projects/rh");
+        assert_eq!(short_path(Path::new(&home)), "~");
+        assert_eq!(short_path(Path::new("/tmp/x")), "/tmp/x");
+    }
+
     use super::*;
 
     #[test]

@@ -28,7 +28,46 @@ pub fn render(text: &str, width: usize) -> Vec<LogLine> {
     for event in Parser::new_ext(text, options) {
         r.event(event);
     }
-    r.finish()
+    let mut out = r.finish();
+    align_numbers(&mut out);
+    out
+}
+
+/// Ordered lists line their numbers up on the width of the last one.
+fn align_numbers(lines: &mut [LogLine]) {
+    use std::collections::HashMap;
+    let mut widths: HashMap<usize, usize> = HashMap::new();
+    for line in lines.iter() {
+        if let Some((_, indent, number)) = numbered_marker(line) {
+            let digits = number.to_string().len();
+            widths
+                .entry(indent)
+                .and_modify(|width| *width = (*width).max(digits))
+                .or_insert(digits);
+        }
+    }
+    for line in lines.iter_mut() {
+        if let Some((span, indent, number)) = numbered_marker(line) {
+            let width = widths.get(&indent).copied().unwrap_or(1);
+            line.spans[span].text = format!("{number:>width$}. ");
+        }
+    }
+}
+
+fn numbered_marker(line: &LogLine) -> Option<(usize, usize, u64)> {
+    let mut indent = 0;
+    for (index, span) in line.spans.iter().enumerate() {
+        if span.style == line::dim()
+            && let Some(digits) = span.text.strip_suffix(". ")
+            && !digits.is_empty()
+            && digits.chars().all(|c| c.is_ascii_digit())
+            && let Ok(number) = digits.parse()
+        {
+            return Some((index, indent, number));
+        }
+        indent += unicode_width::UnicodeWidthStr::width(span.text.as_str());
+    }
+    None
 }
 
 #[derive(Clone, Copy, Default)]
@@ -732,6 +771,14 @@ mod tests {
 
     fn plain(lines: &[LogLine]) -> Vec<String> {
         lines.iter().map(LogLine::plain).collect()
+    }
+
+    #[test]
+    fn numbered_lists_line_up_their_numbers() {
+        let text = plain(&render("8. eight\n9. nine\n10. ten\n11. eleven", 40));
+        assert_eq!(text, [" 8. eight", " 9. nine", "10. ten", "11. eleven"]);
+        let nested = plain(&render("1. one\n   1. inner", 40));
+        assert_eq!(nested, ["1. one", "  1. inner"]);
     }
 
     #[test]

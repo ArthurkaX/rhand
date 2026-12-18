@@ -4,6 +4,7 @@
 use std::path::Path;
 use std::time::Duration;
 
+use std::io::Write;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -41,12 +42,13 @@ pub async fn run(
     while let Ok(event) = rx.try_recv() {
         early.push(event);
     }
-    for event in early {
-        app.on_event(event);
-    }
     let snapshot = agent.snapshot();
     app.attach(&snapshot.dir, &snapshot.meta);
     app.set_cwd(&snapshot.cwd);
+    app.banner();
+    for event in early {
+        app.on_event(event);
+    }
     app.replay(&snapshot.history);
     if picker {
         app.open_picker(true);
@@ -58,8 +60,25 @@ pub async fn run(
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
     let result = event_loop(&mut agent, &mut app, &mut terminal, &mut events, &mut rx, &mut tick).await;
+    let width = terminal.size().map(|size| size.width as usize).unwrap_or(80);
+    let dump = app.dump(width);
+    let (input, output) = agent.totals();
     agent.discard_if_empty();
     drop(guard);
+    // Back in the scrollback: the conversation and how to come back to it.
+    let mut out = std::io::stdout().lock();
+    for line in &dump {
+        let _ = writeln!(out, "{line}");
+    }
+    if !dump.is_empty() {
+        let _ = writeln!(
+            out,
+            "Session saved · {} in · {} out · rh -c resumes it here",
+            crate::ui::format::tokens_text(input),
+            crate::ui::format::tokens_text(output)
+        );
+    }
+    let _ = out.flush();
     result
 }
 

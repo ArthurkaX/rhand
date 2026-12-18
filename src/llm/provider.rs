@@ -279,6 +279,8 @@ pub trait Provider: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<Reply>> + 'a>>;
 }
 
+const BACKGROUND_NOTE: &str = "With background: true the command starts as job N in the PTY and the call returns at once with [started job N pgid P; log PATH]; use it for a long-running server, a watcher or a parallel build. With wake_on_output: true new output lines wake you after 1 s of silence (batched up to ~2 KB; the rest stays in the log); job exit and input/failure rules wake you too. A background watcher loop is acceptable only with background: true; infinite loops in the foreground are still a bad idea.";
+
 /// The description shown to the model for the bash tool.
 pub fn tool_description(
     user: &str,
@@ -301,11 +303,12 @@ pub fn tool_description(
              something else, or kill -- -PGID. To wait for something, start ONE command that \
              waits for the condition itself (e.g. timeout 600 bash -c 'until CHECK; do sleep 5; \
              done'), then wait for it with job=N. Do not split waiting into repeated \"sleep N; \
-             check\" calls — it saves nothing.",
+             check\" calls — it saves nothing.\n{note}",
             cwd.display(),
             duration_label(react),
             duration_label(stall),
             duration_label(watch_max),
+            note = BACKGROUND_NOTE,
         );
     }
     format!(
@@ -318,8 +321,9 @@ pub fn tool_description(
          yourself whether to wait, do something else, or kill -- -PGID. To wait for something, \
          start ONE command that waits for the condition itself (e.g. timeout 600 bash -c \
          'until CHECK; do sleep 5; done'), then wait for it with job=N. Do not split waiting \
-         into repeated \"sleep N; check\" calls — it saves nothing.",
-        cwd.display()
+         into repeated \"sleep N; check\" calls — it saves nothing.\n{note}",
+        cwd.display(),
+        note = BACKGROUND_NOTE
     )
 }
 
@@ -370,7 +374,7 @@ pub fn system_prompt(transcript_path: &std::path::Path) -> String {
     format!(
         "You are a coding agent. You run inside a minimal framework: one loop that sends this conversation to you, executes the tools you call, and appends their results. Nothing else is decided for you. How you approach the task, how you use your context, and so on are all yours to manage. We do not restrict how you complete the task; your goal is to complete it as efficiently and accurately as possible, giving it your best effort.\n\
          \n\
-         Tool: bash.\n\
+         Tool: bash. Use background: true for long-running servers, watchers and parallel builds; a background loop is acceptable only with background: true (add wake_on_output: true to be woken by its new output). Never run an infinite loop in the foreground.\n\
          \n\
          Your editable context is stored in {}. The framework writes it after every turn. You can edit it to remove, shorten or reorganize anything; if the file changes, your version is what gets sent next. Good context management should reduce overhead and remove irrelevant information from the context so you can stay more focused and do better work.\n\
          \n\
@@ -523,6 +527,14 @@ mod tests {
         assert!(!d.contains("check_s"), "{d}");
         assert!(d.contains("tail of its output"), "{d}");
         assert!(d.contains("elapsed time"), "{d}");
+        assert!(d.contains("background: true"), "{d}");
+        assert!(d.contains("wake_on_output: true"), "{d}");
+        assert!(d.contains("1 s of silence"), "{d}");
+        assert!(
+            d.contains("long-running server, a watcher or a parallel build"),
+            "{d}"
+        );
+        assert!(d.contains("infinite loops in the foreground"), "{d}");
         assert!(
             d.contains(
                 "start ONE command that waits for the condition itself (e.g. timeout 600 bash -c \
@@ -574,6 +586,12 @@ mod tests {
         assert!(!d.contains("timeout_s"), "{d}");
         assert!(!d.contains("check_s"), "{d}");
         assert!(!d.contains("tail --pid"), "{d}");
+        assert!(d.contains("background: true"), "{d}");
+        assert!(d.contains("wake_on_output: true"), "{d}");
+        assert!(
+            d.contains("long-running server, a watcher or a parallel build"),
+            "{d}"
+        );
     }
 
     #[test]
@@ -582,6 +600,8 @@ mod tests {
         assert!(p.contains("Your editable context is stored in /tmp/session/transcript.json."));
         assert!(p.contains("The framework writes it after every turn."));
         assert!(p.contains("After each turn the framework appends one line"));
+        assert!(p.contains("background: true"));
+        assert!(p.contains("Never run an infinite loop in the foreground"));
         assert!(!p.contains("{transcript_path}"), "{p}");
         assert!(!p.contains("image"), "{p}");
         assert!(!p.contains("forget"), "{p}");

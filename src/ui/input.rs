@@ -295,6 +295,11 @@ impl History {
         self.at = None;
     }
 
+    /// The stored entries, newest first, for the history search.
+    pub fn recent(&self) -> Vec<String> {
+        self.entries.iter().rev().cloned().collect()
+    }
+
     pub fn prev(&mut self, current: &str) -> Option<String> {
         if self.entries.is_empty() {
             return None;

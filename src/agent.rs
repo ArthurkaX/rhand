@@ -827,6 +827,48 @@ impl Agent {
         Ok(self.session.dir.clone())
     }
 
+    /// The user's messages, oldest first, for the rewind picker.
+    pub fn checkpoints(&self) -> Vec<(usize, String)> {
+        let mut found = Vec::new();
+        for (index, msg) in self.history.iter().enumerate() {
+            if msg.role != Role::User {
+                continue;
+            }
+            for block in &msg.blocks {
+                if let Block::Text(text) = block
+                    && !text.starts_with("[meter] ")
+                    && !text.starts_with("Summary of the work so far:")
+                    && !text.starts_with("Your last reply was cut off")
+                {
+                    let first = text.lines().next().unwrap_or("").trim().to_string();
+                    found.push((index, first));
+                    break;
+                }
+            }
+        }
+        found
+    }
+
+    /// Drops the history from `at` on and gives back the message that started
+    /// that turn, for the input. The files are left as they are.
+    pub fn rewind_to(&mut self, at: usize) -> Result<String> {
+        if at >= self.history.len() {
+            bail!("there is no message to rewind to");
+        }
+        let text = self.checkpoints().into_iter().find(|(index, _)| *index == at).map(|(_, text)| text);
+        let Some(text) = text else {
+            bail!("the message at {at} is not one you sent");
+        };
+        self.history.truncate(at);
+        self.turns_done = self.history.iter().filter(|m| m.role == Role::Assistant).count() as u32;
+        self.last_context = 0;
+        self.measured_at = self.history.len();
+        self.calls = max_call(&self.history);
+        self.task = first_task(&self.history);
+        self.persist();
+        Ok(text)
+    }
+
     /// `/resume` and `rh -r`: switch to a session already on disk. A session
     /// made in another folder takes the agent there, prompt and all.
     pub fn open_session(&mut self, dir: &std::path::Path) -> Result<()> {
@@ -1250,6 +1292,31 @@ mod tests {
         a.history.push(Msg::user_text("a task"));
         a.discard_if_empty();
         assert!(dir.exists(), "a session with history stays");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn rewinds_to_before_a_message() {
+        let base = std::env::temp_dir().join(format!("rh-rewind-{}", std::process::id()));
+        let dir = base.join("session");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut a = agent();
+        a.session.dir = dir;
+        a.history = vec![
+            Msg::user_text("first"),
+            Msg { role: Role::Assistant, blocks: vec![Block::Text("one".into())] },
+            Msg::user_text("second"),
+            Msg { role: Role::Assistant, blocks: vec![Block::Text("two".into())] },
+            Msg::user_text("[meter] context 1/2"),
+        ];
+        let turns = a.checkpoints();
+        assert_eq!(turns, [(0, "first".to_string()), (2, "second".to_string())]);
+        let text = a.rewind_to(2).unwrap();
+        assert_eq!(text, "second");
+        assert_eq!(a.history.len(), 2);
+        assert_eq!(a.turns_done, 1);
+        assert_eq!(a.task, "first");
+        assert!(a.rewind_to(9).is_err());
         let _ = std::fs::remove_dir_all(&base);
     }
 

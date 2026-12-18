@@ -11,6 +11,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 const TOOLS: [&[&str]; 2] = [&["wl-copy"], &["xclip", "-selection", "clipboard"]];
+const PASTE_TOOLS: [&[&str]; 2] = [&["wl-paste", "--no-newline"], &["xclip", "-o", "-selection", "clipboard"]];
 const TOOL_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Copies `text` to the clipboard. Returns `None` when `wl-copy` or `xclip`
@@ -20,6 +21,53 @@ pub fn copy(text: &str) -> Option<String> {
     let ssh = std::env::var_os("SSH_CONNECTION").is_some();
     let path = std::env::var_os("PATH");
     copy_with(text, ssh, path.as_deref())
+}
+
+/// Text from the local clipboard (Ctrl-V), or None when no tool has it.
+/// Over SSH the local clipboard would be the wrong machine's.
+pub fn paste() -> Option<String> {
+    let ssh = std::env::var_os("SSH_CONNECTION").is_some();
+    let path = std::env::var_os("PATH");
+    paste_with(ssh, path.as_deref())
+}
+
+fn paste_with(skip_tools: bool, path: Option<&OsStr>) -> Option<String> {
+    if skip_tools {
+        return None;
+    }
+    for argv in PASTE_TOOLS {
+        if let Some(text) = read_tool(argv, path) {
+            return Some(text);
+        }
+    }
+    None
+}
+
+fn read_tool(argv: &[&str], path: Option<&OsStr>) -> Option<String> {
+    let mut cmd = Command::new(argv[0]);
+    cmd.args(&argv[1..])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    if let Some(path) = path {
+        cmd.env("PATH", path);
+    }
+    let mut child = cmd.spawn().ok()?;
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => {
+                return child.wait_with_output().ok().map(|out| String::from_utf8_lossy(&out.stdout).to_string());
+            }
+            Ok(Some(_)) => return None,
+            Ok(None) if started.elapsed() < TOOL_TIMEOUT => std::thread::sleep(Duration::from_millis(10)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
 }
 
 /// The OSC 52 sequence that asks the terminal itself to copy `text`.

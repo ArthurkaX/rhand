@@ -32,6 +32,9 @@ pub(super) enum Request {
     CopyCode { text: String, which: String },
     Undo { commit: String, label: String },
     EditContext,
+    InsertText(String),
+    ListTurns,
+    Rewind(usize),
 }
 
 /// What a modal wants from the loop: nothing, closing rh, or a session change.
@@ -132,6 +135,57 @@ impl Overlay {
             filterable: false,
             allow_typed: false,
             action: SelectAction::Code { which: which.to_string(), blocks: blocks.to_vec() },
+        })
+    }
+
+    /// Ctrl-R: what you sent before, newest first; Enter puts it in the input.
+    pub(super) fn select_history(entries: &[String]) -> Self {
+        let rows = entries
+            .iter()
+            .map(|text| SelectRow {
+                label: line::cut(text.lines().next().unwrap_or(""), 70),
+                detail: if text.lines().count() > 1 {
+                    format!("{} lines", text.lines().count())
+                } else {
+                    String::new()
+                },
+                value: text.clone(),
+            })
+            .collect::<Vec<_>>();
+        Overlay::Select(Select {
+            title: "Search what you sent".into(),
+            subtitle: String::new(),
+            rows,
+            shown: (0..entries.len()).collect(),
+            filter: String::new(),
+            at: 0,
+            filterable: true,
+            allow_typed: false,
+            action: SelectAction::History,
+        })
+    }
+
+    /// Esc Esc on an empty input: go back to before one of your messages.
+    pub(super) fn select_turns(turns: &[(usize, String)]) -> Self {
+        let rows = turns
+            .iter()
+            .rev()
+            .map(|(index, text)| SelectRow {
+                label: line::cut(text, 70),
+                detail: String::new(),
+                value: index.to_string(),
+            })
+            .collect::<Vec<_>>();
+        Overlay::Select(Select {
+            title: "Rewind to before a message".into(),
+            subtitle: "The conversation goes back to before it and the message returns to the input; the files stay as they are (/undo restores the last one).".into(),
+            rows,
+            shown: (0..turns.len()).collect(),
+            filter: String::new(),
+            at: 0,
+            filterable: true,
+            allow_typed: false,
+            action: SelectAction::Rewind,
         })
     }
 
@@ -689,6 +743,8 @@ enum SelectAction {
     Model,
     Effort,
     Code { which: String, blocks: Vec<(String, String)> },
+    History,
+    Rewind,
 }
 
 enum SelectStep {
@@ -781,6 +837,11 @@ impl Select {
                         let text = blocks.get(index).map(|(_, text)| text.clone()).unwrap_or_default();
                         Request::CopyCode { text, which: format!("code block from the {which}") }
                     }
+                    SelectAction::History => Request::InsertText(value),
+                    SelectAction::Rewind => match value.parse::<usize>() {
+                        Ok(index) => Request::Rewind(index),
+                        Err(_) => return SelectStep::Keep,
+                    },
                 };
                 return SelectStep::Request(request);
             }

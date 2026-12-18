@@ -1,0 +1,403 @@
+use super::*;
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+
+#[test]
+fn selection_covers_partial_first_and_last_lines() {
+    let range = ((1, 4), (3, 2));
+    assert!(!selected_cell(0, 0, 1, range));
+    assert!(selected_cell(1, 4, 1, range));
+    assert!(selected_cell(2, 0, 1, range));
+    assert!(selected_cell(3, 1, 1, range));
+    assert!(!selected_cell(3, 2, 1, range));
+    assert!(!selected_cell(2, 0, 1, ((2, 0), (2, 0))));
+}
+
+#[test]
+fn footer_keeps_the_model_and_the_turn() {
+    let mut app = App::new("test-model".into(), Some("high".into()), 1_000_000, String::new());
+    app.context = 23_400;
+    app.turn = 5;
+    let text: String = app.footer(100).spans.iter().map(|s| s.content.to_string()).collect();
+    assert!(text.contains("test-model"), "{text}");
+    assert!(text.contains("2%"), "{text}");
+    assert!(text.contains("turn 5"), "{text}");
+    assert!(text.contains("2%"), "{text}");
+}
+
+fn screen_text(terminal: &Terminal<TestBackend>) -> Vec<String> {
+    let buffer = terminal.backend().buffer();
+    let width = buffer.area.width as usize;
+    buffer
+        .content
+        .chunks(width)
+        .map(|row| row.iter().map(|c| c.symbol()).collect::<String>())
+        .collect()
+}
+
+#[test]
+fn renders_the_feed_the_input_and_the_footer() {
+    let mut app = App::new("test-model".into(), None, 128_000, String::new());
+    app.on_event(Event::Startup {
+        tokens: 374,
+        model: "test-model".into(),
+        session: PathBuf::from("/tmp/session"),
+    });
+    app.on_event(Event::Text("# Done\n\n- one\n- two".into()));
+    app.on_event(Event::TextEnd);
+    app.context = 1_200;
+    app.turn = 2;
+    app.input.set_text("next task");
+
+    let mut terminal = Terminal::new(TestBackend::new(60, 16)).unwrap();
+    terminal.draw(|frame| app.render(frame)).unwrap();
+    let rows = screen_text(&terminal);
+    let screen = rows.join("\n");
+    assert!(screen.contains("Done"), "{screen}");
+    assert!(screen.contains("- one"), "{screen}");
+    assert!(screen.contains("› next task"), "{screen}");
+    assert!(screen.contains("test-model"), "{screen}");
+    assert!(screen.contains("turn 2"), "{screen}");
+    assert!(rows.iter().all(|r| r.chars().count() <= 60), "{screen}");
+}
+
+#[test]
+fn a_busy_turn_shows_the_activity_and_the_queue() {
+    let mut app = App::new("m".into(), None, 128_000, String::new());
+    app.begin_turn("first");
+    app.phase = Phase::Running { command: "cargo test".into(), started: Instant::now() };
+    app.queue.push_back("second".into());
+    app.feed.start_tool(1, "cargo test".into(), false);
+    let mut terminal = Terminal::new(TestBackend::new(70, 18)).unwrap();
+    terminal.draw(|frame| app.render(frame)).unwrap();
+    let screen = screen_text(&terminal).join("\n");
+    assert!(screen.contains("Running"), "{screen}");
+    assert!(screen.contains("at the next step"), "{screen}");
+    assert!(screen.contains("esc to interrupt"), "{screen}");
+}
+
+#[test]
+fn slash_commands_are_handled_in_place() {
+    let mut app = App::new("m".into(), None, 1000, String::new());
+    app.feed.push(Item::User("old".into()));
+    app.input.set_text("/clear");
+    assert_eq!(app.submit(), Action::None);
+    assert!(app.feed.lines(40).is_empty(), "the feed must be cleared");
+
+    app.input.set_text("/help");
+    assert_eq!(app.submit(), Action::None);
+    assert!(app.overlay.is_open(), "the shortcut sheet opens");
+
+    app.input.set_text("/nope");
+    assert_eq!(app.submit(), Action::None);
+    let text: String = app.feed.lines(60).iter().map(LogLine::plain).collect::<Vec<_>>().join("\n");
+    assert!(text.contains("No command /nope"), "{text}");
+
+    app.input.set_text("/quit");
+    assert_eq!(app.submit(), Action::Quit);
+    app.input.set_text("  ");
+    assert_eq!(app.submit(), Action::None);
+}
+
+#[test]
+fn a_submit_during_a_turn_is_queued() {
+    let mut app = App::new("m".into(), None, 1000, String::new());
+    app.begin_turn("first");
+    app.input.set_text("second");
+    assert_eq!(app.submit(), Action::None);
+    assert_eq!(app.queue.pop_front().as_deref(), Some("second"));
+    assert!(app.input.is_blank());
+}
+
+#[test]
+fn enter_runs_a_command_from_the_menu() {
+    let mut app = App::new("m".into(), None, 1000, String::new());
+    app.input.set_text("/exi");
+    app.input.col = 4;
+    app.refresh_menu();
+    assert_eq!(app.on_key(press(KeyCode::Enter)), Action::Quit);
+
+    let mut app = App::new("m".into(), None, 1000, String::new());
+    app.input.set_text("/rename");
+    app.refresh_menu();
+    assert_eq!(app.on_key(press(KeyCode::Enter)), Action::None);
+    assert_eq!(app.input.text(), "/rename ");
+}
+
+#[test]
+fn a_selection_is_highlighted_in_the_feed() {
+    use ratatui::style::Modifier;
+    let mut app = App::new("m".into(), None, 1000, String::new());
+    app.feed.push(Item::User("selected text".into()));
+    let mut terminal = Terminal::new(TestBackend::new(40, 10)).unwrap();
+    terminal.draw(|frame| app.render(frame)).unwrap();
+    // row 0 of the feed is the user line: "› selected text"
+    app.selection = Some(Selection { anchor: (0, 2), head: (0, 8) });
+    terminal.draw(|frame| app.render(frame)).unwrap();
+    let buffer = terminal.backend().buffer();
+    let reversed = buffer
+        .cell(ratatui::layout::Position { x: 2, y: 0 })
+        .is_some_and(|c| c.modifier.contains(Modifier::REVERSED));
+    assert!(reversed, "the selected cells must be reversed");
+    let plain = buffer.cell(ratatui::layout::Position { x: 12, y: 0 });
+    assert!(plain.is_some_and(|c| !c.modifier.contains(Modifier::REVERSED)));
+}
+
+#[test]
+fn scrolling_is_clamped_to_the_feed() {
+    let mut app = App::new("m".into(), None, 1000, String::new());
+    app.scroll_up(5);
+    assert_eq!(app.scroll, 5);
+    app.scroll_down(9);
+    assert_eq!(app.scroll, 0);
+}
+
+fn press(code: KeyCode) -> KeyEvent {
+    KeyEvent::new(code, KeyModifiers::NONE)
+}
+
+fn ctrl(code: char) -> KeyEvent {
+    KeyEvent::new(KeyCode::Char(code), KeyModifiers::CONTROL)
+}
+
+fn sample_meta(id: &str, title: &str) -> Meta {
+    Meta {
+        id: id.into(),
+        cwd: PathBuf::from("/work"),
+        title: title.into(),
+        model: "model".into(),
+        created: 10,
+        updated: 20,
+        turns: 3,
+        context: 500,
+    }
+}
+
+fn flat(app: &mut App) -> String {
+    app.feed.lines(80).iter().map(LogLine::plain).collect::<Vec<_>>().join("\n")
+}
+
+#[test]
+fn replays_a_history_without_the_meter() {
+    use serde_json::json;
+    let mut app = App::new("m".into(), None, 1000, String::new());
+    let history = vec![
+        Msg::user_text("do it"),
+        Msg {
+            role: Role::Assistant,
+            blocks: vec![
+                MsgBlock::Thinking(json!({"type": "thinking", "thinking": "pondering"})),
+                MsgBlock::Text("looking".into()),
+                MsgBlock::ToolUse {
+                    id: "tu_1".into(),
+                    name: "bash".into(),
+                    input: json!({"command": "ls -l"}),
+                },
+            ],
+        },
+        Msg {
+            role: Role::User,
+            blocks: vec![
+                MsgBlock::ToolResult {
+                    id: "tu_1".into(),
+                    n: 1,
+                    content: "#1 exit=0 0.2s\nfile.txt".into(),
+                    is_error: false,
+                },
+                MsgBlock::Text("[meter] context 120/128k".into()),
+            ],
+        },
+        Msg {
+            role: Role::Assistant,
+            blocks: vec![MsgBlock::Text("done".into())],
+        },
+    ];
+    app.replay(&history);
+    let text = flat(&mut app);
+    assert!(text.contains("do it"), "{text}");
+    assert!(text.contains("looking"), "{text}");
+    assert!(text.contains("pondered"), "{text}");
+    assert!(text.contains("$ ls -l"), "{text}");
+    assert!(text.contains("0.2s"), "{text}");
+    assert!(text.contains("file.txt"), "{text}");
+    assert!(text.contains("done"), "{text}");
+    assert!(!text.contains("[meter]"), "{text}");
+}
+
+#[test]
+fn session_commands_become_requests() {
+    let mut app = App::new("m".into(), None, 1000, String::new());
+    for (command, request) in [
+        ("/new", Request::New),
+        ("/fork", Request::Fork),
+        ("/branch", Request::Fork),
+        ("/rename a title", Request::RenameCurrent("a title".into())),
+    ] {
+        app.input.set_text(command);
+        assert_eq!(app.submit(), Action::None);
+        assert_eq!(app.next_request(), Some(request.clone()), "{command}");
+    }
+
+    app.input.set_text("/resume");
+    app.submit();
+    assert!(app.overlay.is_open());
+
+    app.begin_turn("busy");
+    app.input.set_text("/new");
+    app.submit();
+    assert!(app.next_request().is_none(), "a turn is running");
+}
+
+#[test]
+fn ctrl_r_searches_what_was_sent() {
+    let mut app = App::new("m".into(), None, 1000, String::new());
+    app.history.push("earlier message");
+    assert_eq!(app.on_key(ctrl('r')), Action::None);
+    assert!(matches!(app.overlay, Overlay::Select(_)));
+    assert_eq!(app.on_key(press(KeyCode::Enter)), Action::None);
+    assert_eq!(app.next_request(), Some(Request::InsertText("earlier message".into())));
+}
+
+#[test]
+fn esc_twice_on_an_empty_input_asks_to_rewind() {
+    let mut app = App::new("m".into(), None, 1000, String::new());
+    assert_eq!(app.on_key(press(KeyCode::Esc)), Action::None);
+    assert_eq!(app.on_key(press(KeyCode::Esc)), Action::None);
+    assert_eq!(app.next_request(), Some(Request::ListTurns));
+}
+
+#[test]
+fn ctrl_g_and_ctrl_x_ctrl_e_edit_the_input() {
+    let mut app = App::new("m".into(), None, 1000, String::new());
+    app.input.set_text("a draft");
+    assert_eq!(app.on_key(ctrl('g')), Action::EditInput("a draft".into()));
+    assert_eq!(app.on_key(ctrl('x')), Action::None);
+    assert_eq!(app.on_key(ctrl('e')), Action::EditInput("a draft".into()));
+}
+
+#[test]
+fn alt_p_asks_for_the_models() {
+    let mut app = App::new("m".into(), None, 1000, String::new());
+    assert_eq!(app.on_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::ALT)), Action::None);
+    assert_eq!(app.next_request(), Some(Request::ListModels));
+}
+
+#[test]
+fn loading_a_session_resets_the_feed_and_the_footer() {
+    let mut app = App::new("m".into(), None, 1000, String::new());
+    app.feed.push(Item::User("old".into()));
+    let meta = sample_meta("s2", "a title");
+    let history = vec![Msg::user_text("fresh start")];
+    app.load(Path::new("/sessions/s2"), &meta, &history);
+    assert_eq!(app.context, meta.context);
+    assert_eq!(app.turn, meta.turns);
+    assert_eq!(app.title, "a title");
+    assert_eq!(app.current_session, PathBuf::from("/sessions/s2"));
+    let text = flat(&mut app);
+    assert!(text.contains("fresh start"), "{text}");
+    assert!(!text.contains("old"), "{text}");
+}
+
+#[test]
+fn step_c_commands_queue_requests_and_warn_on_bad_effort() {
+    let mut app = App::new("m".into(), Some("high".into()), 1000, String::new());
+    app.input.set_text("/model");
+    assert_eq!(app.submit(), Action::None);
+    assert_eq!(app.next_request(), Some(Request::ListModels));
+
+    app.input.set_text("/model gpt-5");
+    assert_eq!(app.submit(), Action::None);
+    assert_eq!(app.next_request(), Some(Request::SetModel("gpt-5".into())));
+
+    app.input.set_text("/effort xhigh");
+    assert_eq!(app.submit(), Action::None);
+    assert_eq!(app.next_request(), Some(Request::SetEffort("xhigh".into())));
+
+    app.input.set_text("/effort huge");
+    assert_eq!(app.submit(), Action::None);
+    assert!(app.next_request().is_none());
+    let text = flat(&mut app);
+    assert!(text.contains("m takes the effort low, medium, high, xhigh or max"), "{text}");
+
+    app.input.set_text("/context");
+    assert_eq!(app.submit(), Action::None);
+    assert_eq!(app.next_request(), Some(Request::EditContext));
+
+    app.begin_turn("busy");
+    for command in ["/model gpt", "/effort low", "/context", "/undo"] {
+        app.input.set_text(command);
+        assert_eq!(app.submit(), Action::None);
+        assert!(app.next_request().is_none(), "{command} must wait for the turn");
+    }
+}
+
+#[test]
+fn copy_collects_replies_and_validates_its_argument() {
+    let mut app = App::new("m".into(), None, 1000, String::new());
+    app.input.set_text("/copy");
+    app.submit();
+    assert!(flat(&mut app).contains("No reply to copy yet."));
+
+    let first = "first:\n```rust\nfn a() {}\n```\n```py\nprint(1)\n```";
+    app.on_event(Event::Text(first.into()));
+    app.on_event(Event::TextEnd);
+    app.on_event(Event::Text("second answer".into()));
+    app.on_event(Event::TextEnd);
+    assert_eq!(app.replies, [first.to_string(), "second answer".to_string()]);
+
+    app.input.set_text("/copy nope");
+    app.submit();
+    assert!(flat(&mut app).contains("Use /copy, /copy N"));
+
+    app.input.set_text("/copy 3");
+    app.submit();
+    assert!(flat(&mut app).contains("There are 2 replies to copy from."), "{}", flat(&mut app));
+
+    app.input.set_text("/copy code");
+    app.submit();
+    assert!(flat(&mut app).contains("No code block in the model's last reply."));
+    app.input.set_text("/copy code 2");
+    app.submit();
+    assert!(matches!(app.overlay, Overlay::Select(_)), "two code blocks open a picker");
+
+    app.replay(&[Msg {
+        role: Role::Assistant,
+        blocks: vec![MsgBlock::Text("old reply".into())],
+    }]);
+    assert_eq!(app.replies, ["old reply"]);
+    app.input.set_text("/copy 2");
+    app.submit();
+    assert!(flat(&mut app).contains("There is 1 reply to copy from."));
+}
+
+#[test]
+fn status_shows_the_model_context_and_session() {
+    let mut app = App::new("m".into(), Some("high".into()), 1000, "api.test".into());
+    app.set_provider("openai");
+    app.context = 250;
+    app.turn = 3;
+    app.current_session = PathBuf::from("/tmp/rhand-status-session");
+    app.cwd = PathBuf::from("/tmp");
+    app.input.set_text("/status");
+    app.submit();
+    let text = flat(&mut app);
+    assert!(text.contains("Model") && text.contains("m · high · openai"), "{text}");
+    assert!(text.contains("250 tokens of 1000 (25%)"), "{text}");
+    assert!(text.contains("/tmp/rhand-status-session"), "{text}");
+    assert!(text.contains("Turns") && text.contains("3"), "{text}");
+    assert!(text.contains("Snapshots"), "{text}");
+}
+
+#[test]
+fn diff_and_undo_without_a_checkpoint_say_so() {
+    let mut app = App::new("m".into(), None, 1000, String::new());
+    app.current_session = PathBuf::from("/tmp/rhand-no-checkpoints");
+    app.cwd = PathBuf::from("/tmp");
+    app.input.set_text("/diff");
+    app.submit();
+    assert!(flat(&mut app).contains("Nothing to compare with yet"));
+
+    app.input.set_text("/undo");
+    app.submit();
+    assert!(flat(&mut app).contains("Nothing to undo in this session."));
+}

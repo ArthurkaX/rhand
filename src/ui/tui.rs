@@ -112,6 +112,8 @@ async fn event_loop(
                         Action::Clear => {
                             terminal.clear()?;
                         }
+                        Action::EditInput(draft) => edit_input(app, terminal, &draft)?,
+                        Action::Suspend => suspend(terminal)?,
                         Action::Interrupt | Action::None => {}
                     },
                     Some(Err(e)) => return Err(e).context("reading terminal events"),
@@ -219,6 +221,26 @@ async fn apply_requests(
                 Err(e) => app.show_error(format!("The files could not be restored: {e:#}")),
             },
             Request::EditContext => edit_context(agent, app, terminal)?,
+            Request::InsertText(text) => app.set_input(&text),
+            Request::ListTurns => {
+                let turns = agent.checkpoints();
+                if turns.is_empty() {
+                    app.say("Nothing to rewind to.");
+                } else {
+                    app.open_rewind_picker(&turns);
+                }
+            }
+            Request::Rewind(at) => match agent.rewind_to(at) {
+                Ok(text) => {
+                    let snapshot = agent.snapshot();
+                    app.set_cwd(&snapshot.cwd);
+                    app.set_provider(agent.provider_name());
+                    app.load(&snapshot.dir, &snapshot.meta, &snapshot.history);
+                    app.set_input(&text);
+                    app.notify("rewound · the message is back in the input");
+                }
+                Err(e) => app.show_error(format!("{e:#}")),
+            },
         }
     }
     Ok(())
@@ -263,6 +285,40 @@ fn edit_context(
             "transcript.json was edited but could not be loaded ({e:#}); the previous transcript is used."
         )),
     }
+    Ok(())
+}
+
+/// Ctrl-G / Ctrl-X Ctrl-E: the input draft in $EDITOR, then back to the screen.
+fn edit_input(
+    app: &mut App,
+    terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
+    draft: &str,
+) -> Result<()> {
+    let path = std::env::temp_dir().join(format!("rh-input-{}.md", std::process::id()));
+    if let Err(e) = std::fs::write(&path, draft) {
+        app.show_error(format!("The input draft could not be written: {e:#}"));
+        return Ok(());
+    }
+    restore();
+    let edited = run_editor(&path);
+    *terminal = enter()?;
+    terminal.clear()?;
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let _ = std::fs::remove_file(&path);
+    if let Err(e) = edited {
+        app.show_error(format!("The editor could not be started: {e:#}"));
+        return Ok(());
+    }
+    app.set_input(text.trim_end_matches('\n'));
+    Ok(())
+}
+
+/// Ctrl-Z: back to the shell until `fg`, then the screen again.
+fn suspend(terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>) -> Result<()> {
+    restore();
+    let _ = nix::sys::signal::raise(nix::sys::signal::Signal::SIGTSTP);
+    *terminal = enter()?;
+    terminal.clear()?;
     Ok(())
 }
 
@@ -315,6 +371,8 @@ async fn run_turn(
                             Action::Clear => {
                                 terminal.clear()?;
                             }
+                            Action::EditInput(draft) => edit_input(app, terminal, &draft)?,
+                            Action::Suspend => suspend(terminal)?,
                             _ => {}
                         },
                         Some(Err(e)) => return Err(e).context("reading terminal events"),

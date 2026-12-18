@@ -1,5 +1,5 @@
-//! Markdown for the feed: headings, lists, quotes, rules, inline styles and
-//! fenced code, rendered to styled lines without syntax highlighting.
+//! Markdown for the feed: headings, lists, quotes, rules, links, tables and
+//! fenced code with a small, palette-coloured highlighter.
 
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use ratatui::style::{Modifier, Style};
@@ -18,6 +18,7 @@ pub fn render(text: &str, width: usize) -> Vec<LogLine> {
         item: None,
         heading: None,
         code: None,
+        links: Vec::new(),
         table: None,
     };
     let mut options = Options::empty();
@@ -66,6 +67,8 @@ struct Renderer {
     heading: Option<HeadingLevel>,
     /// Language of the open fenced code block (empty when there is none).
     code: Option<String>,
+    /// Destinations of the open links, for ` (url)` after their text.
+    links: Vec<String>,
     table: Option<Table>,
 }
 
@@ -81,9 +84,7 @@ impl Renderer {
                     self.text(&text);
                 }
             }
-            Event::Code(text) => {
-                self.inline.push(Span::new(format!(" {text} "), line::code()));
-            }
+            Event::Code(text) => self.inline.push(Span::new(text.to_string(), line::code())),
             Event::InlineMath(text) | Event::DisplayMath(text) => {
                 self.inline.push(Span::new(format!(" ${text}$ "), line::code()));
             }
@@ -91,8 +92,7 @@ impl Renderer {
             Event::HardBreak => self.inline.push(Span::new("\n", Style::default())),
             Event::Rule => {
                 self.flush_paragraph();
-                let rule = "─".repeat(self.width.saturating_sub(self.quote * 2));
-                self.block_line(vec![Span::new(rule, line::dim())], &[], &[]);
+                self.block_line(vec![Span::new("---", line::rule())], &[], &[]);
                 self.gap();
             }
             Event::TaskListMarker(done) => {
@@ -120,14 +120,8 @@ impl Renderer {
                     CodeBlockKind::Fenced(lang) => lang.to_string(),
                     CodeBlockKind::Indented => String::new(),
                 };
-                let lang = lang.trim().to_string();
-                if !lang.is_empty() {
-                    self.gap();
-                    let mut prefix = self.quote_prefix();
-                    prefix.push(Span::new("▎ ", line::dim()));
-                    self.block_line(vec![Span::new(lang.clone(), line::dim())], &prefix, &prefix);
-                }
-                self.code = Some(lang);
+                self.gap();
+                self.code = Some(lang.trim().to_string());
             }
             Tag::List(start) => {
                 self.flush_paragraph();
@@ -142,7 +136,7 @@ impl Renderer {
                         *n += 1;
                         m
                     }
-                    _ => "• ".to_string(),
+                    _ => "- ".to_string(),
                 };
                 let indent = "  ".repeat(depth);
                 let lead = self.quote_spans(indent.clone(), &marker);
@@ -155,7 +149,10 @@ impl Renderer {
             Tag::Emphasis => self.fmt.emphasis = true,
             Tag::Strong => self.fmt.strong = true,
             Tag::Strikethrough => self.fmt.strike = true,
-            Tag::Link { .. } => self.fmt.link = true,
+            Tag::Link { dest_url, .. } => {
+                self.links.push(dest_url.to_string());
+                self.fmt.link = true;
+            }
             Tag::Table(aligns) => {
                 self.flush_paragraph();
                 self.table = Some(Table { aligns, ..Table::default() });
@@ -175,11 +172,10 @@ impl Renderer {
             TagEnd::Paragraph => self.flush_paragraph(),
             TagEnd::Heading(level) => {
                 self.heading = None;
-                let style = if matches!(level, HeadingLevel::H1 | HeadingLevel::H2) {
-                    line::accent()
-                } else {
-                    line::bold()
-                };
+                let mut style = line::bold();
+                if level == HeadingLevel::H1 {
+                    style = style.add_modifier(Modifier::ITALIC | Modifier::UNDERLINED);
+                }
                 self.inline.iter_mut().for_each(|s| s.style = s.style.patch(style));
                 self.flush_paragraph();
                 self.gap();
@@ -204,7 +200,12 @@ impl Renderer {
             TagEnd::Emphasis => self.fmt.emphasis = false,
             TagEnd::Strong => self.fmt.strong = false,
             TagEnd::Strikethrough => self.fmt.strike = false,
-            TagEnd::Link => self.fmt.link = false,
+            TagEnd::Link => {
+                self.fmt.link = false;
+                if let Some(url) = self.links.pop() {
+                    self.inline.push(Span::new(format!(" ({url})"), line::dim()));
+                }
+            }
             TagEnd::TableCell => {
                 let mut cell = LogLine::default();
                 for span in std::mem::take(&mut self.inline) {
@@ -248,7 +249,7 @@ impl Renderer {
         if text.is_empty() {
             return;
         }
-        let mut style = line::text();
+        let mut style = if self.quote > 0 { line::italic_dim() } else { line::text() };
         if self.fmt.strong {
             style = style.add_modifier(Modifier::BOLD);
         }
@@ -259,7 +260,7 @@ impl Renderer {
             style = style.add_modifier(Modifier::CROSSED_OUT);
         }
         if self.fmt.link {
-            style = style.add_modifier(Modifier::UNDERLINED);
+            style = style.fg(line::accent_color()).add_modifier(Modifier::UNDERLINED);
         }
         self.inline.push(Span::new(text, style));
     }
@@ -267,7 +268,7 @@ impl Renderer {
     fn quote_spans(&self, indent: String, marker: &str) -> Vec<Span> {
         let mut spans = Vec::new();
         for _ in 0..self.quote {
-            spans.push(Span::new("│ ", line::dim()));
+            spans.push(Span::new("▌ ", line::dim()));
         }
         if !indent.is_empty() {
             spans.push(Span::new(indent, Style::default()));
@@ -305,7 +306,7 @@ impl Renderer {
     fn quote_prefix(&self) -> Vec<Span> {
         let mut spans = Vec::new();
         for _ in 0..self.quote {
-            spans.push(Span::new("│ ", line::dim()));
+            spans.push(Span::new("▌ ", line::dim()));
         }
         spans
     }
@@ -315,14 +316,11 @@ impl Renderer {
     }
 
     fn code_lines(&mut self, text: &str) {
-        let prefix = {
-            let mut p = self.quote_prefix();
-            p.push(Span::new("▎ ", line::dim()));
-            p
-        };
+        let lang = self.code.clone().unwrap_or_default();
+        let prefix = [Span::new("  ", Style::default())];
         let text = text.trim_end_matches('\n');
         for raw in text.split('\n') {
-            let spans = [Span::new(raw.to_string(), line::dim())];
+            let spans = highlight(raw, &lang);
             let lines = line::wrap(&spans, self.width, &prefix, &prefix);
             self.out.extend(lines);
         }
@@ -341,6 +339,183 @@ impl Renderer {
         }
         self.out
     }
+}
+
+fn comment_marker(lang: &str) -> Option<&'static str> {
+    match lang {
+        "rust" | "rs" | "c" | "cpp" | "c++" | "h" | "js" | "javascript" | "ts" | "typescript"
+        | "go" | "java" | "swift" | "kotlin" | "scala" | "cs" | "csharp" => Some("//"),
+        "python" | "py" | "sh" | "bash" | "shell" | "zsh" | "toml" | "yaml" | "yml" | "ruby"
+        | "rb" | "makefile" | "dockerfile" => Some("#"),
+        "sql" | "lua" | "haskell" | "hs" => Some("--"),
+        _ => None,
+    }
+}
+
+fn keywords(lang: &str) -> &'static [&'static str] {
+    match lang {
+        "rust" | "rs" => &[
+            "fn", "let", "mut", "pub", "struct", "enum", "impl", "trait", "for", "while", "if",
+            "else", "match", "return", "use", "mod", "const", "static", "async", "await", "move",
+            "where", "Self", "self", "crate", "super", "in", "as", "loop", "break", "continue",
+            "true", "false", "Some", "None", "Ok", "Err", "type", "ref", "dyn", "unsafe",
+            "extern", "macro_rules",
+        ],
+        "python" | "py" => &[
+            "def", "class", "import", "from", "lambda", "with", "try", "except", "finally",
+            "pass", "and", "or", "not", "is", "elif", "raise", "yield", "return", "if", "else",
+            "for", "while", "in", "as", "True", "False", "None", "async", "await", "global",
+            "nonlocal", "assert", "del",
+        ],
+        "js" | "javascript" | "ts" | "typescript" => &[
+            "function", "const", "let", "var", "new", "this", "typeof", "instanceof", "return",
+            "if", "else", "for", "while", "do", "switch", "case", "break", "continue", "class",
+            "extends", "import", "export", "from", "async", "await", "try", "catch", "finally",
+            "throw", "true", "false", "null", "undefined", "interface", "type", "enum", "public",
+            "private", "readonly",
+        ],
+        "sh" | "bash" | "shell" | "zsh" => &[
+            "if", "then", "else", "elif", "fi", "for", "while", "do", "done", "case", "esac",
+            "function", "export", "local", "return", "in", "echo", "cd", "set", "unset", "read",
+            "printf",
+        ],
+        "go" => &[
+            "func", "package", "import", "var", "const", "type", "struct", "interface", "for",
+            "if", "else", "switch", "case", "return", "go", "defer", "select", "chan", "map",
+            "range", "break", "continue", "true", "false", "nil",
+        ],
+        _ => &[],
+    }
+}
+
+/// A code line in the palette's few colours: comments, strings, numbers and
+/// keywords; everything else is the code colour.
+fn highlight(line: &str, lang: &str) -> Vec<Span> {
+    let marker = comment_marker(lang);
+    let chars: Vec<char> = line.chars().collect();
+    if let Some(marker) = marker
+        && line.trim_start().starts_with(marker)
+    {
+        return vec![Span::new(line.to_string(), line::italic_dim())];
+    }
+    let words = keywords(lang);
+    let mut spans = Vec::new();
+    let mut plain = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let rest: String = chars[i..].iter().collect();
+        if let Some(marker) = marker
+            && rest.starts_with(marker)
+            && (marker != "#" || i == 0 || chars[i - 1].is_whitespace())
+        {
+            if !plain.is_empty() {
+                spans.push(Span::new(std::mem::take(&mut plain), line::code()));
+            }
+            spans.push(Span::new(rest, line::italic_dim()));
+            return spans;
+        }
+        let ch = chars[i];
+        if ch == '"' || ch == '\'' {
+            if !plain.is_empty() {
+                spans.push(Span::new(std::mem::take(&mut plain), line::code()));
+            }
+            let quote = ch;
+            let mut text = String::new();
+            text.push(ch);
+            i += 1;
+            while i < chars.len() {
+                let c = chars[i];
+                text.push(c);
+                i += 1;
+                if c == '\\' && i < chars.len() {
+                    text.push(chars[i]);
+                    i += 1;
+                } else if c == quote {
+                    break;
+                }
+            }
+            spans.push(Span::new(text, line::string()));
+            continue;
+        }
+        if ch.is_ascii_digit() {
+            if !plain.is_empty() {
+                spans.push(Span::new(std::mem::take(&mut plain), line::code()));
+            }
+            let mut text = String::new();
+            while i < chars.len()
+                && (chars[i].is_ascii_alphanumeric() || chars[i] == '.' || chars[i] == '_')
+            {
+                text.push(chars[i]);
+                i += 1;
+            }
+            spans.push(Span::new(text, line::number()));
+            continue;
+        }
+        if ch.is_alphanumeric() || ch == '_' {
+            if !plain.is_empty() {
+                spans.push(Span::new(std::mem::take(&mut plain), line::code()));
+            }
+            let mut text = String::new();
+            while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') {
+                text.push(chars[i]);
+                i += 1;
+            }
+            let style = if words.contains(&text.as_str()) {
+                line::accent_plain()
+            } else {
+                line::code()
+            };
+            spans.push(Span::new(text, style));
+            continue;
+        }
+        plain.push(ch);
+        i += 1;
+    }
+    if !plain.is_empty() {
+        spans.push(Span::new(plain, line::code()));
+    }
+    spans
+}
+
+/// Renders text that is still streaming: complete blocks as Markdown, the tail
+/// as plain text, so an open fence never flashes half-parsed.
+pub fn render_streaming(text: &str, width: usize, done: bool) -> Vec<LogLine> {
+    if done {
+        return render(text, width);
+    }
+    let cut = stable_boundary(text);
+    let (stable, rest) = text.split_at(cut);
+    let mut lines = render(stable, width);
+    if !rest.trim().is_empty() {
+        let spans = [Span::new(rest.to_string(), line::text())];
+        lines.extend(line::wrap(&spans, width, &[], &[]));
+    }
+    lines
+}
+
+/// The length of the text up to the last complete block: a blank line outside a
+/// fence, or the line before an open fence.
+fn stable_boundary(text: &str) -> usize {
+    let mut fence = false;
+    let mut fence_start = 0;
+    let mut last = 0;
+    let mut offset = 0;
+    for line in text.split_inclusive('\n') {
+        let is_fence = line.trim_start().starts_with("```");
+        if is_fence {
+            if fence {
+                fence = false;
+            } else {
+                fence = true;
+                fence_start = offset;
+            }
+        }
+        offset += line.len();
+        if !fence && (is_fence || line.trim().is_empty()) {
+            last = offset;
+        }
+    }
+    if fence { fence_start } else { last }
 }
 
 /// A table as a box: `┌──┬──┐`, padded and aligned cells, `├──┼──┤` under the
@@ -379,7 +554,7 @@ fn table_lines(table: Table, width: usize) -> Vec<LogLine> {
     let mut lines = vec![border(&widths, '┌', '┬', '┐')];
     for (r, row) in table.rows.iter().enumerate() {
         lines.push(row_line(row, &widths, &table.aligns, r < table.head));
-        if table.head > 0 && r + 1 == table.head && r + 1 < table.rows.len() {
+        if r + 1 < table.rows.len() {
             lines.push(border(&widths, '├', '┼', '┤'));
         }
     }
@@ -388,24 +563,25 @@ fn table_lines(table: Table, width: usize) -> Vec<LogLine> {
 }
 
 fn border(widths: &[usize], left: char, middle: char, right: char) -> LogLine {
-    let mut line = LogLine::new(left.to_string(), line::dim());
+    let mut line = LogLine::new(left.to_string(), line::rule());
     for (i, width) in widths.iter().enumerate() {
-        line.push("─".repeat(width + 2), line::dim());
+        line.push("─".repeat(width + 2), line::rule());
         line.push(
             if i + 1 == widths.len() { right } else { middle }.to_string(),
-            line::dim(),
+            line::rule(),
         );
     }
     line
 }
 
 fn row_line(row: &[LogLine], widths: &[usize], aligns: &[Alignment], head: bool) -> LogLine {
-    let mut out = LogLine::new("│", line::dim());
+    let mut out = LogLine::new("│", line::rule());
     for (i, width) in widths.iter().enumerate() {
         let cell = row.get(i).cloned().unwrap_or_default();
         let cell = fit(&cell, *width);
         let pad = width.saturating_sub(cell.width());
-        let (before, after) = match aligns.get(i) {
+        let align = if head { Some(Alignment::Center) } else { aligns.get(i).copied() };
+        let (before, after) = match align {
             Some(Alignment::Right) => (pad, 0),
             Some(Alignment::Center) => (pad / 2, pad - pad / 2),
             _ => (0, pad),
@@ -418,7 +594,7 @@ fn row_line(row: &[LogLine], widths: &[usize], aligns: &[Alignment], head: bool)
         }
         out.push(" ".repeat(after), Style::default());
         out.push(" ", Style::default());
-        out.push("│", line::dim());
+        out.push("│", line::rule());
     }
     out
 }
@@ -572,10 +748,10 @@ mod tests {
         let lines = render("# Title\n\n- one\n- two\n\n> quoted", 40);
         let text = plain(&lines);
         assert_eq!(text[0], "Title");
-        assert!(text.iter().any(|l| l == "• one"), "{text:?}");
-        assert!(text.iter().any(|l| l == "• two"), "{text:?}");
+        assert!(text.iter().any(|l| l == "- one"), "{text:?}");
+        assert!(text.iter().any(|l| l == "- two"), "{text:?}");
         assert!(text.iter().any(|l| l.contains("quoted")), "{text:?}");
-        assert!(text.iter().any(|l| l.starts_with("│ quoted")), "{text:?}");
+        assert!(text.iter().any(|l| l.starts_with("▌ quoted")), "{text:?}");
     }
 
     #[test]
@@ -584,8 +760,8 @@ mod tests {
         let text = plain(&lines);
         assert!(text.iter().any(|l| l == "1. first"), "{text:?}");
         assert!(text.iter().any(|l| l == "2. second"), "{text:?}");
-        assert!(text.iter().any(|l| l == "• outer"), "{text:?}");
-        assert!(text.iter().any(|l| l.starts_with("  • inner")), "{text:?}");
+        assert!(text.iter().any(|l| l == "- outer"), "{text:?}");
+        assert!(text.iter().any(|l| l.starts_with("  - inner")), "{text:?}");
     }
 
     #[test]
@@ -594,7 +770,50 @@ mod tests {
         let text = plain(&lines);
         assert!(text.iter().any(|l| l.contains("let x = 1;")), "{text:?}");
         assert!(!text.iter().any(|l| l.contains("```")), "{text:?}");
-        assert!(text.iter().any(|l| l == "▎ rust"), "{text:?}");
+        assert!(!text.iter().any(|l| l.trim() == "rust"), "{text:?}");
+    }
+
+    #[test]
+    fn code_is_highlighted_in_palette_colours() {
+        let lines = render("```rust\nlet x = 42; // answer\nlet s = \"hi\";\n```", 40);
+        let spans: Vec<&Span> = lines.iter().flat_map(|l| &l.spans).collect();
+        let style_of = |text: &str| {
+            spans
+                .iter()
+                .find(|s| s.text.trim() == text)
+                .map(|s| s.style)
+                .unwrap_or_default()
+        };
+        assert_eq!(style_of("let"), line::accent_plain());
+        assert_eq!(style_of("42"), line::number());
+        assert_eq!(style_of("// answer"), line::italic_dim());
+        assert_eq!(style_of("\"hi\""), line::string());
+    }
+
+    #[test]
+    fn links_keep_their_url() {
+        let text = plain(&render("see [the docs](https://example.com/x)", 60));
+        assert!(text.iter().any(|l| l.contains("(https://example.com/x)")), "{text:?}");
+    }
+
+    #[test]
+    fn tables_separate_every_row() {
+        let lines = render("| a | b |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |", 40);
+        let text = plain(&lines);
+        let separators = text.iter().filter(|l| l.starts_with("├")).count();
+        assert_eq!(separators, 2, "{text:?}");
+        assert!(text[1].contains("│ a │ b │"), "{text:?}");
+    }
+
+    #[test]
+    fn streaming_keeps_an_open_fence_plain() {
+        let lines = render_streaming("done.\n\n```rust\nlet x = 1;", 40, false);
+        let text = plain(&lines);
+        assert!(text.iter().any(|l| l.contains("done.")), "{text:?}");
+        assert!(text.iter().any(|l| l.contains("```rust")), "{text:?}");
+        let done = plain(&render_streaming("```rust\nlet x = 1;\n```", 40, true));
+        assert!(!done.iter().any(|l| l.contains("```")), "{done:?}");
+        assert!(done.iter().any(|l| l.contains("let x = 1;")), "{done:?}");
     }
 
     #[test]

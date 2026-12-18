@@ -1499,7 +1499,7 @@ mod tests {
         let rows = screen_text(&terminal);
         let screen = rows.join("\n");
         assert!(screen.contains("Done"), "{screen}");
-        assert!(screen.contains("• one"), "{screen}");
+        assert!(screen.contains("- one"), "{screen}");
         assert!(screen.contains("› next task"), "{screen}");
         assert!(screen.contains("test-model"), "{screen}");
         assert!(screen.contains("turn 2"), "{screen}");

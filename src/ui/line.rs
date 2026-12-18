@@ -132,6 +132,10 @@ pub fn accent_plain() -> Style {
     Style::new().fg(theme::current().accent)
 }
 
+pub fn accent_color() -> Color {
+    theme::current().accent
+}
+
 pub fn text() -> Style {
     Style::new().fg(theme::current().text)
 }
@@ -162,6 +166,18 @@ pub fn warn() -> Style {
 
 pub fn shell() -> Style {
     Style::new().fg(theme::current().shell)
+}
+
+pub fn string() -> Style {
+    Style::new().fg(theme::current().str)
+}
+
+pub fn number() -> Style {
+    Style::new().fg(theme::current().num)
+}
+
+pub fn italic_dim() -> Style {
+    Style::new().fg(theme::current().dim).add_modifier(Modifier::ITALIC)
 }
 
 pub fn code() -> Style {
@@ -255,7 +271,8 @@ pub fn wrap(spans: &[Span], width: usize, first: &[Span], rest: &[Span]) -> Vec<
             }
         } else {
             if !cur.is_empty() {
-                let style = token[0].1;
+                // The gap belongs to the text before it, not to the next word.
+                let style = cur.last().map(|(_, style)| *style).unwrap_or(token[0].1);
                 cur.push((' ', style));
                 cur_w += 1;
             }

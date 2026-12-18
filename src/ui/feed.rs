@@ -248,9 +248,10 @@ fn user_band(lines: &mut Vec<LogLine>, text: &str, width: usize) {
 
 fn branch_lines(lines: &mut Vec<LogLine>, item: &Item, width: usize, expanded: bool) {
     let content = match item {
-        Item::Assistant { text, .. } | Item::Local(text) => {
-            markdown::render(text, width.saturating_sub(4))
+        Item::Assistant { text, done } => {
+            markdown::render_streaming(text, width.saturating_sub(4), *done)
         }
+        Item::Local(text) => markdown::render(text, width.saturating_sub(4)),
         Item::Thinking(title) => {
             let mut line = LogLine::new(" ◇ ", line::text());
             line.push(line::cut(title, width.saturating_sub(4)), line::text());

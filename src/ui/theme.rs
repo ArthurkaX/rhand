@@ -25,6 +25,8 @@ pub struct Palette {
     pub code: Color,
     pub shell: Color,
     pub band: Color,
+    pub str: Color,
+    pub num: Color,
 }
 
 const fn rgb(r: u8, g: u8, b: u8) -> Color {
@@ -42,6 +44,8 @@ pub const DARK: Palette = Palette {
     code: rgb(0x8F, 0xB6, 0xFF),
     shell: rgb(0xFF, 0x4D, 0x8D),
     band: rgb(0x26, 0x26, 0x2B),
+    str: rgb(0x9A, 0xD9, 0xAE),
+    num: rgb(0xED, 0xC2, 0x7A),
 };
 
 pub const LIGHT: Palette = Palette {
@@ -55,6 +59,8 @@ pub const LIGHT: Palette = Palette {
     code: rgb(0x2A, 0x5F, 0xD1),
     shell: rgb(0xD9, 0x2A, 0x5E),
     band: rgb(0xE9, 0xE9, 0xE4),
+    str: rgb(0x22, 0x72, 0x3F),
+    num: rgb(0x8A, 0x53, 0x00),
 };
 
 static ACTIVE: OnceLock<Palette> = OnceLock::new();

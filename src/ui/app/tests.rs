@@ -301,6 +301,7 @@ fn replays_a_history_without_the_meter() {
     assert!(text.contains("file.txt"), "{text}");
     assert!(text.contains("done"), "{text}");
     assert!(!text.contains("[meter]"), "{text}");
+    assert!(text.contains("╰─ ✓ Done"), "{text}");
 }
 
 #[test]

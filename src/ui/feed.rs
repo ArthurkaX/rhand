@@ -33,6 +33,8 @@ pub enum NoticeKind {
 
 pub enum Receipt {
     Success,
+    /// A replayed turn: its time was not recorded.
+    Done,
     Interrupted,
     Error(String),
 }
@@ -548,6 +550,10 @@ fn receipt_line(receipt: &Receipt, elapsed: Duration) -> LogLine {
         Receipt::Success => {
             line.push("✓ ", line::ok());
             line.push(format!("Worked for {}", duration(elapsed)), line::dim());
+        }
+        Receipt::Done => {
+            line.push("✓ ", line::ok());
+            line.push("Done", line::dim());
         }
         Receipt::Interrupted => {
             line.push("Interrupted", line::error());

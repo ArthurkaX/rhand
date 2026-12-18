@@ -38,19 +38,30 @@ Tool calls are summarised ("Searched for 1 pattern, ran 2 shell commands"); a
 failed command is shown with the end of its output, and Ctrl-O expands every
 command with its whole output. Thinking shows as one `◇` line in the past tense.
 
-Enter sends; Shift-Enter, Alt-Enter or a trailing `\` adds a line; Esc interrupts
-the turn, closes the menu, and twice on a typed input clears it (it goes into the
-history). Ctrl-C interrupts too and twice on an empty input quits; Ctrl-D deletes
-forward, or quits when the input is empty. ↑/↓ walks the input history (kept in
-`${XDG_STATE_HOME:-~/.local/state}/rhand/input_history`) and, on an empty input
-during a turn, takes back the last queued message. Tab or Enter completes
-`/commands` and `@files`; a message typed while the model works is queued for the
-next step. `!command` runs in the shell here without the model seeing it; Ctrl-L
-redraws. `/help`, `/clear`, `/new`, `/resume`, `/fork` (`/branch`), `/rename
-[title]` and `/quit` (`/exit`) manage the session; `/resume` opens a picker where
-↑/↓ moves, typing filters, Enter resumes, Ctrl+A switches between this folder and
-every folder, Ctrl+R renames and Ctrl+D deletes (the directory moves to
-`sessions/.trash/`).
+Enter sends; Shift-Enter, Alt-Enter or a trailing `\` adds a line. Esc interrupts
+the turn, closes the menu or a modal, twice on a typed input clears it (it goes
+into the history), and twice on an empty input goes back to before one of your
+messages (it returns to the input). Ctrl-C interrupts too and twice on an empty
+input quits; Ctrl-D deletes forward, or quits when the input is empty. ↑/↓ walks
+the input history (kept in `${XDG_STATE_HOME:-~/.local/state}/rhand/input_history`)
+and, on an empty input during a turn, takes back the last queued message. Tab or
+Enter completes `/commands` and `@files` (folders stay open); a message typed
+while the model works is queued for the next step. `!command` runs in the shell
+here without the model seeing it.
+
+`?` or `/help` opens the shortcut sheet (↑/↓ pages it). Ctrl-R searches what you
+sent, Ctrl-G (or Ctrl-X Ctrl-E) edits the input in `$EDITOR`, Ctrl-F searches the
+screen, Alt-P picks the model, Ctrl-V pastes text from the clipboard, Ctrl-O
+expands every command and its output, Ctrl-L redraws, Ctrl-Z suspends. The
+welcome at the top names the model and the folder; leaving rh prints the
+conversation back to the terminal and a `Session saved · N in · M out · rh -c
+resumes it here` line.
+
+`/clear`, `/new`, `/resume`, `/fork` (`/branch`), `/rename [title]`,
+`/thinking` (titles, full or off) and `/quit` (`/exit`) manage the session;
+`/resume` opens a picker where ↑/↓ moves, typing filters, Enter resumes, Ctrl+A
+switches between this folder and every folder, Ctrl+R renames and Ctrl+D deletes
+(the directory moves to `sessions/.trash/`).
 
 The editing commands are `/diff` (changes since your last message; `/diff all`
 for the whole session, `/diff PATH` for one file), `/undo` (restore the files to

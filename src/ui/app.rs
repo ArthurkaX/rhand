@@ -273,6 +273,7 @@ impl App {
         self.replies.clear();
         self.current_reply.clear();
         let mut pending: HashMap<String, (String, bool)> = HashMap::new();
+        let mut in_turn = false;
         for msg in history {
             for block in &msg.blocks {
                 match block {
@@ -288,7 +289,14 @@ impl App {
                                 self.notice("context compacted");
                                 continue;
                             }
+                            if in_turn {
+                                self.feed.push(Item::Receipt {
+                                    receipt: Receipt::Done,
+                                    elapsed: Duration::ZERO,
+                                });
+                            }
                             self.feed.push(Item::User(text.clone()));
+                            in_turn = true;
                         }
                         Role::Assistant => {
                             if !text.trim().is_empty() {
@@ -316,6 +324,9 @@ impl App {
                     }
                 }
             }
+        }
+        if in_turn {
+            self.feed.push(Item::Receipt { receipt: Receipt::Done, elapsed: Duration::ZERO });
         }
     }
 

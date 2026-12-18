@@ -1,7 +1,9 @@
 //! Configuration: `$XDG_CONFIG_HOME/rhand/config.toml` (or `-c path`), overridden by CLI flags.
 
 use anyhow::{Context, Result, bail};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 /// Reasoning effort levels offered by `/effort` when the service publishes none.
@@ -56,6 +58,8 @@ pub struct File {
     output_limit: Option<usize>,
     default_timeout: Option<u64>,
     price: Option<Price>,
+    #[serde(default)]
+    headers: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug)]
@@ -81,6 +85,8 @@ pub struct Config {
     pub default_timeout: u64,
     #[allow(dead_code)] // used by the meter in step 3
     pub price: Option<Price>,
+    /// Extra headers sent with every provider request (`[headers]`).
+    pub headers: HeaderMap,
 }
 
 pub fn default_path() -> PathBuf {
@@ -136,6 +142,7 @@ pub fn load(path: Option<PathBuf>, provider: Option<ProviderKind>, model: Option
         bail!("theme must be auto, dark or light, not {mode:?}");
     }
     let price = file.price.or_else(|| known_price(&model));
+    let headers = parse_headers(file.headers)?;
     let context_window = file.context_window.unwrap_or(match provider {
         ProviderKind::Anthropic if model != "claude-haiku-4-5" => 1_000_000,
         _ => 128_000,
@@ -159,7 +166,21 @@ pub fn load(path: Option<PathBuf>, provider: Option<ProviderKind>, model: Option
         output_limit: file.output_limit.unwrap_or(20_000),
         default_timeout: file.default_timeout.unwrap_or(120),
         price,
+        headers,
     })
+}
+
+/// Parses the `[headers]` table into validated HTTP headers.
+fn parse_headers(raw: BTreeMap<String, String>) -> Result<HeaderMap> {
+    let mut headers = HeaderMap::new();
+    for (name, value) in raw {
+        let key = HeaderName::from_bytes(name.as_bytes())
+            .with_context(|| format!("invalid header name {name:?} in [headers]"))?;
+        let val = HeaderValue::from_str(&value)
+            .with_context(|| format!("invalid value for header {name:?} in [headers]"))?;
+        headers.insert(key, val);
+    }
+    Ok(headers)
 }
 
 /// Expands a leading `~` to the home directory.
@@ -209,6 +230,7 @@ pub fn test_config() -> Config {
         output_limit: 20_000,
         default_timeout: 120,
         price: None,
+        headers: HeaderMap::new(),
     }
 }
 
@@ -287,6 +309,44 @@ mod tests {
         assert!(err.contains("/nonexistent/rhand-key"), "{err}");
         assert!(err.contains("api_key_file"), "{err}");
         let _ = std::fs::remove_file(cfg);
+    }
+
+    #[test]
+    fn reads_custom_headers() {
+        let path = temp(
+            "headers.toml",
+            "provider = \"openai\"\nmodel = \"gpt-5\"\napi_key = \"k\"\n\
+             [headers]\nx-custom-session = \"ses_example_12345\"\n\
+             x-custom-session-2 = \"ses_example_12345\"\n",
+        );
+        let cfg = load_file(&path).unwrap();
+        assert_eq!(
+            cfg.headers.get("x-custom-session").and_then(|v| v.to_str().ok()),
+            Some("ses_example_12345")
+        );
+        assert_eq!(
+            cfg.headers.get("x-custom-session-2").and_then(|v| v.to_str().ok()),
+            Some("ses_example_12345")
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn rejects_invalid_custom_headers() {
+        let bad = temp(
+            "headers-bad-name.toml",
+            "provider = \"openai\"\nmodel = \"gpt-5\"\napi_key = \"k\"\n[headers]\n\"bad header\" = \"x\"\n",
+        );
+        let err = load_file(&bad).unwrap_err().to_string();
+        assert!(err.contains("bad header"), "{err}");
+        let _ = std::fs::remove_file(bad);
+        let bad = temp(
+            "headers-bad-value.toml",
+            "provider = \"openai\"\nmodel = \"gpt-5\"\napi_key = \"k\"\n[headers]\nx-test = \"bad\\nvalue\"\n",
+        );
+        let err = load_file(&bad).unwrap_err().to_string();
+        assert!(err.contains("x-test"), "{err}");
+        let _ = std::fs::remove_file(bad);
     }
 
     #[test]

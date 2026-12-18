@@ -76,6 +76,7 @@ fn headers(cfg: &Config) -> Result<HeaderMap> {
             HeaderValue::from_static("server-side-fallback-2026-07-01"),
         );
     }
+    provider::apply_custom_headers(&mut h, &cfg.headers);
     Ok(h)
 }
 
@@ -379,6 +380,16 @@ mod tests {
         let json = messages_json(&history);
         assert_eq!(json[0]["content"][0]["cache_control"]["type"], "ephemeral");
         assert!(json[0]["content"][1].get("cache_control").is_none());
+    }
+
+    #[test]
+    fn configured_headers_are_sent() {
+        let mut cfg = crate::config::test_config();
+        cfg.headers.insert("x-custom-session", HeaderValue::from_static("ses_1"));
+        cfg.headers.insert("anthropic-version", HeaderValue::from_static("custom"));
+        let hdrs = headers(&cfg).unwrap();
+        assert_eq!(hdrs.get("x-custom-session").unwrap().to_str().unwrap(), "ses_1");
+        assert_eq!(hdrs.get("anthropic-version").unwrap().to_str().unwrap(), "custom");
     }
 
     #[test]

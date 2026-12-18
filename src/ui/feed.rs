@@ -859,11 +859,11 @@ fn summary_text(calls: &[Call], active: bool) -> Vec<Span> {
         .collect();
     let mut spans = Vec::new();
     for (i, (kind, n)) in present.iter().enumerate() {
-        let (doing, did, one) = match kind {
-            Kind::Search => ("Searching for", "Searched for", "pattern"),
-            Kind::Read => ("Reading", "Read", "file"),
-            Kind::List => ("Listing", "Listed", "directory"),
-            Kind::Run => ("Running", "Ran", "shell command"),
+        let (doing, did, one, many) = match kind {
+            Kind::Search => ("Searching for", "Searched for", "pattern", "patterns"),
+            Kind::Read => ("Reading", "Read", "file", "files"),
+            Kind::List => ("Listing", "Listed", "directory", "directories"),
+            Kind::Run => ("Running", "Ran", "shell command", "shell commands"),
         };
         let verb = if active { doing } else { did };
         let verb = if i == 0 {
@@ -878,7 +878,7 @@ fn summary_text(calls: &[Call], active: bool) -> Vec<Span> {
         spans.push(Span::new(format!("{verb} "), line::dim()));
         spans.push(Span::new(n.to_string(), line::bold()));
         spans.push(Span::new(
-            format!(" {}{}", one, if *n == 1 { "" } else { "s" }),
+            format!(" {}", if *n == 1 { one } else { many }),
             line::dim(),
         ));
         if i + 1 < present.len() {
@@ -993,6 +993,9 @@ mod tests {
         assert_eq!(text, "Searched for 1 pattern, read 1 file, listed 1 directory");
         let text: String = summary_text(&calls, true).iter().map(|s| s.text.as_str()).collect();
         assert!(text.ends_with('…'), "{text}");
+        let calls = vec![call(1, "ls a"), call(2, "ls b"), call(3, "rg x"), call(4, "rg y")];
+        let text: String = summary_text(&calls, false).iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(text, "Searched for 2 patterns, listed 2 directories");
     }
 
     #[test]

@@ -44,14 +44,20 @@ impl OpenAi {
         let url = format!("{}/chat/completions", self.cfg.base_url);
         let body = build_body(&self.cfg, system, history, tools);
         let payload = serde_json::to_vec(&body).context("serializing request")?;
-        let mut hdrs = HeaderMap::new();
-        let key = HeaderValue::from_str(&format!("Bearer {}", self.cfg.api_key))
-            .context("API key is not a valid header value")?;
-        hdrs.insert(AUTHORIZATION, key);
-        hdrs.insert("content-type", HeaderValue::from_static("application/json"));
+        let hdrs = headers(&self.cfg)?;
         let resp = provider::send_with_retries(&self.client, &url, hdrs, &payload, "OpenAI", progress).await?;
         read_stream(resp, progress).await
     }
+}
+
+fn headers(cfg: &Config) -> Result<HeaderMap> {
+    let mut hdrs = HeaderMap::new();
+    let key = HeaderValue::from_str(&format!("Bearer {}", cfg.api_key))
+        .context("API key is not a valid header value")?;
+    hdrs.insert(AUTHORIZATION, key);
+    hdrs.insert("content-type", HeaderValue::from_static("application/json"));
+    provider::apply_custom_headers(&mut hdrs, &cfg.headers);
+    Ok(hdrs)
 }
 
 fn join_text(blocks: &[Block]) -> String {
@@ -273,12 +279,24 @@ fn handle_chunk(
 }
 
 /// Lists the models an OpenAI-compatible service advertises at `GET /models`.
-pub async fn list_models(client: &reqwest::Client, base_url: &str, api_key: &str) -> Result<Vec<String>> {
+pub async fn list_models(
+    client: &reqwest::Client,
+    base_url: &str,
+    api_key: &str,
+    extra: &HeaderMap,
+) -> Result<Vec<String>> {
     let url = format!("{}/models", base_url.trim_end_matches('/'));
-    let mut request = client.get(&url).timeout(std::time::Duration::from_secs(10));
+    let mut hdrs = HeaderMap::new();
     if !api_key.is_empty() {
-        request = request.bearer_auth(api_key);
+        let key = HeaderValue::from_str(&format!("Bearer {api_key}"))
+            .context("API key is not a valid header value")?;
+        hdrs.insert(AUTHORIZATION, key);
     }
+    provider::apply_custom_headers(&mut hdrs, extra);
+    let request = client
+        .get(&url)
+        .timeout(std::time::Duration::from_secs(10))
+        .headers(hdrs);
     let response = request.send().await.with_context(|| format!("GET {url}"))?;
     let status = response.status();
     if !status.is_success() {
@@ -379,6 +397,16 @@ mod tests {
         no_effort.effort = None;
         let body = build_body(&no_effort, "sys", &[Msg::user_text("hi")], ToolChoice::Auto);
         assert!(body.get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn configured_headers_are_sent() {
+        let mut cfg = crate::config::test_config();
+        cfg.headers.insert("x-custom-session", HeaderValue::from_static("ses_1"));
+        cfg.headers.insert("content-type", HeaderValue::from_static("custom/type"));
+        let hdrs = headers(&cfg).unwrap();
+        assert_eq!(hdrs.get("x-custom-session").unwrap().to_str().unwrap(), "ses_1");
+        assert_eq!(hdrs.get("content-type").unwrap().to_str().unwrap(), "custom/type");
     }
 
     #[test]
@@ -525,11 +553,14 @@ mod tests {
         #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        let models = list_models(&client, &base, "sk-test").await.unwrap();
+        let mut extra = HeaderMap::new();
+        extra.insert("x-custom-session", HeaderValue::from_static("ses_1"));
+        let models = list_models(&client, &base, "sk-test", &extra).await.unwrap();
         assert_eq!(models, ["gpt-a", "gpt-b"]);
         let request = server.join().unwrap();
         assert!(request.starts_with("GET /v1/models HTTP/1.1"), "{request}");
         assert!(request.to_ascii_lowercase().contains("authorization: bearer sk-test"), "{request}");
+        assert!(request.to_ascii_lowercase().contains("x-custom-session: ses_1"), "{request}");
     }
 
     #[tokio::test]
@@ -538,7 +569,7 @@ mod tests {
         #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        let err = list_models(&client, &base, "wrong").await.unwrap_err().to_string();
+        let err = list_models(&client, &base, "wrong", &HeaderMap::new()).await.unwrap_err().to_string();
         assert!(err.contains("401") && err.contains("bad key"), "{err}");
         let _ = server.join().unwrap();
     }

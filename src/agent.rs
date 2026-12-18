@@ -716,8 +716,13 @@ impl Agent {
         match self.cfg.provider {
             ProviderKind::Anthropic => Ok(anthropic_models(&self.cfg.model)),
             ProviderKind::Openai => {
-                crate::llm::openai::list_models(&self.client, &self.cfg.base_url, &self.cfg.api_key)
-                    .await
+                crate::llm::openai::list_models(
+                    &self.client,
+                    &self.cfg.base_url,
+                    &self.cfg.api_key,
+                    &self.cfg.headers,
+                )
+                .await
             }
         }
     }

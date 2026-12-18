@@ -158,6 +158,13 @@ pub fn system_prompt(cwd: &str, os: &str) -> String {
     )
 }
 
+/// Adds the configured `[headers]`, overriding headers of the same name.
+pub fn apply_custom_headers(headers: &mut HeaderMap, custom: &HeaderMap) {
+    for (name, value) in custom {
+        headers.insert(name.clone(), value.clone());
+    }
+}
+
 /// POSTs a streaming request, retrying 429/5xx/529 up to 5 attempts.
 pub async fn send_with_retries(
     client: &reqwest::Client,
@@ -218,6 +225,19 @@ mod tests {
         assert_eq!(p["required"][0], "command");
         assert_eq!(p["properties"]["timeout"]["type"], "integer");
         assert_eq!(p["properties"]["detach"]["type"], "boolean");
+    }
+
+    #[test]
+    fn custom_headers_override_defaults() {
+        use reqwest::header::HeaderValue;
+        let mut headers = HeaderMap::new();
+        headers.insert("x-test", HeaderValue::from_static("default"));
+        let mut custom = HeaderMap::new();
+        custom.insert("x-test", HeaderValue::from_static("configured"));
+        custom.insert("x-extra", HeaderValue::from_static("two"));
+        apply_custom_headers(&mut headers, &custom);
+        assert_eq!(headers.get("x-test").unwrap().to_str().unwrap(), "configured");
+        assert_eq!(headers.get("x-extra").unwrap().to_str().unwrap(), "two");
     }
 
     #[test]

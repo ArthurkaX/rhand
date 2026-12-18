@@ -281,7 +281,10 @@ pub fn tool_description(user: &str, cwd: &std::path::Path, default_timeout: u64)
         "Run a bash command (bash -lc) as {user} in {}. Returns combined stdout+stderr and the \
          exit code; the process group is killed after timeout_s seconds (default {default_timeout}s, \
          set by default_timeout in the rh config). For a job that should keep running, start it \
-         detached and log to a file: nohup CMD > LOG 2>&1 &  then read LOG later.",
+         detached and log to a file: nohup CMD > LOG 2>&1 &  then read LOG later. To wait for \
+         it, wait on the condition with a cap instead of a fixed sleep, so you resume as soon as \
+         it is done: timeout 600 tail --pid=PID -f /dev/null, or timeout 600 bash -c 'until grep \
+         -q DONE LOG; do sleep 5; done'.",
         cwd.display()
     )
 }
@@ -453,6 +456,14 @@ mod tests {
         assert!(d.contains("default_timeout in the rh config"), "{d}");
         assert!(
             d.contains("nohup CMD > LOG 2>&1 &  then read LOG later."),
+            "{d}"
+        );
+        assert!(
+            d.contains(
+                "To wait for it, wait on the condition with a cap instead of a fixed sleep, so \
+                 you resume as soon as it is done: timeout 600 tail --pid=PID -f /dev/null, or \
+                 timeout 600 bash -c 'until grep -q DONE LOG; do sleep 5; done'."
+            ),
             "{d}"
         );
     }

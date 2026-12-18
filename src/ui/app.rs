@@ -71,6 +71,32 @@ impl Selection {
     }
 }
 
+/// Ctrl-F: find text in the feed, newest match first.
+#[derive(Default)]
+struct Search {
+    query: String,
+    matches: Vec<(usize, usize)>,
+    at: usize,
+}
+
+impl Search {
+    fn current(&self) -> Option<(usize, usize)> {
+        self.matches.get(self.at).copied()
+    }
+
+    fn older(&mut self) {
+        if !self.matches.is_empty() {
+            self.at = if self.at == 0 { self.matches.len() - 1 } else { self.at - 1 };
+        }
+    }
+
+    fn newer(&mut self) {
+        if !self.matches.is_empty() {
+            self.at = (self.at + 1) % self.matches.len();
+        }
+    }
+}
+
 pub struct App {
     model: String,
     effort: Option<String>,
@@ -105,6 +131,8 @@ pub struct App {
     esc_at: Option<Instant>,
     /// Ctrl-X was pressed: the next Ctrl-E edits the input in $EDITOR.
     ctrl_x: bool,
+    /// Ctrl-F: the feed search, while it is open.
+    search: Option<Search>,
     ctrl_d: Option<Instant>,
     /// The last percentage the context warning was printed at.
     warned_pct: u64,
@@ -156,6 +184,7 @@ impl App {
             flash: None,
             esc_at: None,
             ctrl_x: false,
+            search: None,
             ctrl_d: None,
             warned_pct: 0,
             quit: false,
@@ -581,6 +610,9 @@ impl App {
         if self.overlay.is_open() {
             return self.overlay_key(key);
         }
+        if self.search.is_some() {
+            return self.search_key(key);
+        }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
@@ -617,6 +649,11 @@ impl App {
                 return Action::None;
             }
             return Action::Quit;
+        }
+        if ctrl && key.code == KeyCode::Char('f') {
+            self.search = Some(Search::default());
+            self.menu = None;
+            return Action::None;
         }
         if ctrl && key.code == KeyCode::Char('l') {
             return Action::Clear;
@@ -813,6 +850,53 @@ impl App {
         self.input.clear();
         self.menu = None;
         self.flash(format!("{label} · ↑ brings it back"));
+    }
+
+    fn search_key(&mut self, key: KeyEvent) -> Action {
+        let Some(mut search) = self.search.take() else {
+            return Action::None;
+        };
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Esc => return Action::None,
+            KeyCode::Char('c') if ctrl => return Action::None,
+            KeyCode::Char('f') if ctrl => return Action::None,
+            KeyCode::Enter | KeyCode::Char('n') => {
+                search.older();
+                self.search = Some(search);
+            }
+            KeyCode::Char('N') => {
+                search.newer();
+                self.search = Some(search);
+            }
+            KeyCode::Up => {
+                search.older();
+                self.search = Some(search);
+            }
+            KeyCode::Down => {
+                search.newer();
+                self.search = Some(search);
+            }
+            KeyCode::Backspace => {
+                search.query.pop();
+                self.search_refresh(&mut search);
+                self.search = Some(search);
+            }
+            KeyCode::Char(c) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
+                search.query.push(c);
+                self.search_refresh(&mut search);
+                self.search = Some(search);
+            }
+            _ => self.search = Some(search),
+        }
+        Action::None
+    }
+
+    fn search_refresh(&mut self, search: &mut Search) {
+        let width = (self.feed_area.width as usize).max(20);
+        let lines = self.feed.lines(width);
+        search.matches = find_matches(lines, &search.query);
+        search.at = search.matches.len().saturating_sub(1);
     }
 
     fn overlay_key(&mut self, key: KeyEvent) -> Action {
@@ -1238,7 +1322,11 @@ impl App {
             .iter()
             .position(|row| row.cursor.is_some())
             .unwrap_or(0);
-        let input_h = input_rows.len().clamp(1, 12) as u16;
+        let input_h = if self.search.is_some() {
+            1
+        } else {
+            input_rows.len().clamp(1, 12) as u16
+        };
         let busy = self.busy();
         let activity_h = self.activity_height();
         let menu_h = self.menu_height();
@@ -1269,7 +1357,11 @@ impl App {
         let rule_style = if shell { line::shell() } else { line::rule() };
         let rule = TextLine::from(TextSpan::styled("─".repeat(width), rule_style));
         frame.render_widget(Paragraph::new(rule.clone()), rows[3]);
-        self.render_input(frame, rows[4], &input_rows, cursor_row, shell);
+        if self.search.is_some() {
+            self.render_search(frame, rows[4]);
+        } else {
+            self.render_input(frame, rows[4], &input_rows, cursor_row, shell);
+        }
         frame.render_widget(Paragraph::new(rule), rows[5]);
 
         if menu_h > 0 {
@@ -1284,17 +1376,50 @@ impl App {
     fn visible_feed(&mut self, width: usize) -> Vec<TextLine<'static>> {
         let height = self.feed_area.height as usize;
         let selection = self.selection.map(Selection::ordered);
+        let emphasis = self.search.as_ref().and_then(|search| {
+            search
+                .current()
+                .map(|(line, col)| (line, col, search.query.chars().count()))
+        });
         let lines = self.feed.lines(width);
         let total = lines.len();
         self.scroll = self.scroll.min(total.saturating_sub(height));
+        if let Some((line, _, _)) = emphasis {
+            let start = total.saturating_sub(height + self.scroll);
+            if line < start || line >= start + height {
+                let desired = line.saturating_sub(height / 2);
+                self.scroll = total.saturating_sub(desired + height);
+            }
+        }
         let start = total.saturating_sub(height + self.scroll);
         self.view_start = start;
         let end = (start + height).min(total);
         lines[start..end]
             .iter()
             .enumerate()
-            .map(|(offset, line)| to_text_line(line, selection, start + offset))
+            .map(|(offset, line)| to_text_line(line, selection, start + offset, emphasis))
             .collect()
+    }
+
+    fn render_search(&mut self, frame: &mut Frame, area: Rect) {
+        let search = self.search.as_ref().expect("the search row is only drawn while searching");
+        let mut line = TextLine::from(vec![
+            TextSpan::styled("⌕ ", line::accent()),
+            TextSpan::styled("search: ", line::dim()),
+            TextSpan::styled(search.query.clone(), Style::default()),
+        ]);
+        let counter = if search.matches.is_empty() {
+            "no match".to_string()
+        } else {
+            format!("{} of {}", search.at + 1, search.matches.len())
+        };
+        let used = 2 + 8 + line::width(&search.query);
+        let room = (area.width as usize).saturating_sub(used + line::width(&counter) + 1);
+        line.push_span(TextSpan::styled(" ".repeat(room), Style::default()));
+        line.push_span(TextSpan::styled(counter, line::dim()));
+        frame.render_widget(Paragraph::new(line), area);
+        let x = area.x + (2 + 8 + line::width(&search.query)).min(area.width.saturating_sub(1) as usize) as u16;
+        frame.set_cursor_position((x, area.y));
     }
 
     fn shell_mode(&self) -> bool {
@@ -1519,6 +1644,13 @@ impl App {
             _ => None,
         };
         let hint = flash.clone().unwrap_or_else(|| {
+            if let Some(search) = &self.search {
+                return format!(
+                    "⌕ {} match{} · enter/n older · N newer · esc close",
+                    search.matches.len(),
+                    if search.matches.len() == 1 { "" } else { "es" }
+                );
+            }
             if self.busy() {
                 "enter queues a message".to_string()
             } else if self.shell_mode() {
@@ -1594,33 +1726,77 @@ pub(super) enum TurnOutcome {
     Interrupted,
 }
 
-fn to_text_line(line: &LogLine, selection: Option<((usize, usize), (usize, usize))>, index: usize) -> TextLine<'static> {
+fn to_text_line(
+    line: &LogLine,
+    selection: Option<((usize, usize), (usize, usize))>,
+    index: usize,
+    emphasis: Option<(usize, usize, usize)>,
+) -> TextLine<'static> {
     let mut spans = Vec::new();
     let mut run = String::new();
     let mut run_style = Style::default();
     let mut run_selected = false;
+    let mut run_emphasis = false;
     let mut col = 0usize;
+    let mut chars = 0usize;
     for span in &line.spans {
         for ch in span.text.chars() {
             let w = ch.width().unwrap_or(0);
             let selected = selection.is_some_and(|range| selected_cell(index, col, w, range));
-            if !run.is_empty() && (selected != run_selected || span.style != run_style) {
-                let style = if run_selected { run_style.add_modifier(Modifier::REVERSED) } else { run_style };
+            let hit = emphasis.is_some_and(|(line, start, len)| {
+                index == line && chars >= start && chars < start + len
+            });
+            if !run.is_empty() && (selected != run_selected || hit != run_emphasis || span.style != run_style) {
+                let mut style = run_style;
+                if run_selected {
+                    style = style.add_modifier(Modifier::REVERSED);
+                }
+                if run_emphasis {
+                    style = style.fg(theme::current().warn).add_modifier(Modifier::REVERSED);
+                }
                 spans.push(TextSpan::styled(std::mem::take(&mut run), style));
             }
             run_selected = selected;
+            run_emphasis = hit;
             run_style = span.style;
             run.push(ch);
             col += w;
+            chars += 1;
         }
     }
     if !run.is_empty() {
-        let style = if run_selected { run_style.add_modifier(Modifier::REVERSED) } else { run_style };
+        let mut style = run_style;
+        if run_selected {
+            style = style.add_modifier(Modifier::REVERSED);
+        }
+        if run_emphasis {
+            style = style.fg(theme::current().warn).add_modifier(Modifier::REVERSED);
+        }
         spans.push(TextSpan::styled(run, style));
     }
     TextLine::from(spans)
 }
 
+fn find_matches(lines: &[LogLine], query: &str) -> Vec<(usize, usize)> {
+    let query = query.to_lowercase();
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let mut found = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        let lower = line.plain().to_lowercase();
+        let mut from = 0;
+        while let Some(at) = lower[from..].find(&query) {
+            let byte = from + at;
+            found.push((index, lower[..byte].chars().count()));
+            from = byte + query.len().max(1);
+            if from >= lower.len() {
+                break;
+            }
+        }
+    }
+    found
+}
 fn selected_cell(index: usize, col: usize, width: usize, range: ((usize, usize), (usize, usize))) -> bool {
     let ((first, start), (last, end)) = range;
     if index < first || index > last {

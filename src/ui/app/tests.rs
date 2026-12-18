@@ -3,6 +3,35 @@ use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 
 #[test]
+fn finds_text_in_the_feed_lines() {
+    let lines = vec![crate::ui::line::LogLine::new("Old old", ratatui::style::Style::default())];
+    assert_eq!(find_matches(&lines, "old"), [(0, 0), (0, 4)]);
+    assert_eq!(find_matches(&lines, "OLD"), [(0, 0), (0, 4)]);
+    assert!(find_matches(&lines, "").is_empty());
+    assert!(find_matches(&lines, "gone").is_empty());
+}
+
+#[test]
+fn ctrl_f_searches_and_moves_between_matches() {
+    let mut app = App::new("m".into(), None, 1000, String::new());
+    app.feed.push(Item::User("old news".into()));
+    app.feed.push(Item::Notice { text: "older".into(), kind: NoticeKind::Note });
+    let mut terminal = Terminal::new(TestBackend::new(60, 12)).unwrap();
+    terminal.draw(|frame| app.render(frame)).unwrap();
+    assert_eq!(app.on_key(ctrl('f')), Action::None);
+    for ch in "old".chars() {
+        assert_eq!(app.on_key(press(KeyCode::Char(ch))), Action::None);
+    }
+    let search = app.search.as_ref().expect("a search");
+    assert!(search.matches.len() >= 2, "{:?}", search.matches);
+    let first = search.at;
+    app.on_key(press(KeyCode::Enter));
+    assert_ne!(app.search.as_ref().unwrap().at, first);
+    assert_eq!(app.on_key(press(KeyCode::Esc)), Action::None);
+    assert!(app.search.is_none());
+}
+
+#[test]
 fn selection_covers_partial_first_and_last_lines() {
     let range = ((1, 4), (3, 2));
     assert!(!selected_cell(0, 0, 1, range));

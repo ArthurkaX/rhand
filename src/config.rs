@@ -217,9 +217,13 @@ pub struct File {
     output_limit: Option<usize>,
     /// Seconds a bash command or job wait runs before returning control.
     check_interval: Option<u64>,
-    /// Whether a long command is watched by a thin side request instead of waking the model.
+    /// Whether a long command is watched by the rule-based watchdog.
     watch: Option<bool>,
-    /// Seconds of silent waiting before watch wakes the model anyway.
+    /// Seconds a suspicious line waits for continued output before waking the model.
+    react: Option<u64>,
+    /// Seconds without new output before the watchdog wakes the model.
+    stall: Option<u64>,
+    /// Maximum seconds a wait may run before the watchdog wakes the model anyway.
     watch_max: Option<u64>,
     /// Deprecated: parsed for compatibility with old configs and ignored.
     #[allow(dead_code)]
@@ -252,6 +256,8 @@ impl File {
             output_limit,
             check_interval,
             watch,
+            react,
+            stall,
             watch_max,
             default_timeout,
             price
@@ -311,9 +317,13 @@ pub struct Config {
     pub output_limit: usize,
     /// Seconds a bash command or job wait runs before returning control.
     pub check_interval: u64,
-    /// Watch long commands with a thin side request instead of waking the model.
+    /// Watch long commands with rules instead of waking the model at every check.
     pub watch: bool,
-    /// Maximum silent wait before watch wakes the model anyway.
+    /// Seconds a suspicious line waits for continued output before waking the model.
+    pub react: u64,
+    /// Seconds without new output before the watchdog wakes the model.
+    pub stall: u64,
+    /// Maximum seconds a wait may run before the watchdog wakes the model anyway.
     pub watch_max: u64,
     #[allow(dead_code)] // used by the meter in step 3
     pub price: Option<Price>,
@@ -445,6 +455,8 @@ fn load_layers(
         output_limit: file.output_limit.unwrap_or(40_000),
         check_interval: file.check_interval.filter(|&s| s > 0).unwrap_or(60),
         watch: file.watch.unwrap_or(true),
+        react: file.react.filter(|&s| s > 0).unwrap_or(10),
+        stall: file.stall.filter(|&s| s > 0).unwrap_or(300),
         watch_max: file.watch_max.filter(|&s| s > 0).unwrap_or(1800),
         price,
         headers,
@@ -516,6 +528,8 @@ pub fn test_config() -> Config {
         output_limit: 40_000,
         check_interval: 60,
         watch: true,
+        react: 10,
+        stall: 300,
         watch_max: 1800,
         price: None,
         headers: HeaderMap::new(),
@@ -567,21 +581,28 @@ mod tests {
         );
         let loaded = load_file(&default).unwrap();
         assert!(loaded.watch);
+        assert_eq!(loaded.react, 10);
+        assert_eq!(loaded.stall, 300);
         assert_eq!(loaded.watch_max, 1800);
         let _ = std::fs::remove_file(default);
         let cfg = temp(
             "watch.toml",
-            "provider = \"openai\"\nmodel = \"gpt-5\"\napi_key = \"k\"\nwatch = false\nwatch_max = 90\n",
+            "provider = \"openai\"\nmodel = \"gpt-5\"\napi_key = \"k\"\nwatch = false\nreact = 3\nstall = 40\nwatch_max = 90\n",
         );
         let loaded = load_file(&cfg).unwrap();
         assert!(!loaded.watch);
+        assert_eq!(loaded.react, 3);
+        assert_eq!(loaded.stall, 40);
         assert_eq!(loaded.watch_max, 90);
         let _ = std::fs::remove_file(cfg);
         let zero = temp(
             "watch-zero.toml",
-            "provider = \"openai\"\nmodel = \"gpt-5\"\napi_key = \"k\"\nwatch_max = 0\n",
+            "provider = \"openai\"\nmodel = \"gpt-5\"\napi_key = \"k\"\nreact = 0\nstall = 0\nwatch_max = 0\n",
         );
-        assert_eq!(load_file(&zero).unwrap().watch_max, 1800);
+        let loaded = load_file(&zero).unwrap();
+        assert_eq!(loaded.react, 10);
+        assert_eq!(loaded.stall, 300);
+        assert_eq!(loaded.watch_max, 1800);
         let _ = std::fs::remove_file(zero);
     }
 

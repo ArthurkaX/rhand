@@ -18,8 +18,7 @@ use crate::llm::providers;
 use crate::session::{self, Meta, Session};
 use crate::snapshots::Snapshots;
 use crate::text;
-
-const WATCH_SYSTEM: &str = "Ты сторож долгой команды агента. Ответь первой строкой WAIT или WAKE, второй — причина ≤ 15 слов. WAKE: команда, похоже, закончила свою полезную работу или вывод требует решения агента; ошибка/исключение/запрос ввода/пароля; признаки зависания (давно нет нового вывода при ожидаемом прогрессе); что-то неожиданное. Иначе WAIT.";
+use crate::watch;
 
 #[derive(Deserialize)]
 struct BashInput {
@@ -52,21 +51,8 @@ struct ToolOutput {
     cancelled: bool,
     elapsed: Duration,
     job: Option<u32>,
-}
-
-struct WatchVerdict {
-    wake: bool,
-    reason: String,
-}
-
-struct WatchContext<'a> {
-    n: u32,
-    command: &'a str,
-    description: Option<&'a str>,
-    elapsed: Duration,
-    output: &'a str,
-    new_output: bool,
-    quiet_checks: u32,
+    /// Full-output file when `text` was already bounded while the command ran.
+    full_path: Option<PathBuf>,
 }
 
 enum JobKind {
@@ -697,9 +683,10 @@ impl Agent {
         let check_interval = Duration::from_secs(self.cfg.check_interval);
         let command = parsed.command.clone();
         let cwd = self.cwd.clone();
-        // A fresh flag per command: an interrupted turn can only stop its own command.
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.cancel = cancel.clone();
+        // One flag per agent: a new command starts un-cancelled and an
+        // interrupt can only stop the command currently waited on.
+        self.cancel.store(false, Ordering::SeqCst);
+        let cancel = self.cancel.clone();
         let start_command = command.clone();
         let pty =
             match tokio::task::spawn_blocking(move || bash::PtyRun::start(&start_command, &cwd))
@@ -713,35 +700,48 @@ impl Agent {
                     return (self.failed(id, n, format!("failed to run: {e}")), None);
                 }
             };
-        let mut accumulated = String::new();
+        let mut buffer = watch::OutputBuffer::new(self.cfg.output_limit);
+        let mut tracker = self.cfg.watch.then(|| {
+            watch::Watch::new(
+                Duration::from_secs(self.cfg.react),
+                Duration::from_secs(self.cfg.stall),
+                Duration::from_secs(self.cfg.watch_max),
+                Instant::now(),
+            )
+        });
         let mut from = 0usize;
-        let mut previous_check = 0usize;
         let mut job: Option<u32> = None;
-        let mut quiet_checks = 0u32;
-        let quiet_start = Instant::now();
         let mut first = true;
         loop {
-            let until = if first {
+            let now = Instant::now();
+            let until = if self.cfg.watch {
+                let mut until = now + Duration::from_secs(1);
+                if let Some(tracker) = &tracker {
+                    until = until.min(tracker.deadline());
+                }
+                if job.is_none() {
+                    until = until.min(pty.started + check_interval);
+                }
+                until
+            } else if first {
                 pty.started + check_interval
             } else {
-                Instant::now() + check_interval
+                now + check_interval
             };
-            let kill_on_cancel = first;
-            let emit_live = first;
             let live = Arc::clone(&self.sink);
             let wait_pty = pty.clone();
             let wait_cancel = Arc::clone(&cancel);
             let outcome = match tokio::task::spawn_blocking(move || {
                 let cancelled = || wait_cancel.load(Ordering::SeqCst);
                 let on_output = |text: &str| {
-                    if emit_live && let Ok(mut sink) = live.lock() {
+                    if let Ok(mut sink) = live.lock() {
                         sink.emit(Event::ToolOutput {
                             n,
                             output: text.to_string(),
                         });
                     }
                 };
-                wait_pty.wait(from, until, &cancelled, kill_on_cancel, &on_output)
+                wait_pty.wait(from, until, &cancelled, true, &on_output)
             })
             .await
             {
@@ -751,9 +751,24 @@ impl Agent {
                     return (self.failed(id, n, format!("failed to run: {e}")), None);
                 }
             };
-            accumulated.push_str(&outcome.output);
+            let now = Instant::now();
+            buffer.push(&outcome.output);
+            if let Some(tracker) = &mut tracker {
+                tracker.feed(&outcome.output, now);
+            }
             from = outcome.end_offset;
             first = false;
+
+            if buffer.lost()
+                && job.is_none()
+                && let Err(e) = self.ensure_job(&pty, &mut job)
+            {
+                pty.kill();
+                return (
+                    self.failed(id, n, format!("failed to start the job log: {e:#}")),
+                    None,
+                );
+            }
 
             if !outcome.running {
                 if let Some(job_id) = job
@@ -776,163 +791,160 @@ impl Agent {
                         .unwrap_or_else(|| "?".to_string());
                     format!("[exit {code}, {:.1}s]", outcome.elapsed.as_secs_f64())
                 };
+                let full_path = self.job_log_path(job, buffer.lost());
                 return self.tool_result_from_output(
                     id,
                     n,
                     ToolOutput {
-                        text: accumulated,
+                        text: buffer.text(),
                         tail,
                         exit: outcome.exit_code,
                         cancelled: outcome.cancelled,
                         elapsed: outcome.elapsed,
                         job: None,
+                        full_path,
                     },
                 );
             }
 
             if outcome.cancelled {
-                let Some(job_id) = job else {
-                    let tail = "[killed by the user]".to_string();
-                    return self.tool_result_from_output(
-                        id,
-                        n,
-                        ToolOutput {
-                            text: accumulated,
-                            tail,
-                            exit: outcome.exit_code,
-                            cancelled: true,
-                            elapsed: outcome.elapsed,
-                            job: None,
-                        },
-                    );
-                };
-                if let Some(j) = self.jobs.iter_mut().find(|job| job.id == job_id) {
+                if let Some(job_id) = job
+                    && let Some(j) = self.jobs.iter_mut().find(|job| job.id == job_id)
+                {
                     j.offset = from;
+                    j.finished = Some(JobFinish {
+                        exit: outcome.exit_code,
+                        elapsed: outcome.elapsed,
+                    });
+                    j.model_reported = true;
+                    j.ui_noticed = true;
                 }
-                let tail = format!("[wait cancelled by the user; job {job_id} is still running]");
+                let full_path = self.job_log_path(job, buffer.lost());
                 return self.tool_result_from_output(
                     id,
                     n,
                     ToolOutput {
-                        text: accumulated,
-                        tail,
-                        exit: None,
+                        text: buffer.text(),
+                        tail: "[killed by the user]".to_string(),
+                        exit: outcome.exit_code,
                         cancelled: true,
                         elapsed: outcome.elapsed,
-                        job: Some(job_id),
+                        job: None,
+                        full_path,
                     },
                 );
             }
 
-            let job_id = if let Some(job_id) = job {
-                job_id
-            } else {
-                let job_id = self.next_job_id();
-                let log = self.session.job_log(job_id);
-                if let Err(e) = pty.enable_log(&log) {
-                    pty.kill();
-                    return (
-                        self.failed(id, n, format!("failed to start the job log: {e:#}")),
-                        None,
-                    );
-                }
-                self.jobs.push(Job {
-                    id: job_id,
-                    kind: JobKind::Pty(pty.clone()),
-                    log,
-                    started: pty.started,
-                    offset: 0,
-                    finished: None,
-                    model_reported: false,
-                    ui_noticed: false,
-                });
-                job = Some(job_id);
-                job_id
-            };
-
             if !self.cfg.watch {
+                let job_id = match self.ensure_job(&pty, &mut job) {
+                    Ok(job_id) => job_id,
+                    Err(e) => {
+                        pty.kill();
+                        return (
+                            self.failed(id, n, format!("failed to start the job log: {e:#}")),
+                            None,
+                        );
+                    }
+                };
                 if let Some(j) = self.jobs.iter_mut().find(|job| job.id == job_id) {
                     j.offset = from;
                 }
+                let full_path = self.job_log_path(job, buffer.lost());
                 let tail = running_line(job_id, pty.pid, outcome.elapsed);
                 return self.tool_result_from_output(
                     id,
                     n,
                     ToolOutput {
-                        text: accumulated,
+                        text: buffer.text(),
                         tail,
                         exit: None,
                         cancelled: false,
                         elapsed: outcome.elapsed,
                         job: Some(job_id),
+                        full_path,
                     },
                 );
             }
 
-            let new_output = outcome.end_offset != previous_check;
-            previous_check = outcome.end_offset;
-            if quiet_start.elapsed() >= Duration::from_secs(self.cfg.watch_max) {
-                let reason = quiet_reason(quiet_start.elapsed());
-                self.emit(Event::Watch {
-                    n,
-                    wake: true,
-                    reason: reason.clone(),
-                });
-                if let Some(j) = self.jobs.iter_mut().find(|job| job.id == job_id) {
-                    j.offset = from;
-                }
-                let tail = format!(
-                    "{}\n[watch: {reason}]",
-                    running_line(job_id, pty.pid, outcome.elapsed)
-                );
-                return self.tool_result_from_output(
-                    id,
-                    n,
-                    ToolOutput {
-                        text: accumulated,
-                        tail,
-                        exit: None,
-                        cancelled: false,
-                        elapsed: outcome.elapsed,
-                        job: Some(job_id),
-                    },
+            if job.is_none()
+                && now >= pty.started + check_interval
+                && let Err(e) = self.ensure_job(&pty, &mut job)
+            {
+                pty.kill();
+                return (
+                    self.failed(id, n, format!("failed to start the job log: {e:#}")),
+                    None,
                 );
             }
-            let verdict = self
-                .watch(WatchContext {
-                    n,
-                    command: &command,
-                    description: parsed.description.as_deref(),
-                    elapsed: outcome.elapsed,
-                    output: &accumulated,
-                    new_output,
-                    quiet_checks,
-                })
-                .await;
-            if verdict.wake {
+
+            let wake = tracker.as_ref().and_then(|tracker| tracker.check(now));
+            if let Some(reason) = wake {
+                let job_id = match self.ensure_job(&pty, &mut job) {
+                    Ok(job_id) => job_id,
+                    Err(e) => {
+                        pty.kill();
+                        return (
+                            self.failed(id, n, format!("failed to start the job log: {e:#}")),
+                            None,
+                        );
+                    }
+                };
                 if let Some(j) = self.jobs.iter_mut().find(|job| job.id == job_id) {
                     j.offset = from;
                 }
+                let full_path = self.job_log_path(job, buffer.lost());
                 let tail = format!(
                     "{}\n[watch: {}]",
                     running_line(job_id, pty.pid, outcome.elapsed),
-                    verdict.reason
+                    reason.reason()
                 );
                 return self.tool_result_from_output(
                     id,
                     n,
                     ToolOutput {
-                        text: accumulated,
+                        text: buffer.text(),
                         tail,
                         exit: None,
                         cancelled: false,
                         elapsed: outcome.elapsed,
                         job: Some(job_id),
+                        full_path,
                     },
                 );
             }
-            quiet_checks += 1;
         }
+    }
+
+    fn ensure_job(&mut self, pty: &bash::PtyRun, job: &mut Option<u32>) -> Result<u32> {
+        if let Some(id) = *job {
+            return Ok(id);
+        }
+        let job_id = self.next_job_id();
+        let log = self.session.job_log(job_id);
+        pty.enable_log(&log)?;
+        self.jobs.push(Job {
+            id: job_id,
+            kind: JobKind::Pty(pty.clone()),
+            log,
+            started: pty.started,
+            offset: 0,
+            finished: None,
+            model_reported: false,
+            ui_noticed: false,
+        });
+        *job = Some(job_id);
+        Ok(job_id)
+    }
+
+    fn job_log_path(&self, job: Option<u32>, lost: bool) -> Option<PathBuf> {
+        if !lost {
+            return None;
+        }
+        let id = job?;
+        self.jobs
+            .iter()
+            .find(|job| job.id == id)
+            .map(|job| job.log.clone())
     }
 
     async fn wait_job(
@@ -965,20 +977,43 @@ impl Agent {
             detach: false,
         });
         let check_interval = Duration::from_secs(self.cfg.check_interval);
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.cancel = cancel.clone();
-        let mut accumulated = String::new();
+        self.cancel.store(false, Ordering::SeqCst);
+        let cancel = self.cancel.clone();
+        let mut buffer = watch::OutputBuffer::new(self.cfg.output_limit);
+        let mut tracker = self.cfg.watch.then(|| {
+            watch::Watch::new(
+                Duration::from_secs(self.cfg.react),
+                Duration::from_secs(self.cfg.stall),
+                Duration::from_secs(self.cfg.watch_max),
+                Instant::now(),
+            )
+        });
         let mut from = original_from;
-        let mut previous_check = original_from;
-        let mut quiet_checks = 0u32;
-        let quiet_start = Instant::now();
         loop {
-            let until = Instant::now() + check_interval;
+            let now = Instant::now();
+            let until = if self.cfg.watch {
+                let mut until = now + Duration::from_secs(1);
+                if let Some(tracker) = &tracker {
+                    until = until.min(tracker.deadline());
+                }
+                until
+            } else {
+                now + check_interval
+            };
+            let live = Arc::clone(&self.sink);
             let wait_pty = pty.clone();
             let wait_cancel = Arc::clone(&cancel);
             let outcome = match tokio::task::spawn_blocking(move || {
                 let cancelled = || wait_cancel.load(Ordering::SeqCst);
-                wait_pty.wait(from, until, &cancelled, false, &|_| {})
+                let on_output = |text: &str| {
+                    if let Ok(mut sink) = live.lock() {
+                        sink.emit(Event::ToolOutput {
+                            n,
+                            output: text.to_string(),
+                        });
+                    }
+                };
+                wait_pty.wait(from, until, &cancelled, true, &on_output)
             })
             .await
             {
@@ -990,8 +1025,13 @@ impl Agent {
                     );
                 }
             };
-            accumulated.push_str(&outcome.output);
+            let now = Instant::now();
+            buffer.push(&outcome.output);
+            if let Some(tracker) = &mut tracker {
+                tracker.feed(&outcome.output, now);
+            }
             let end = outcome.end_offset;
+            let log = self.jobs[index].log.clone();
 
             if !outcome.running {
                 let mut finish_notice = None;
@@ -1021,160 +1061,93 @@ impl Agent {
                         .unwrap_or_else(|| "?".to_string());
                     format!("[exit {code}, {:.1}s]", outcome.elapsed.as_secs_f64())
                 };
+                let full_path = buffer.lost().then_some(log);
                 return self.tool_result_from_output(
                     id,
                     n,
                     ToolOutput {
-                        text: accumulated,
+                        text: buffer.text(),
                         tail,
                         exit: outcome.exit_code,
                         cancelled: outcome.cancelled,
                         elapsed: outcome.elapsed,
                         job: None,
+                        full_path,
                     },
                 );
             }
 
             if outcome.cancelled {
-                self.jobs[index].offset = end;
-                let tail = format!("[wait cancelled by the user; job {job_id} is still running]");
+                {
+                    let job = &mut self.jobs[index];
+                    job.offset = end;
+                    job.finished = Some(JobFinish {
+                        exit: outcome.exit_code,
+                        elapsed: outcome.elapsed,
+                    });
+                    job.model_reported = true;
+                    job.ui_noticed = true;
+                }
+                let full_path = buffer.lost().then_some(log);
                 return self.tool_result_from_output(
                     id,
                     n,
                     ToolOutput {
-                        text: accumulated,
-                        tail,
-                        exit: None,
+                        text: buffer.text(),
+                        tail: "[killed by the user]".to_string(),
+                        exit: outcome.exit_code,
                         cancelled: true,
                         elapsed: outcome.elapsed,
-                        job: Some(job_id),
+                        job: None,
+                        full_path,
                     },
                 );
             }
 
             if !self.cfg.watch {
                 self.jobs[index].offset = end;
+                let full_path = buffer.lost().then_some(log);
                 let tail = running_line(job_id, pty.pid, outcome.elapsed);
                 return self.tool_result_from_output(
                     id,
                     n,
                     ToolOutput {
-                        text: accumulated,
+                        text: buffer.text(),
                         tail,
                         exit: None,
                         cancelled: false,
                         elapsed: outcome.elapsed,
                         job: Some(job_id),
+                        full_path,
                     },
                 );
             }
 
-            let new_output = end != previous_check;
-            previous_check = end;
-            if quiet_start.elapsed() >= Duration::from_secs(self.cfg.watch_max) {
-                let reason = quiet_reason(quiet_start.elapsed());
-                self.emit(Event::Watch {
-                    n,
-                    wake: true,
-                    reason: reason.clone(),
-                });
+            let wake = tracker.as_ref().and_then(|tracker| tracker.check(now));
+            if let Some(reason) = wake {
                 self.jobs[index].offset = end;
-                let tail = format!(
-                    "{}\n[watch: {reason}]",
-                    running_line(job_id, pty.pid, outcome.elapsed)
-                );
-                return self.tool_result_from_output(
-                    id,
-                    n,
-                    ToolOutput {
-                        text: accumulated,
-                        tail,
-                        exit: None,
-                        cancelled: false,
-                        elapsed: outcome.elapsed,
-                        job: Some(job_id),
-                    },
-                );
-            }
-            let command = format!("wait job {job_id}");
-            let verdict = self
-                .watch(WatchContext {
-                    n,
-                    command: &command,
-                    description: parsed.description.as_deref(),
-                    elapsed: outcome.elapsed,
-                    output: &accumulated,
-                    new_output,
-                    quiet_checks,
-                })
-                .await;
-            if verdict.wake {
-                self.jobs[index].offset = end;
+                let full_path = buffer.lost().then_some(log);
                 let tail = format!(
                     "{}\n[watch: {}]",
                     running_line(job_id, pty.pid, outcome.elapsed),
-                    verdict.reason
+                    reason.reason()
                 );
                 return self.tool_result_from_output(
                     id,
                     n,
                     ToolOutput {
-                        text: accumulated,
+                        text: buffer.text(),
                         tail,
                         exit: None,
                         cancelled: false,
                         elapsed: outcome.elapsed,
                         job: Some(job_id),
+                        full_path,
                     },
                 );
             }
-            quiet_checks += 1;
             from = end;
         }
-    }
-
-    async fn watch(&mut self, ctx: WatchContext<'_>) -> WatchVerdict {
-        let intent = last_assistant_text(&self.history);
-        let tail = watch_output_tail(ctx.output);
-        let user = Msg::user_text(format!(
-            "Command: {}\nDescription: {}\nAssistant's last stated intent: {intent}\nElapsed: {:.1}s\nNew output since the previous check: {}\nQuiet checks so far: {}\nOutput tail (last ~60 lines / ~4KB):\n{tail}",
-            ctx.command,
-            ctx.description.unwrap_or("(none)"),
-            ctx.elapsed.as_secs_f64(),
-            if ctx.new_output { "yes" } else { "no" },
-            ctx.quiet_checks,
-        ));
-        let reply = {
-            let provider: &dyn Provider = &*self.provider;
-            provider
-                .complete(
-                    WATCH_SYSTEM,
-                    "",
-                    std::slice::from_ref(&user),
-                    RequestOptions::watch(),
-                    &mut |_: Progress<'_>| {},
-                )
-                .await
-        };
-        let verdict = match reply {
-            Ok(reply) => {
-                self.total.plus(reply.usage);
-                parse_watch_reply(&reply.text()).unwrap_or(WatchVerdict {
-                    wake: true,
-                    reason: "watch error: unclear answer".into(),
-                })
-            }
-            Err(e) => WatchVerdict {
-                wake: true,
-                reason: one_line(&format!("watch error: {e:#}")),
-            },
-        };
-        self.emit(Event::Watch {
-            n: ctx.n,
-            wake: verdict.wake,
-            reason: verdict.reason.clone(),
-        });
-        verdict
     }
 
     fn tool_result_from_output(
@@ -1190,19 +1163,27 @@ impl Agent {
             cancelled,
             elapsed,
             job,
+            full_path,
         } = output;
         let limit = self.cfg.output_limit;
-        let full_path = self.session.output_path(n);
-        let (shown, dropped) =
-            text::truncate_middle(&full_text, limit, Some(&full_path.display().to_string()));
+        let output_path = self.session.output_path(n);
+        // A bounded accumulator points at the job log, which already holds the
+        // complete output; a short-lived command still writes its full output.
+        let reported_path = full_path.clone().unwrap_or_else(|| output_path.clone());
+        let (shown, dropped) = text::truncate_middle(
+            &full_text,
+            limit,
+            Some(&reported_path.display().to_string()),
+        );
         let truncated = dropped > 0;
         let mut full = None;
         if truncated {
-            // The full text is kept for the session; history only sees head+tail.
-            if let Err(e) = session::write_full(&full_path, &full_text) {
+            if full_path.is_none()
+                && let Err(e) = session::write_full(&output_path, &full_text)
+            {
                 self.emit(Event::Notice(format!("warning: {e:#}")));
             }
-            full = Some(full_path);
+            full = Some(reported_path);
         }
         let mut content = String::new();
         if !shown.trim().is_empty() {
@@ -2253,83 +2234,6 @@ fn harness_job_note(id: u32, finish: &JobFinish, log: &std::path::Path) -> Strin
     text
 }
 
-fn last_assistant_text(history: &[Msg]) -> String {
-    for msg in history.iter().rev() {
-        if msg.role != Role::Assistant {
-            continue;
-        }
-        let parts: Vec<&str> = msg
-            .blocks
-            .iter()
-            .filter_map(|block| match block {
-                Block::Text(text) if !text.trim().is_empty() => Some(text.as_str()),
-                _ => None,
-            })
-            .collect();
-        if !parts.is_empty() {
-            return one_line(&parts.join("\n"));
-        }
-    }
-    "(none)".to_string()
-}
-
-fn watch_output_tail(output: &str) -> String {
-    if output.trim().is_empty() {
-        return "(no output)".to_string();
-    }
-    let lines: Vec<&str> = output.lines().collect();
-    let start = lines.len().saturating_sub(60);
-    let joined = lines[start..].join("\n");
-    let chars: Vec<char> = joined.chars().collect();
-    if chars.len() > 4096 {
-        chars[chars.len() - 4096..].iter().collect()
-    } else {
-        joined
-    }
-}
-
-fn parse_watch_reply(text: &str) -> Option<WatchVerdict> {
-    let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
-    let first = lines.next()?;
-    let mut words = first.split_whitespace();
-    let head: String = words
-        .next()?
-        .chars()
-        .filter(|c| c.is_alphabetic())
-        .collect();
-    let wake = match head.to_ascii_uppercase().as_str() {
-        "WAIT" => false,
-        "WAKE" => true,
-        _ => return None,
-    };
-    let same_line = words.collect::<Vec<_>>().join(" ");
-    let second = lines.next().unwrap_or("");
-    let reason = if !second.is_empty() {
-        second.to_string()
-    } else if !same_line.is_empty() {
-        same_line
-    } else if wake {
-        "wake".to_string()
-    } else {
-        "waiting".to_string()
-    };
-    Some(WatchVerdict {
-        wake,
-        reason: one_line(&reason),
-    })
-}
-
-fn one_line(text: &str) -> String {
-    let joined = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    joined.chars().take(200).collect()
-}
-
-fn quiet_reason(elapsed: Duration) -> String {
-    let secs = elapsed.as_secs();
-    let minutes = secs.div_ceil(60).max(1);
-    format!("quiet for {minutes}m")
-}
-
 /// Last ~`lines` of a job log with each line cut short for the model.
 fn job_log_tail(path: &std::path::Path, lines: usize) -> String {
     let Ok(raw) = std::fs::read(path) else {
@@ -2545,86 +2449,6 @@ mod tests {
                     usage,
                 })
             })
-        }
-    }
-
-    #[derive(Clone, Debug)]
-    struct WatchCall {
-        system: String,
-        tool_description: String,
-        input: String,
-        options: RequestOptions,
-    }
-
-    #[derive(Clone)]
-    struct WatchProvider {
-        calls: Arc<Mutex<Vec<WatchCall>>>,
-        responses: Arc<Mutex<Vec<std::result::Result<String, String>>>>,
-    }
-
-    impl WatchProvider {
-        fn new(responses: Vec<std::result::Result<&str, &str>>) -> Self {
-            Self {
-                calls: Arc::new(Mutex::new(Vec::new())),
-                responses: Arc::new(Mutex::new(
-                    responses
-                        .into_iter()
-                        .map(|r| r.map(str::to_string).map_err(str::to_string))
-                        .collect(),
-                )),
-            }
-        }
-
-        fn calls(&self) -> Vec<WatchCall> {
-            self.calls.lock().unwrap().clone()
-        }
-    }
-
-    impl Provider for WatchProvider {
-        fn complete<'a>(
-            &'a self,
-            system: &'a str,
-            tool_description: &'a str,
-            history: &'a [Msg],
-            options: RequestOptions,
-            _progress: &'a mut dyn FnMut(Progress<'_>),
-        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Reply>> + 'a>> {
-            let input = history
-                .iter()
-                .flat_map(|msg| msg.blocks.iter())
-                .filter_map(|block| match block {
-                    Block::Text(text) => Some(text.as_str()),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-            self.calls.lock().unwrap().push(WatchCall {
-                system: system.to_string(),
-                tool_description: tool_description.to_string(),
-                input,
-                options,
-            });
-            let response = {
-                let mut responses = self.responses.lock().unwrap();
-                if responses.is_empty() {
-                    Err("no watch response left".to_string())
-                } else {
-                    responses.remove(0)
-                }
-            };
-            let result = match response {
-                Ok(text) => Ok(Reply {
-                    blocks: vec![Block::Text(text)],
-                    stop_reason: Some("end_turn".into()),
-                    usage: Usage {
-                        input: 3,
-                        output: 2,
-                        ..Usage::default()
-                    },
-                }),
-                Err(e) => Err(anyhow::anyhow!(e)),
-            };
-            Box::pin(async move { result })
         }
     }
 
@@ -4131,137 +3955,256 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn watch_waits_silently_until_the_command_finishes() {
-        let (mut a, root) = temp_agent("watch-wait");
-        a.cfg.check_interval = 1;
+    async fn input_wakes_after_react() {
+        let (mut a, root) = temp_agent("watch-input");
         a.cfg.watch = true;
-        a.cfg.watch_max = 60;
-        a.history.push(Msg {
-            role: Role::Assistant,
-            blocks: vec![Block::Text("I will wait for the slow task".into())],
-        });
-        let provider =
-            WatchProvider::new(vec![Ok("WAIT\nstill building"), Ok("WAIT\nstill building")]);
-        a.provider = Box::new(provider.clone());
+        a.cfg.check_interval = 60;
+        a.cfg.react = 1;
+        a.cfg.stall = 60;
+        a.cfg.watch_max = 120;
         let started = Instant::now();
         let (content, err) = bash_call(
             &mut a,
             1,
-            serde_json::json!({
-                "command": "echo started; sleep 2.5; echo finished",
-                "description": "run a slow build"
-            }),
+            serde_json::json!({"command": "printf 'Password: '; sleep 30", "description": "prompt"}),
         )
         .await;
         assert!(!err, "{content}");
-        assert!(content.contains("started"), "{content}");
-        assert!(content.contains("finished"), "{content}");
-        assert!(content.contains("[exit 0,"), "{content}");
-        assert!(!content.contains("[running "), "{content}");
-        assert!(!content.contains("[watch:"), "{content}");
+        assert!(content.contains("Password:"), "{content}");
         assert!(
-            started.elapsed() >= Duration::from_secs(2),
-            "returned too early: {:?}",
-            started.elapsed()
-        );
-        assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "returned too late: {:?}",
-            started.elapsed()
-        );
-        let calls = provider.calls();
-        assert_eq!(calls.len(), 2, "{calls:?}");
-        assert_eq!(calls[0].tool_description, "");
-        assert!(!calls[0].options.include_tools);
-        assert_eq!(calls[0].options.effort, Some("low"));
-        assert!(calls[0].system.contains("сторож долгой команды"));
-        assert!(calls[0].input.contains("Command: echo started"));
-        assert!(
-            calls[0].input.contains("Description: run a slow build"),
-            "{}",
-            calls[0].input
-        );
-        assert!(
-            calls[0]
-                .input
-                .contains("Assistant's last stated intent: I will wait for the slow task"),
-            "{}",
-            calls[0].input
-        );
-        assert!(
-            calls[0].input.contains("Quiet checks so far: 0"),
-            "{}",
-            calls[0].input
-        );
-        assert!(
-            calls[1].input.contains("Quiet checks so far: 1"),
-            "{}",
-            calls[1].input
-        );
-        assert!(a.total.input >= 6, "watch tokens counted");
-        drop(a);
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[tokio::test]
-    async fn watch_wake_returns_the_running_result_with_the_reason() {
-        let (mut a, root) = temp_agent("watch-wake");
-        a.cfg.check_interval = 1;
-        a.cfg.watch = true;
-        a.cfg.watch_max = 60;
-        let provider = WatchProvider::new(vec![Ok("WAKE\noutput needs attention")]);
-        a.provider = Box::new(provider.clone());
-        let started = Instant::now();
-        let (content, err) = bash_call(
-            &mut a,
-            1,
-            serde_json::json!({
-                "command": "echo ready; sleep 10",
-                "description": "run a long server"
-            }),
-        )
-        .await;
-        assert!(!err, "{content}");
-        assert!(content.contains("ready"), "{content}");
-        assert!(content.contains("[running "), "{content}");
-        assert!(content.contains("job 1"), "{content}");
-        assert!(
-            content.contains("[watch: output needs attention]"),
+            content.contains("[watch: waiting for input: \"Password:\"]"),
             "{content}"
         );
-        assert!(
-            started.elapsed() < Duration::from_secs(3),
-            "woke too late: {:?}",
-            started.elapsed()
-        );
-        assert_eq!(provider.calls().len(), 1);
+        assert!(content.contains("[running "), "{content}");
+        assert!(content.contains("job 1"), "{content}");
+        assert!(started.elapsed() < Duration::from_secs(5));
         a.shutdown_jobs();
         drop(a);
         let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test]
-    async fn watch_error_wakes_the_model() {
-        let (mut a, root) = temp_agent("watch-error");
-        a.cfg.check_interval = 1;
+    async fn failure_without_continuation_wakes() {
+        let (mut a, root) = temp_agent("watch-failure");
         a.cfg.watch = true;
-        a.cfg.watch_max = 60;
-        let provider = WatchProvider::new(vec![Err("network down")]);
-        a.provider = Box::new(provider);
+        a.cfg.check_interval = 60;
+        a.cfg.react = 1;
+        a.cfg.stall = 60;
+        a.cfg.watch_max = 120;
+        let (content, err) = bash_call(
+            &mut a,
+            1,
+            serde_json::json!({"command": "printf 'FATAL: boom\\n'; sleep 30", "description": "crash"}),
+        )
+        .await;
+        assert!(!err, "{content}");
+        assert!(
+            content.contains("[watch: failure: FATAL: boom]"),
+            "{content}"
+        );
+        assert!(content.contains("[running "), "{content}");
+        a.shutdown_jobs();
+        drop(a);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn continued_output_cancels_a_failure_match() {
+        let (mut a, root) = temp_agent("watch-continued");
+        a.cfg.watch = true;
+        a.cfg.check_interval = 60;
+        a.cfg.react = 2;
+        a.cfg.stall = 60;
+        a.cfg.watch_max = 120;
         let (content, err) = bash_call(
             &mut a,
             1,
             serde_json::json!({
-                "command": "sleep 10",
-                "description": "wait for something"
+                "command": "printf 'FATAL: boom\\n'; sleep 1.4; echo finished",
+                "description": "crash then continue"
             }),
         )
         .await;
         assert!(!err, "{content}");
+        assert!(content.contains("finished"), "{content}");
+        assert!(content.contains("[exit 0,"), "{content}");
+        assert!(!content.contains("[watch:"), "{content}");
+        assert!(!content.contains("[running "), "{content}");
+        drop(a);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn ready_wakes() {
+        let (mut a, root) = temp_agent("watch-ready");
+        a.cfg.watch = true;
+        a.cfg.check_interval = 60;
+        a.cfg.react = 1;
+        a.cfg.stall = 60;
+        a.cfg.watch_max = 120;
+        let (content, err) = bash_call(
+            &mut a,
+            1,
+            serde_json::json!({
+                "command": "printf 'Listening on 8080\\n'; sleep 30",
+                "description": "server"
+            }),
+        )
+        .await;
+        assert!(!err, "{content}");
+        assert!(
+            content.contains("[watch: ready: Listening on 8080]"),
+            "{content}"
+        );
         assert!(content.contains("[running "), "{content}");
-        assert!(content.contains("[watch: watch error:"), "{content}");
-        assert!(content.contains("network down"), "{content}");
         a.shutdown_jobs();
+        drop(a);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn stall_wakes_after_no_output() {
+        let (mut a, root) = temp_agent("watch-stall");
+        a.cfg.watch = true;
+        a.cfg.check_interval = 60;
+        a.cfg.react = 10;
+        a.cfg.stall = 1;
+        a.cfg.watch_max = 60;
+        let (content, err) = bash_call(
+            &mut a,
+            1,
+            serde_json::json!({"command": "sleep 30", "description": "quiet"}),
+        )
+        .await;
+        assert!(!err, "{content}");
+        assert!(content.contains("[watch: no output for"), "{content}");
+        assert!(content.contains("[running "), "{content}");
+        a.shutdown_jobs();
+        drop(a);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn watch_max_wakes_even_with_output() {
+        let (mut a, root) = temp_agent("watch-max");
+        a.cfg.watch = true;
+        a.cfg.check_interval = 60;
+        a.cfg.react = 60;
+        a.cfg.stall = 60;
+        a.cfg.watch_max = 1;
+        let (content, err) = bash_call(
+            &mut a,
+            1,
+            serde_json::json!({
+                "command": "while true; do echo tick; sleep 0.2; done",
+                "description": "chatty"
+            }),
+        )
+        .await;
+        assert!(!err, "{content}");
+        assert!(content.contains("tick"), "{content}");
+        assert!(content.contains("[watch: running for"), "{content}");
+        assert!(content.contains("[running "), "{content}");
+        a.shutdown_jobs();
+        drop(a);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn shown_line_does_not_trigger_again_after_job_wait() {
+        let (mut a, root) = temp_agent("watch-repeat");
+        a.cfg.watch = true;
+        a.cfg.check_interval = 60;
+        a.cfg.react = 1;
+        a.cfg.stall = 2;
+        a.cfg.watch_max = 60;
+        let (content, err) = bash_call(
+            &mut a,
+            1,
+            serde_json::json!({"command": "printf 'Password: '; sleep 30", "description": "prompt"}),
+        )
+        .await;
+        assert!(!err, "{content}");
+        assert!(content.contains("waiting for input"), "{content}");
+        let (content2, err2) = bash_call(
+            &mut a,
+            2,
+            serde_json::json!({"job": 1, "description": "wait again"}),
+        )
+        .await;
+        assert!(!err2, "{content2}");
+        assert!(!content2.contains("waiting for input"), "{content2}");
+        assert!(!content2.contains("Password:"), "{content2}");
+        assert!(content2.contains("[watch: no output for"), "{content2}");
+        a.shutdown_jobs();
+        drop(a);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn esc_kills_the_command_during_watch() {
+        let (mut a, root) = temp_agent("watch-esc");
+        a.cfg.watch = true;
+        a.cfg.check_interval = 1;
+        a.cfg.react = 60;
+        a.cfg.stall = 60;
+        a.cfg.watch_max = 60;
+        let cancel = a.cancel.clone();
+        let trigger = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            cancel.store(true, Ordering::SeqCst);
+        });
+        let started = Instant::now();
+        let (content, err) = bash_call(
+            &mut a,
+            1,
+            serde_json::json!({"command": "echo pid=$$; sleep 30", "description": "waiting"}),
+        )
+        .await;
+        trigger.await.unwrap();
+        assert!(!err, "{content}");
+        assert!(content.contains("[killed by the user]"), "{content}");
+        assert!(started.elapsed() >= Duration::from_secs(1));
+        assert!(started.elapsed() < Duration::from_secs(6));
+        let pid = digits_after(&content, "pid=").expect("pid in output");
+        assert!(gone(pid).await, "command must be killed");
+        drop(a);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn esc_kills_the_command_during_job_wait() {
+        let (mut a, root) = temp_agent("watch-job-esc");
+        a.cfg.check_interval = 1;
+        a.cfg.watch = false;
+        let (content, err) = bash_call(
+            &mut a,
+            1,
+            serde_json::json!({"command": "echo pid=$$; sleep 30", "description": "job"}),
+        )
+        .await;
+        assert!(!err, "{content}");
+        assert!(content.contains("[running "), "{content}");
+        let pid = digits_after(&content, "pid=").expect("pid in output");
+        a.cfg.watch = true;
+        a.cfg.react = 60;
+        a.cfg.stall = 60;
+        a.cfg.watch_max = 60;
+        let cancel = a.cancel.clone();
+        let trigger = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            cancel.store(true, Ordering::SeqCst);
+        });
+        let (content2, err2) = bash_call(
+            &mut a,
+            2,
+            serde_json::json!({"job": 1, "description": "wait for job"}),
+        )
+        .await;
+        trigger.await.unwrap();
+        assert!(!err2, "{content2}");
+        assert!(content2.contains("[killed by the user]"), "{content2}");
+        assert!(gone(pid).await, "job must be killed");
         drop(a);
         let _ = std::fs::remove_dir_all(root);
     }
@@ -4271,75 +4214,43 @@ mod tests {
         let (mut a, root) = temp_agent("watch-off");
         a.cfg.check_interval = 1;
         a.cfg.watch = false;
-        let provider = WatchProvider::new(Vec::new());
-        a.provider = Box::new(provider.clone());
+        let started = Instant::now();
         let (content, err) = bash_call(
             &mut a,
             1,
-            serde_json::json!({
-                "command": "sleep 10",
-                "description": "wait quietly"
-            }),
+            serde_json::json!({"command": "sleep 10", "description": "wait quietly"}),
         )
         .await;
         assert!(!err, "{content}");
         assert!(content.contains("[running "), "{content}");
         assert!(content.contains("job 1"), "{content}");
         assert!(!content.contains("[watch:"), "{content}");
-        assert!(provider.calls().is_empty());
+        assert!(started.elapsed() < Duration::from_secs(4));
         a.shutdown_jobs();
         drop(a);
         let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test]
-    async fn waiting_a_job_watch_accumulates_output_across_quiet_checks() {
-        let (mut a, root) = temp_agent("watch-job");
-        a.cfg.check_interval = 1;
-        a.cfg.watch = false;
+    async fn silent_command_finishes_without_a_watch_wake() {
+        let (mut a, root) = temp_agent("watch-finish");
+        a.cfg.watch = true;
+        a.cfg.check_interval = 60;
+        a.cfg.react = 1;
+        a.cfg.stall = 60;
+        a.cfg.watch_max = 60;
         let (content, err) = bash_call(
             &mut a,
             1,
-            serde_json::json!({
-                "command": "echo one; sleep 1.4; echo two; sleep 10",
-                "description": "run a long job"
-            }),
+            serde_json::json!({"command": "echo started; sleep 1.5; echo done", "description": "short"}),
         )
         .await;
         assert!(!err, "{content}");
-        assert!(content.contains("[running "), "{content}");
-        assert!(content.contains("one"), "{content}");
-        a.cfg.watch = true;
-        a.cfg.watch_max = 60;
-        let provider =
-            WatchProvider::new(vec![Ok("WAIT\nstill running"), Ok("WAKE\ntime to look")]);
-        a.provider = Box::new(provider.clone());
-        let (content2, err2) = bash_call(
-            &mut a,
-            2,
-            serde_json::json!({"job": 1, "description": "wait for the job"}),
-        )
-        .await;
-        assert!(!err2, "{content2}");
-        assert!(
-            content2.contains("two"),
-            "accumulated output lost: {content2}"
-        );
-        assert!(
-            !content2.contains("one"),
-            "already reported output repeated: {content2}"
-        );
-        assert!(content2.contains("[running "), "{content2}");
-        assert!(content2.contains("[watch: time to look]"), "{content2}");
-        assert_eq!(provider.calls().len(), 2);
-        assert!(
-            provider.calls()[0]
-                .input
-                .contains("New output since the previous check: yes"),
-            "{}",
-            provider.calls()[0].input
-        );
-        a.shutdown_jobs();
+        assert!(content.contains("started"), "{content}");
+        assert!(content.contains("done"), "{content}");
+        assert!(content.contains("[exit 0,"), "{content}");
+        assert!(!content.contains("[watch:"), "{content}");
+        assert!(!content.contains("[running "), "{content}");
         drop(a);
         let _ = std::fs::remove_dir_all(root);
     }

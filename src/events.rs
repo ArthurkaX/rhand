@@ -84,6 +84,7 @@ pub enum Event {
         output: String,
     },
     /// A thin watch request decided whether to keep waiting or wake the model.
+    #[allow(dead_code)]
     Watch {
         n: u32,
         wake: bool,

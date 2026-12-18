@@ -115,15 +115,6 @@ impl RequestOptions {
             effort: None,
         }
     }
-
-    pub fn watch() -> Self {
-        Self {
-            tools: ToolChoice::None,
-            include_tools: false,
-            max_tokens: Some(1024),
-            effort: Some("low"),
-        }
-    }
 }
 
 /// An API failure that preserves the HTTP status, response body and error code

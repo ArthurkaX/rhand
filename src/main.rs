@@ -13,6 +13,7 @@ mod session;
 mod snapshots;
 mod text;
 mod ui;
+mod watch;
 
 use anyhow::{Context, Result, bail};
 use lexopt::prelude::*;

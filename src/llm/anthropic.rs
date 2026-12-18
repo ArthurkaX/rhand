@@ -572,7 +572,10 @@ mod tests {
         );
         assert!(body["tools"][0]["input_schema"]["properties"]["command"].is_object());
         assert_eq!(body["tools"][1]["name"], "edit");
-        assert_eq!(body["tools"][1]["description"], provider::edit_description());
+        assert_eq!(
+            body["tools"][1]["description"],
+            provider::edit_description()
+        );
         assert_eq!(
             body["tools"][1]["input_schema"]["required"],
             json!(["path", "old", "new"])

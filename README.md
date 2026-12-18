@@ -15,6 +15,8 @@ The model's text, the commands, short output previews and the meter go to stderr
 
 Options: `--config <path>`, `-p, --provider anthropic|openai`, `-m, --model <id>`, `-c, --continue` (resume the latest session in this folder), `-r, --resume [id]` (resume a session; without an id a picker opens).
 
+`rh-viz` (second binary in the crate) is a read-only web monitor for active sessions: run `cargo run --bin rh-viz` (or `rh-viz --port <port>`) and open `http://127.0.0.1:7717/`. It shows the context breakdown and a per-message token map, updating live over SSE, and can also list recent sessions.
+
 `bench/compare.sh NAME TASKS [AUTOCOMPACT]` runs the same tasks through freehand and rh behind logging proxies and prints what each sent (needs `local-proxy` on :18080; runs go to `~/Scratch/rhand/bench/`).
 
 ## Interactive mode

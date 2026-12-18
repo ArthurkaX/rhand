@@ -18,10 +18,14 @@ rustls = { version = "0.23.49", default-features = false, features = ["ring", "l
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 sha2 = "0.10.9"
-tokio = { version = "1.49.0", features = ["rt-multi-thread", "macros", "time", "sync", "io-util", "fs", "signal"] }
+tokio = { version = "1.49.0", features = ["rt-multi-thread", "macros", "time", "sync", "io-util", "fs", "signal", "net"] }
 toml = "1.2.3"
 unicode-width = "0.2.2"
 
 [[bin]]
 name = "rh"
 path = "src/main.rs"
+
+[[bin]]
+name = "rh-viz"
+path = "src/bin/rh_viz.rs"

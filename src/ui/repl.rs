@@ -3,9 +3,11 @@
 
 use anyhow::{Context, Result};
 use std::io::Write;
+use std::time::Duration;
 use tokio::signal::unix::{SignalKind, signal};
+use tokio::time::MissedTickBehavior;
 
-use crate::agent::Agent;
+use crate::agent::{Agent, HarnessTurn};
 
 const PROMPT: &str = "rh> ";
 
@@ -72,23 +74,71 @@ impl Status {
     }
 }
 
+enum TurnInput {
+    User(String),
+    Harness(HarnessTurn),
+}
+
+enum LineEvent {
+    Line(String),
+    Eof,
+    Error(std::io::Error),
+}
+
 pub async fn run(mut agent: Agent, tty: bool) -> Result<()> {
     let status = Status::new(tty);
     status.set(State::Idle);
-    let mut line = String::new();
+    let (line_tx, mut line_rx) = tokio::sync::mpsc::unbounded_channel();
+    std::thread::spawn(move || {
+        loop {
+            let mut line = String::new();
+            let event = match std::io::stdin().read_line(&mut line) {
+                Ok(0) => LineEvent::Eof,
+                Ok(_) => LineEvent::Line(line),
+                Err(e) => LineEvent::Error(e),
+            };
+            let done = matches!(event, LineEvent::Eof | LineEvent::Error(_));
+            if line_tx.send(event).is_err() || done {
+                break;
+            }
+        }
+    });
+    let mut tick = tokio::time::interval(Duration::from_millis(100));
+    tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         eprint!("{PROMPT}");
-        line.clear();
-        if std::io::stdin()
-            .read_line(&mut line)
-            .context("reading stdin")?
-            == 0
-        {
-            eprintln!();
-            agent.shutdown_jobs();
-            agent.discard_if_empty();
-            return Ok(());
-        }
+        let line = loop {
+            tokio::select! {
+                event = line_rx.recv() => match event {
+                    Some(LineEvent::Line(line)) => break Some(line),
+                    Some(LineEvent::Error(e)) => {
+                        agent.shutdown_jobs();
+                        return Err(e).context("reading stdin");
+                    }
+                    Some(LineEvent::Eof) | None => {
+                        eprintln!();
+                        agent.shutdown_jobs();
+                        agent.discard_if_empty();
+                        return Ok(());
+                    }
+                },
+                _ = tick.tick() => {
+                    agent.poll_jobs();
+                    if agent.has_pending_events() {
+                        let Some(turn) = agent.take_harness_turn(None) else {
+                            continue;
+                        };
+                        eprintln!("\n{}", turn.notes);
+                        run_turn(&mut agent, &status, TurnInput::Harness(turn)).await?;
+                        status.set(State::Idle);
+                        break None;
+                    }
+                }
+            }
+        };
+        let Some(line) = line else {
+            continue;
+        };
         match parse(&line) {
             Action::Exit => {
                 agent.shutdown_jobs();
@@ -97,34 +147,51 @@ pub async fn run(mut agent: Agent, tty: bool) -> Result<()> {
             }
             Action::Skip => {}
             Action::Task(task) => {
-                status.set(State::Working);
-                let mut sigint =
-                    signal(SignalKind::interrupt()).context("installing the SIGINT handler")?;
-                // Ctrl-C cancels the turn only; the REPL keeps its history and survives.
-                let outcome = tokio::select! {
-                    result = agent.run(task) => Some(result),
-                    _ = sigint.recv() => None,
+                let input = if agent.has_pending_events()
+                    && let Some(turn) = agent.take_harness_turn(Some(task.clone()))
+                {
+                    eprintln!("\n{}", turn.notes);
+                    TurnInput::Harness(turn)
+                } else {
+                    TurnInput::User(task)
                 };
-                agent.report_jobs();
-                match outcome {
-                    Some(Ok(answer)) => {
-                        crate::print_answer(&answer);
-                        status.set(State::Done);
-                    }
-                    Some(Err(e)) => {
-                        eprintln!("rh: {e:#}");
-                        status.set(State::Error);
-                    }
-                    None => {
-                        agent.interrupt_turn();
-                        eprintln!("\n[rh] turn interrupted");
-                        status.set(State::Idle);
-                    }
-                }
+                run_turn(&mut agent, &status, input).await?;
             }
         }
         status.set(State::Idle);
     }
+}
+
+async fn run_turn(agent: &mut Agent, status: &Status, input: TurnInput) -> Result<()> {
+    status.set(State::Working);
+    let mut sigint = signal(SignalKind::interrupt()).context("installing the SIGINT handler")?;
+    // Ctrl-C cancels the turn only; the REPL keeps its history and survives.
+    let outcome = tokio::select! {
+        result = async {
+            match input {
+                TurnInput::User(task) => agent.run(task).await,
+                TurnInput::Harness(turn) => agent.run_harness(turn).await,
+            }
+        } => Some(result),
+        _ = sigint.recv() => None,
+    };
+    agent.report_jobs();
+    match outcome {
+        Some(Ok(answer)) => {
+            crate::print_answer(&answer);
+            status.set(State::Done);
+        }
+        Some(Err(e)) => {
+            eprintln!("rh: {e:#}");
+            status.set(State::Error);
+        }
+        None => {
+            agent.interrupt_turn();
+            eprintln!("\n[rh] turn interrupted");
+            status.set(State::Idle);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

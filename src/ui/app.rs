@@ -13,6 +13,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line as TextLine, Span as TextSpan};
 use ratatui::widgets::Paragraph;
 
+use crate::agent::HarnessTurn;
 use crate::compaction;
 use crate::config::EFFORTS;
 use crate::events::Event;
@@ -740,6 +741,33 @@ impl App {
         self.selection = None;
         self.focused_message = None;
         self.set_status(State::Working);
+    }
+
+    pub(super) fn begin_harness_turn(&mut self, turn: &HarnessTurn) {
+        self.turn_start = Some(Instant::now());
+        self.last_event = Instant::now();
+        self.streamed = 0;
+        self.current_reply.clear();
+        self.phase = Phase::Thinking;
+        self.feed.push(Item::Harness(turn.notes.clone()));
+        if let Some(user) = &turn.user {
+            self.feed.push(Item::User(user.clone()));
+        }
+        self.scroll = 0;
+        self.selection = None;
+        self.focused_message = None;
+        self.set_status(State::Working);
+    }
+
+    /// Takes the text being typed in the input, if any, for a harness turn.
+    pub(super) fn take_draft(&mut self) -> Option<String> {
+        if self.input.is_blank() {
+            return None;
+        }
+        let text = self.expand_pastes(&self.input.text());
+        self.input.clear();
+        self.menu = None;
+        Some(text)
     }
 
     pub(super) fn end_turn(&mut self, outcome: &TurnOutcome) {

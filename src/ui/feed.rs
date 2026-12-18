@@ -45,6 +45,8 @@ pub enum Receipt {
 pub enum Item {
     /// What you sent: a band across the screen.
     User(String),
+    /// Harness notes that started a turn, shown as a distinct band.
+    Harness(String),
     /// A slash command as it was typed, outside any turn.
     Command(String),
     Assistant {
@@ -268,6 +270,14 @@ impl Feed {
                     in_turn = true;
                     printed = true;
                 }
+                Item::Harness(text) => {
+                    if !lines.is_empty() && !in_turn {
+                        lines.push(LogLine::default());
+                    }
+                    harness_band(&mut lines, text, width);
+                    in_turn = true;
+                    printed = true;
+                }
                 Item::Receipt { receipt, elapsed } => {
                     if in_turn && printed {
                         lines.push(pipe_line());
@@ -320,9 +330,35 @@ fn pieces(parts: &[(&str, Style)]) -> LogLine {
 }
 
 fn user_band(lines: &mut Vec<LogLine>, text: &str, width: usize) {
-    let band = theme::current().band;
-    let mark = line::accent().bg(band);
-    let body = line::bold().bg(band);
+    band_lines(
+        lines,
+        text,
+        width,
+        " › ",
+        line::accent().bg(theme::current().band),
+        line::bold().bg(theme::current().band),
+    );
+}
+
+fn harness_band(lines: &mut Vec<LogLine>, text: &str, width: usize) {
+    band_lines(
+        lines,
+        text,
+        width,
+        " ⚙ ",
+        line::accent().bg(theme::current().band),
+        line::dim().bg(theme::current().band),
+    );
+}
+
+fn band_lines(
+    lines: &mut Vec<LogLine>,
+    text: &str,
+    width: usize,
+    marker: &str,
+    mark: Style,
+    body: Style,
+) {
     let rest = line::band();
     let mut source: Vec<String> = text.lines().map(str::to_string).collect();
     if source.is_empty() {
@@ -337,7 +373,10 @@ fn user_band(lines: &mut Vec<LogLine>, text: &str, width: usize) {
     }
     for (i, row) in source.iter().enumerate() {
         let (first, rest_mark) = if i == 0 {
-            (vec![Span::new(" › ", mark)], vec![Span::new("   ", rest)])
+            (
+                vec![Span::new(marker.to_string(), mark)],
+                vec![Span::new("   ", rest)],
+            )
         } else {
             (vec![Span::new("   ", rest)], vec![Span::new("   ", rest)])
         };
@@ -1325,6 +1364,29 @@ mod tests {
         let lines = plain(&mut feed, 80);
         let header = lines.iter().find(|l| l.contains("$ long task")).unwrap();
         assert!(header.contains("in background, job 3"), "{header}");
+    }
+
+    #[test]
+    fn a_harness_band_is_distinct_from_a_user_message() {
+        let mut feed = Feed::default();
+        feed.push(Item::Harness("[harness] job 1 output:\nhello".into()));
+        feed.push(Item::User("look at it".into()));
+        feed.push(Item::Receipt {
+            receipt: Receipt::Success,
+            elapsed: Duration::from_millis(1000),
+        });
+        let lines = plain(&mut feed, 80);
+        let harness = lines
+            .iter()
+            .find(|l| l.contains("[harness] job 1 output:"))
+            .unwrap();
+        assert!(harness.starts_with(" ⚙ "), "{harness}");
+        assert!(!harness.starts_with(" › "), "{harness}");
+        assert!(
+            lines.iter().any(|l| l.starts_with(" › look at it")),
+            "{lines:?}"
+        );
+        assert!(lines.iter().any(|l| l.contains("hello")), "{lines:?}");
     }
 
     #[test]

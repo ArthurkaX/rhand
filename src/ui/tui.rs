@@ -17,7 +17,7 @@ use ratatui::backend::CrosstermBackend;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::MissedTickBehavior;
 
-use crate::agent::{Agent, TranscriptLoad};
+use crate::agent::{Agent, HarnessTurn, TranscriptLoad};
 use crate::events::Event;
 use crate::session;
 use crate::ui::app::{Action, App, TurnOutcome};
@@ -35,6 +35,21 @@ pub struct UiSettings {
     pub watch: bool,
     pub react: u64,
     pub stall: u64,
+}
+
+enum PendingTurn {
+    User(String),
+    Harness(HarnessTurn),
+}
+
+/// Starts a harness turn when events are waiting, joining the user's message
+/// if there is one; otherwise it is just the user's next turn.
+fn pending_turn(agent: &mut Agent, user: Option<String>) -> Option<PendingTurn> {
+    if agent.has_pending_events() {
+        agent.take_harness_turn(user).map(PendingTurn::Harness)
+    } else {
+        user.map(PendingTurn::User)
+    }
 }
 
 pub async fn run(
@@ -126,16 +141,19 @@ async fn event_loop(
     rx: &mut UnboundedReceiver<Event>,
     tick: &mut tokio::time::Interval,
 ) -> Result<()> {
-    let mut next: Option<String> = None;
+    let mut next: Option<PendingTurn> = None;
     let mut dirty = true;
     loop {
         if app.wants_quit() {
             return Ok(());
         }
-        if let Some(task) = next.take() {
-            app.begin_turn(&task);
+        if let Some(turn) = next.take() {
+            match &turn {
+                PendingTurn::User(task) => app.begin_turn(task),
+                PendingTurn::Harness(harness) => app.begin_harness_turn(harness),
+            }
             draw(terminal, app)?;
-            let outcome = run_turn(agent, app, terminal, events, rx, tick, &task).await?;
+            let outcome = run_turn(agent, app, terminal, events, rx, tick, &turn).await?;
             drain(rx, app);
             let quit = app.wants_quit();
             app.end_turn(&outcome);
@@ -145,7 +163,7 @@ async fn event_loop(
             if quit {
                 return Ok(());
             }
-            next = app.next_queued();
+            next = pending_turn(agent, app.next_queued());
             dirty = true;
             continue;
         }
@@ -158,10 +176,10 @@ async fn event_loop(
             event = events.next() => {
                 match event {
                     Some(Ok(event)) => match app.on_term(event) {
-                        Action::Task(task) => next = Some(task),
+                        Action::Task(task) => next = pending_turn(agent, Some(task)),
                         Action::Shell(command) => {
                             run_shell(app, terminal, events, tick, &command).await?;
-                            next = app.next_queued();
+                            next = pending_turn(agent, app.next_queued());
                         }
                         Action::Quit => return Ok(()),
                         Action::Clear => {
@@ -185,6 +203,12 @@ async fn event_loop(
             }
             _ = tick.tick() => {
                 agent.poll_jobs();
+                if agent.has_pending_events() {
+                    let user = app.take_draft();
+                    next = agent
+                        .take_harness_turn(user)
+                        .map(PendingTurn::Harness);
+                }
                 dirty = app.animating();
             }
         }
@@ -439,10 +463,15 @@ async fn run_turn(
     events: &mut EventStream,
     rx: &mut UnboundedReceiver<Event>,
     tick: &mut tokio::time::Interval,
-    task: &str,
+    turn: &PendingTurn,
 ) -> Result<TurnOutcome> {
     let outcome = {
-        let future = agent.run(task.to_string());
+        let future = async {
+            match turn {
+                PendingTurn::User(task) => agent.run(task.clone()).await,
+                PendingTurn::Harness(turn) => agent.run_harness(turn.clone()).await,
+            }
+        };
         tokio::pin!(future);
         loop {
             tokio::select! {

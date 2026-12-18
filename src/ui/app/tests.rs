@@ -972,3 +972,16 @@ fn the_running_command_shows_the_countdown_to_the_next_check() {
     );
     assert!(!lines[1].contains("check in"), "{}", lines[1]);
 }
+
+#[test]
+fn a_harness_turn_shows_notes_and_the_user_message_together() {
+    let mut app = App::new("m".into(), None, 1000, String::new());
+    app.begin_harness_turn(&HarnessTurn {
+        notes: "[harness] job 1 output:\nhello".into(),
+        user: Some("look at it".into()),
+    });
+    let text = flat(&mut app);
+    assert!(text.contains("⚙ [harness] job 1 output:"), "{text}");
+    assert!(text.contains("› look at it"), "{text}");
+    assert!(!text.contains("› [harness]"), "{text}");
+}

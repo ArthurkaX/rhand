@@ -2,7 +2,7 @@
 
 A coding agent in Rust built on the [Freehand](https://github.com/microsoft/FreeHand) approach: one `bash` tool, a short prompt, a meter after every turn, and the model manages its own context. A few ideas come from [a0lite](https://github.com/agent0ai/a0lite).
 
-Status: MVP steps 1–3, headless. The plan is in [PLAN.md](PLAN.md).
+Status: MVP steps 1–3, headless plus a line-based REPL. The plan is in [PLAN.md](PLAN.md).
 
 ## Build and run
 
@@ -14,6 +14,22 @@ rh "add a --dry-run flag to the convert command"
 The model's text, the commands, short output previews and the meter go to stderr; the final answer goes to stdout. Full command output and detached job logs are kept in `${XDG_STATE_HOME:-~/.local/state}/rhand/sessions/<timestamp>/`.
 
 Options: `-c, --config <path>`, `-p, --provider anthropic|openai`, `-m, --model <id>`.
+
+## Interactive mode
+
+`rh` without a task reads tasks line by line from stdin and keeps one history across them:
+
+```
+$ rh
+rh> fix the failing test
+...the turn runs, the answer goes to stdout...
+rh> now run the whole suite
+rh> /exit
+```
+
+`/exit` or Ctrl-D (EOF) leaves the REPL. Ctrl-C during a turn cancels that turn (the running bash command is killed), reports it to the model as an interrupted tool result, and keeps the session alive.
+
+When stdout is a terminal, the REPL reports its state to Herdr with `ESC ] 7501;state=<idle|working|done|error>:app=rhand BEL`: `idle` at start and while waiting for input, `working` during a turn, `done` after a successful turn, `error` after a failed one. `rh "task"` stays headless and sends no reports.
 
 ## Configuration
 

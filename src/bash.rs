@@ -39,16 +39,20 @@ pub struct RunOutcome {
     pub full_chars: usize,
     pub exit_code: Option<i32>,
     pub timed_out: bool,
+    /// Killed because `cancelled()` said so (Ctrl-C) rather than by the timeout.
+    pub cancelled: bool,
     pub elapsed: Duration,
 }
 
 /// Runs `command` in a fresh PTY-backed `bash -c` and waits for it.
-/// On timeout the whole process group is killed with SIGKILL.
+/// On timeout, or when `cancelled()` returns true, the whole process group is
+/// killed with SIGKILL.
 pub fn run_in_pty(
     command: &str,
     cwd: &Path,
     timeout: Duration,
     output_limit: usize,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<RunOutcome> {
     let pty = openpty(Some(&WINSIZE), None::<&nix::sys::termios::Termios>).context("openpty")?;
     let master = pty.master;
@@ -83,6 +87,8 @@ pub fn run_in_pty(
     let mut buf = [0u8; 16 * 1024];
     let mut status: Option<ExitStatus> = None;
     let mut timed_out = false;
+    let mut was_cancelled = false;
+    let mut killed = false;
     let mut drain_until: Option<Instant> = None;
     let mut eof = false;
 
@@ -94,10 +100,18 @@ pub fn run_in_pty(
             drain_until.get_or_insert_with(|| Instant::now() + Duration::from_millis(250));
         }
         let now = Instant::now();
-        if status.is_none() && !timed_out && now >= deadline {
-            kill_group(pid);
-            timed_out = true;
-            drain_until = Some(now + Duration::from_millis(400));
+        if status.is_none() && !killed {
+            if cancelled() {
+                kill_group(pid);
+                killed = true;
+                was_cancelled = true;
+                drain_until = Some(now + Duration::from_millis(400));
+            } else if now >= deadline {
+                kill_group(pid);
+                killed = true;
+                timed_out = true;
+                drain_until = Some(now + Duration::from_millis(400));
+            }
         }
         if let Some(until) = drain_until
             && now >= until
@@ -153,7 +167,7 @@ pub fn run_in_pty(
     let full_chars = text.chars().count();
     let (output, _cut) = truncate_middle(&text, output_limit);
 
-    Ok(RunOutcome { output, full: text, full_chars, exit_code, timed_out, elapsed })
+    Ok(RunOutcome { output, full: text, full_chars, exit_code, timed_out, cancelled: was_cancelled, elapsed })
 }
 
 /// Kills the child's process group (and the child itself as a fallback).
@@ -231,13 +245,17 @@ pub fn ensure_cwd(cwd: &Path) -> Result<()> {
 mod tests {
     use super::*;
 
+    fn never() -> bool {
+        false
+    }
+
     fn dir() -> &'static Path {
         Path::new("/tmp")
     }
 
     #[test]
     fn runs_command_and_reports_exit() {
-        let out = run_in_pty("echo hello; exit 3", dir(), Duration::from_secs(10), 20_000).unwrap();
+        let out = run_in_pty("echo hello; exit 3", dir(), Duration::from_secs(10), 20_000, &never).unwrap();
         assert_eq!(out.exit_code, Some(3));
         assert!(!out.timed_out);
         assert!(out.output.contains("hello"), "{}", out.output);
@@ -246,8 +264,8 @@ mod tests {
 
     #[test]
     fn shell_state_does_not_leak_between_calls() {
-        let _ = run_in_pty("X=1; cd /tmp", dir(), Duration::from_secs(5), 1000).unwrap();
-        let out = run_in_pty("echo \"X=${X-unset}\"; pwd", dir(), Duration::from_secs(5), 1000).unwrap();
+        let _ = run_in_pty("X=1; cd /tmp", dir(), Duration::from_secs(5), 1000, &never).unwrap();
+        let out = run_in_pty("echo \"X=${X-unset}\"; pwd", dir(), Duration::from_secs(5), 1000, &never).unwrap();
         assert!(out.output.contains("X=unset"));
         assert!(out.output.contains("/tmp"));
     }
@@ -255,15 +273,34 @@ mod tests {
     #[test]
     fn timeout_kills_sleep() {
         let start = Instant::now();
-        let out = run_in_pty("echo before; sleep 30", dir(), Duration::from_millis(400), 10_000).unwrap();
+        let out = run_in_pty("echo before; sleep 30", dir(), Duration::from_millis(400), 10_000, &never).unwrap();
         assert!(out.timed_out);
         assert!(start.elapsed() < Duration::from_secs(5));
         assert!(out.output.contains("before"));
     }
 
     #[test]
+    fn cancellation_kills_the_command() {
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let setter = flag.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            setter.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        let start = Instant::now();
+        let out = run_in_pty("echo before; sleep 30", dir(), Duration::from_secs(60), 10_000, &|| {
+            flag.load(std::sync::atomic::Ordering::SeqCst)
+        })
+        .unwrap();
+        assert!(out.cancelled);
+        assert!(!out.timed_out);
+        assert!(start.elapsed() < Duration::from_secs(5));
+        assert!(out.output.contains("before"));
+    }
+
+    #[test]
     fn strips_ansi_from_pty_output() {
-        let out = run_in_pty("printf '\\033[31mred\\033[0m\\r\\n'", dir(), Duration::from_secs(5), 1000).unwrap();
+        let out = run_in_pty("printf '\\033[31mred\\033[0m\\r\\n'", dir(), Duration::from_secs(5), 1000, &never).unwrap();
         assert_eq!(out.output, "red\n");
     }
 
@@ -288,7 +325,7 @@ mod tests {
 
     #[test]
     fn truncates_long_output() {
-        let out = run_in_pty("seq 1 20000", dir(), Duration::from_secs(10), 200).unwrap();
+        let out = run_in_pty("seq 1 20000", dir(), Duration::from_secs(10), 200, &never).unwrap();
         assert!(out.full_chars > 200);
         assert!(out.output.contains("chars cut"));
         assert!(out.output.starts_with("1\n2\n"));

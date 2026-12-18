@@ -8,6 +8,7 @@ mod history;
 mod meter;
 mod openai;
 mod provider;
+mod repl;
 mod providers;
 mod session;
 mod sse;
@@ -15,6 +16,7 @@ mod text;
 
 use anyhow::{Context, Result, bail};
 use lexopt::prelude::*;
+use std::io::IsTerminal;
 use std::path::PathBuf;
 
 struct Args {
@@ -62,9 +64,6 @@ impl Args {
                 other => bail!("unexpected argument: {other:?}\n\n{}", usage()),
             }
         }
-        if args.task.is_empty() {
-            bail!("no task given\n\n{}", usage());
-        }
         Ok(args)
     }
 }
@@ -104,13 +103,21 @@ async fn real_main() -> Result<()> {
 
     let mut agent = agent::Agent::new(cfg, client, session, cwd)?;
     let task = args.task.join(" ");
+    if task.is_empty() {
+        // No task: a line-based REPL that keeps one history across tasks.
+        return repl::run(agent, std::io::stdout().is_terminal()).await;
+    }
     let result = agent.run(task).await;
     agent.report_jobs();
-    let answer = result?;
+    print_answer(&result?);
+    Ok(())
+}
+
+/// Prints the final answer to stdout, keeping streamed-log line formatting intact.
+pub fn print_answer(answer: &str) {
     if answer.ends_with('\n') {
         print!("{answer}");
     } else {
         println!("{answer}");
     }
-    Ok(())
 }

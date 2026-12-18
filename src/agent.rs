@@ -4,6 +4,8 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use serde_json::Value;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::bash::{self, Detached, RunOutcome};
@@ -54,6 +56,8 @@ pub struct Agent {
     measured_at: usize,
     total: Usage,
     started: Instant,
+    /// Set to stop the command of the current turn (Ctrl-C).
+    cancel: Arc<AtomicBool>,
 }
 
 impl Agent {
@@ -82,6 +86,7 @@ impl Agent {
             measured_at: 0,
             total: Usage::default(),
             started: Instant::now(),
+            cancel: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -279,8 +284,12 @@ impl Agent {
         let cwd = self.cwd.clone();
         let limit = self.cfg.output_limit;
         let full_path = self.session.output_path(n);
+        // A fresh flag per command: an interrupted turn can only stop its own command.
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.cancel = cancel.clone();
         let outcome: RunOutcome = match tokio::task::spawn_blocking(move || {
-            bash::run_in_pty(&command, &cwd, Duration::from_secs(timeout), limit)
+            let cancelled = || cancel.load(Ordering::SeqCst);
+            bash::run_in_pty(&command, &cwd, Duration::from_secs(timeout), limit, &cancelled)
         })
         .await
         {
@@ -321,6 +330,9 @@ impl Agent {
         }
         if outcome.timed_out {
             content.push_str(&format!("\n[killed by timeout after {timeout}s]"));
+        }
+        if outcome.cancelled {
+            content.push_str("\n[killed by the user]");
         }
 
         preview(&head, &outcome.output);
@@ -477,6 +489,41 @@ impl Agent {
             }
         }
     }
+
+    /// After a cancelled turn, answers every dangling `tool_use` of the last
+    /// assistant message so the next request stays valid for both APIs.
+    pub fn interrupt_turn(&mut self) {
+        // The cancelled future dropped its join handle, but the blocking bash loop
+        // is still polling: this flag makes it kill the process group and return.
+        self.cancel.store(true, Ordering::SeqCst);
+        let Some(last) = self.history.last() else {
+            return;
+        };
+        if last.role != Role::Assistant {
+            return;
+        }
+        let ids: Vec<String> = last
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                Block::ToolUse { id, .. } => Some(id.clone()),
+                _ => None,
+            })
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        let blocks = ids
+            .into_iter()
+            .map(|id| Block::ToolResult {
+                id,
+                n: self.calls,
+                content: "interrupted by the user (Ctrl-C); the output was discarded".into(),
+                is_error: true,
+            })
+            .collect();
+        self.history.push(Msg { role: Role::User, blocks });
+    }
 }
 
 fn is_thinking_error(e: &anyhow::Error) -> bool {
@@ -531,6 +578,7 @@ mod tests {
             measured_at: 0,
             total: Usage::default(),
             started: Instant::now(),
+            cancel: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -601,6 +649,50 @@ mod tests {
         );
         a.history.push(Msg { role: Role::User, blocks: vec![result(1, "one")] });
         a
+    }
+
+    #[test]
+    fn interrupt_closes_dangling_tool_use() {
+        let mut a = agent();
+        a.history.push(Msg {
+            role: Role::Assistant,
+            blocks: vec![
+                Block::Text("running".into()),
+                Block::ToolUse {
+                    id: "tu_1".into(),
+                    name: "bash".into(),
+                    input: serde_json::json!({"command": "sleep 100"}),
+                },
+            ],
+        });
+        a.interrupt_turn();
+        let last = a.history.last().unwrap();
+        assert_eq!(last.role, Role::User);
+        match &last.blocks[..] {
+            [Block::ToolResult { id, content, is_error, .. }] => {
+                assert_eq!(id, "tu_1");
+                assert!(content.contains("interrupted"), "{content}");
+                assert!(is_error);
+            }
+            other => panic!("unexpected blocks: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn interrupt_leaves_history_alone_without_tool_use() {
+        let mut a = agent();
+        a.history.push(Msg { role: Role::Assistant, blocks: vec![Block::Text("hi".into())] });
+        a.interrupt_turn();
+        assert_eq!(a.history.len(), 1);
+
+        let mut empty = agent();
+        empty.interrupt_turn();
+        assert!(empty.history.is_empty());
+
+        let mut results = agent();
+        results.history.push(Msg { role: Role::User, blocks: vec![result(1, "one")] });
+        results.interrupt_turn();
+        assert_eq!(results.history.len(), 1);
     }
 
     #[test]

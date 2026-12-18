@@ -11,7 +11,7 @@ cargo build --release
 rh "add a --dry-run flag to the convert command"
 ```
 
-The model's text, the commands, short output previews and the meter go to stderr; the final answer goes to stdout. Full command output and detached job logs are kept in `${XDG_STATE_HOME:-~/.local/state}/rhand/sessions/<timestamp>/`.
+The model's text, the commands, short output previews and the meter go to stderr; the final answer goes to stdout. Full command output and background job logs are kept in `${XDG_STATE_HOME:-~/.local/state}/rhand/sessions/<timestamp>/`.
 
 Options: `--config <path>`, `-p, --provider anthropic|openai`, `-m, --model <id>`, `-c, --continue` (resume the latest session in this folder), `-r, --resume [id]` (resume a session; without an id a picker opens).
 
@@ -144,4 +144,4 @@ x-custom-session-2 = "ses_example_12345"
 
 ## The tool
 
-`bash` with `command`, `description` (shown to the person instead of the command) and `timeout_s` (default `default_timeout`). Every call is a fresh `bash -lc` in a PTY, so shell state does not persist; a job that must keep running is started with `nohup … &` and its log read later. The result ends with `[exit N, X.Xs]`, and after each turn a `[harness]` line gives the turn, context size, tokens, cost and time. The model manages its context by editing `transcript.json` itself; autocompaction is the fallback.
+`bash` with `command`, `description` (shown to the person instead of the command), `timeout_s` (default `default_timeout`), `check_s` (default 60) and `job`. Every call is a fresh `bash -lc` in a PTY, so shell state does not persist; a command still running after `check_s` keeps running in the background (output in `jobs/jobN.log`) and is waited on with `job=N`. The result ends with `[exit N, X.Xs]`, and after each turn a `[harness]` line gives the turn, context size, tokens, cost and time. The model manages its context by editing `transcript.json` itself; autocompaction is the fallback.

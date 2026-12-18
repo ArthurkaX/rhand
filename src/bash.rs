@@ -215,10 +215,76 @@ struct SharedJob {
     cv: Condvar,
 }
 
+/// In-memory output window limits. Above `KEEP_MAX`, with a job log active,
+/// the oldest bytes are dropped down to about `KEEP_MIN`.
+const KEEP_MAX: usize = 8 * 1024 * 1024;
+const KEEP_MIN: usize = 4 * 1024 * 1024;
+
 struct PtyState {
     output: Vec<u8>,
+    /// Absolute offset of `output[0]` in the job's cumulative raw output.
+    base: usize,
     finished: Option<FinishInfo>,
     log_file: Option<std::fs::File>,
+    keep_max: usize,
+    keep_min: usize,
+}
+
+impl PtyState {
+    fn new() -> Self {
+        Self {
+            output: Vec::new(),
+            base: 0,
+            finished: None,
+            log_file: None,
+            keep_max: KEEP_MAX,
+            keep_min: KEEP_MIN,
+        }
+    }
+
+    /// Shortens the in-memory window once it exceeds `keep_max`, provided the
+    /// whole output is being kept in the job log.
+    fn trim(&mut self) {
+        if self.log_file.is_none() || self.output.len() <= self.keep_max {
+            return;
+        }
+        let target = self.output.len().saturating_sub(self.keep_min);
+        let cut = match self.output[target..].iter().position(|&b| b == b'\n') {
+            Some(pos) => target + pos + 1,
+            None => {
+                let mut cut = target;
+                while cut < self.output.len() && (self.output[cut] & 0b1100_0000) == 0b1000_0000 {
+                    cut += 1;
+                }
+                cut
+            }
+        };
+        if cut == 0 {
+            return;
+        }
+        self.base += cut;
+        self.output = self.output[cut..].to_vec();
+    }
+
+    fn end_offset(&self) -> usize {
+        self.base + self.output.len()
+    }
+
+    /// Stripped output since absolute offset `from`; when that part has been
+    /// dropped from memory, starts at `base` with a marker.
+    fn output_since(&self, from: usize) -> (String, usize) {
+        let end = self.end_offset();
+        let raw = if from < self.base {
+            let omitted = self.base - from;
+            let mut raw = format!("[… {omitted} bytes only in the job log]\n").into_bytes();
+            raw.extend_from_slice(&self.output);
+            raw
+        } else {
+            let rel = (from - self.base).min(self.output.len());
+            self.output[rel..].to_vec()
+        };
+        (strip_ansi(&String::from_utf8_lossy(&raw)), end)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -273,11 +339,7 @@ impl PtyRun {
         let pid = child.id();
         let started = Instant::now();
         let inner = Arc::new(SharedJob {
-            state: Mutex::new(PtyState {
-                output: Vec::new(),
-                finished: None,
-                log_file: None,
-            }),
+            state: Mutex::new(PtyState::new()),
             cv: Condvar::new(),
         });
         let thread_inner = Arc::clone(&inner);
@@ -304,6 +366,7 @@ impl PtyRun {
             .with_context(|| format!("writing {}", path.display()))?;
         file.flush().ok();
         state.log_file = Some(file);
+        state.trim();
         Ok(())
     }
 
@@ -342,7 +405,7 @@ impl PtyRun {
         loop {
             let now = Instant::now();
             let state = self.lock();
-            let len = state.output.len();
+            let len = state.end_offset();
             if len != last_len {
                 last_len = len;
                 if on_output_allowed(&last_live) {
@@ -354,11 +417,10 @@ impl PtyRun {
                 }
             }
             if let Some(finished) = state.finished {
-                let end = state.output.len();
-                let raw = state.output[from.min(end)..end].to_vec();
+                let (output, end) = state.output_since(from);
                 drop(state);
                 return WaitOutcome {
-                    output: strip_ansi(&String::from_utf8_lossy(&raw)),
+                    output,
                     end_offset: end,
                     exit_code: finished.exit_code,
                     cancelled: saw_cancel,
@@ -372,12 +434,11 @@ impl PtyRun {
                     kill_group(self.pid);
                     cancel_deadline = Some(now + Duration::from_millis(400));
                 } else {
-                    let end = state.output.len();
-                    let raw = state.output[from.min(end)..end].to_vec();
+                    let (output, end) = state.output_since(from);
                     let elapsed = self.started.elapsed();
                     drop(state);
                     return WaitOutcome {
-                        output: strip_ansi(&String::from_utf8_lossy(&raw)),
+                        output,
                         end_offset: end,
                         exit_code: None,
                         cancelled: true,
@@ -390,12 +451,11 @@ impl PtyRun {
                 && let Some(deadline) = cancel_deadline
                 && now >= deadline
             {
-                let end = state.output.len();
-                let raw = state.output[from.min(end)..end].to_vec();
+                let (output, end) = state.output_since(from);
                 let elapsed = self.started.elapsed();
                 drop(state);
                 return WaitOutcome {
-                    output: strip_ansi(&String::from_utf8_lossy(&raw)),
+                    output,
                     end_offset: end,
                     exit_code: None,
                     cancelled: true,
@@ -404,12 +464,11 @@ impl PtyRun {
                 };
             }
             if now >= until {
-                let end = state.output.len();
-                let raw = state.output[from.min(end)..end].to_vec();
+                let (output, end) = state.output_since(from);
                 let elapsed = self.started.elapsed();
                 drop(state);
                 return WaitOutcome {
-                    output: strip_ansi(&String::from_utf8_lossy(&raw)),
+                    output,
                     end_offset: end,
                     exit_code: None,
                     cancelled: saw_cancel,
@@ -513,6 +572,7 @@ fn reader_loop(
                         let _ = file.write_all(&buf[..n]);
                         let _ = file.flush();
                     }
+                    state.trim();
                     drop(state);
                     inner.cv.notify_all();
                 }
@@ -783,6 +843,140 @@ mod tests {
             &quiet,
         );
         assert!(!after.running, "killed job must finish");
+    }
+
+    fn set_limits(pty: &PtyRun, keep_max: usize, keep_min: usize) {
+        let mut state = pty.lock();
+        state.keep_max = keep_max;
+        state.keep_min = keep_min;
+    }
+
+    #[test]
+    fn bounded_window_keeps_full_log_and_absolute_offsets() {
+        let log = PathBuf::from("/tmp/rhand-window-test.log");
+        let flag = PathBuf::from("/tmp/rhand-window-test.go");
+        let _ = std::fs::remove_file(&log);
+        let _ = std::fs::remove_file(&flag);
+        let cmd = format!(
+            "sleep 0.1; for i in $(seq 1 4000); do echo line-$i; done; echo BIG-DONE; \
+             while [ ! -e {flag} ]; do sleep 0.02; done; echo trailing; echo TAIL-DONE",
+            flag = flag.display()
+        );
+        let pty = PtyRun::start(&cmd, dir()).unwrap();
+        set_limits(&pty, 4096, 2048);
+        pty.enable_log(&log).unwrap();
+
+        let mut from = 0;
+        let mut seen = String::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !seen.contains("BIG-DONE") {
+            assert!(Instant::now() < deadline, "timed out: {seen}");
+            let out = pty.wait(
+                from,
+                Instant::now() + Duration::from_millis(100),
+                &never,
+                true,
+                &quiet,
+            );
+            assert!(out.running);
+            from = out.end_offset;
+            seen.push_str(&out.output);
+        }
+        let big_end = from;
+        let mem = pty.lock().output.len();
+        assert!(mem <= 4096, "window must stay bounded: {mem}");
+        assert!(big_end > 4096, "end offset must be absolute: {big_end}");
+
+        std::fs::write(&flag, b"go").unwrap();
+        let mut rest = String::new();
+        loop {
+            let out = pty.wait(
+                from,
+                Instant::now() + Duration::from_secs(10),
+                &never,
+                true,
+                &quiet,
+            );
+            from = out.end_offset;
+            rest.push_str(&out.output);
+            if !out.running {
+                break;
+            }
+        }
+        let _ = std::fs::remove_file(&flag);
+        assert!(rest.contains("trailing"), "{rest}");
+        assert!(rest.contains("TAIL-DONE"), "{rest}");
+        assert!(!rest.contains("line-1\n"), "{rest}");
+
+        let log_text = std::fs::read_to_string(&log).unwrap();
+        assert!(log_text.contains("line-1\r\n"), "{log_text:.80}");
+        assert!(log_text.contains("BIG-DONE"));
+        assert!(log_text.contains("TAIL-DONE"));
+        assert_eq!(from, log_text.len());
+        let _ = std::fs::remove_file(&log);
+    }
+
+    #[test]
+    fn without_log_output_is_not_trimmed() {
+        let pty = PtyRun::start(
+            "sleep 0.1; for i in $(seq 1 3000); do echo line-$i; done",
+            dir(),
+        )
+        .unwrap();
+        set_limits(&pty, 4096, 2048);
+        let out = pty.wait(
+            0,
+            Instant::now() + Duration::from_secs(10),
+            &never,
+            true,
+            &quiet,
+        );
+        assert!(!out.running);
+        assert!(
+            out.output.starts_with("line-1\n"),
+            "{:?}",
+            &out.output[..out.output.len().min(80)]
+        );
+        assert!(out.output.contains("line-3000"));
+        let state = pty.lock();
+        assert_eq!(state.base, 0);
+        assert!(state.output.len() > 4096);
+    }
+
+    #[test]
+    fn wait_with_stale_offset_reports_missing_bytes() {
+        let log = PathBuf::from("/tmp/rhand-window-stale-test.log");
+        let _ = std::fs::remove_file(&log);
+        let pty = PtyRun::start(
+            "sleep 0.1; for i in $(seq 1 3000); do echo line-$i; done; echo END",
+            dir(),
+        )
+        .unwrap();
+        set_limits(&pty, 4096, 2048);
+        pty.enable_log(&log).unwrap();
+        let out = pty.wait(
+            0,
+            Instant::now() + Duration::from_secs(10),
+            &never,
+            true,
+            &quiet,
+        );
+        assert!(!out.running);
+        let base = pty.lock().base;
+        assert!(base > 0);
+        let prefix = format!("[… {base} bytes only in the job log]\n");
+        assert!(
+            out.output.starts_with(&prefix),
+            "{:?}",
+            &out.output[..out.output.len().min(120)]
+        );
+        assert!(out.output.contains("END"));
+        assert!(!out.output.contains("line-1\n"));
+        assert_eq!(
+            out.end_offset,
+            std::fs::metadata(&log).unwrap().len() as usize
+        );
+        let _ = std::fs::remove_file(&log);
     }
 
     #[test]

@@ -877,6 +877,14 @@ impl Agent {
                 );
             }
 
+            if let Some(tracker) = &tracker {
+                let now = Instant::now();
+                self.emit(Event::Watch {
+                    n,
+                    quiet: tracker.quiet(now),
+                    armed: tracker.armed(now),
+                });
+            }
             let wake = tracker.as_ref().and_then(|tracker| tracker.check(now));
             if let Some(reason) = wake {
                 let job_id = match self.ensure_job(&pty, &mut job) {
@@ -1123,6 +1131,14 @@ impl Agent {
                 );
             }
 
+            if let Some(tracker) = &tracker {
+                let now = Instant::now();
+                self.emit(Event::Watch {
+                    n,
+                    quiet: tracker.quiet(now),
+                    armed: tracker.armed(now),
+                });
+            }
             let wake = tracker.as_ref().and_then(|tracker| tracker.check(now));
             if let Some(reason) = wake {
                 self.jobs[index].offset = end;

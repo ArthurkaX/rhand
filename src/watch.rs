@@ -11,7 +11,6 @@ pub enum WatchKind {
 }
 
 impl WatchKind {
-    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             WatchKind::Input => "input",
@@ -248,12 +247,10 @@ impl Watch {
         None
     }
 
-    #[allow(dead_code)]
     pub fn quiet(&self, now: Instant) -> Duration {
         now.saturating_duration_since(self.last_output)
     }
 
-    #[allow(dead_code)]
     pub fn armed(&self, now: Instant) -> Option<(WatchKind, Duration)> {
         self.armed
             .as_ref()

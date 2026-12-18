@@ -846,8 +846,9 @@ fn tool_start_clears_the_live_tail() {
 }
 
 #[test]
-fn the_running_line_shows_the_last_watch_wait_reason() {
+fn the_running_line_shows_quiet_and_suspicious_watch_state() {
     let mut app = App::new("m".into(), None, 1000, String::new());
+    app.set_watch(true, 10, 300);
     app.begin_turn("go");
     app.on_event(Event::ToolStart {
         n: 1,
@@ -855,10 +856,15 @@ fn the_running_line_shows_the_last_watch_wait_reason() {
         description: Some("wait".into()),
         detach: false,
     });
+    app.turn_start = Some(Instant::now() - Duration::from_secs(192));
+    app.phase = Phase::Running {
+        command: "sleep 60".into(),
+        started: Instant::now() - Duration::from_secs(192),
+    };
     app.on_event(Event::Watch {
         n: 1,
-        wake: false,
-        reason: "still copying files".into(),
+        quiet: Duration::from_secs(80),
+        armed: Some((WatchKind::Failure, Duration::from_secs(3))),
     });
     let lines: Vec<String> = app
         .activity(100)
@@ -871,18 +877,38 @@ fn the_running_line_shows_the_last_watch_wait_reason() {
         })
         .collect();
     assert!(lines[0].contains("Running"), "{}", lines[0]);
+    assert!(lines[0].contains("3m 12s"), "{}", lines[0]);
+    assert!(lines[0].contains(" · quiet 1m 20s / 5m"), "{}", lines[0]);
     assert!(
-        lines[0].contains(" · watch: still copying files · esc to interrupt"),
+        lines[0].contains(" · suspicious: failure, 7s"),
         "{}",
         lines[0]
     );
+    assert!(lines[0].contains(" · esc to interrupt"), "{}", lines[0]);
+    assert!(!lines[0].contains("check in"), "{}", lines[0]);
     let feed = flat(&mut app);
-    assert!(!feed.contains("still copying files"), "{feed}");
+    assert!(!feed.contains("suspicious"), "{feed}");
+}
 
+#[test]
+fn new_output_clears_the_suspicious_timer_and_quiet_counter() {
+    let mut app = App::new("m".into(), None, 1000, String::new());
+    app.set_watch(true, 10, 300);
+    app.begin_turn("go");
+    app.on_event(Event::ToolStart {
+        n: 1,
+        command: "sleep 60".into(),
+        description: Some("wait".into()),
+        detach: false,
+    });
     app.on_event(Event::Watch {
         n: 1,
-        wake: true,
-        reason: "needs attention".into(),
+        quiet: Duration::from_secs(10),
+        armed: Some((WatchKind::Input, Duration::from_secs(1))),
+    });
+    app.on_event(Event::ToolOutput {
+        n: 1,
+        output: "continued".into(),
     });
     let lines: Vec<String> = app
         .activity(100)
@@ -894,7 +920,8 @@ fn the_running_line_shows_the_last_watch_wait_reason() {
                 .collect::<String>()
         })
         .collect();
-    assert!(!lines[0].contains("watch:"), "{}", lines[0]);
+    assert!(!lines[0].contains("suspicious"), "{}", lines[0]);
+    assert!(lines[0].contains(" · quiet 0s / 5m"), "{}", lines[0]);
 }
 
 #[test]

@@ -7,6 +7,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 use crate::llm::provider::Usage;
 use crate::meter;
+use crate::watch::WatchKind;
 
 /// What the footer shows after a reply.
 #[derive(Clone, Copy, Debug)]
@@ -83,12 +84,12 @@ pub enum Event {
         n: u32,
         output: String,
     },
-    /// A thin watch request decided whether to keep waiting or wake the model.
-    #[allow(dead_code)]
+    /// Watchdog state for the Running line: quiet time and an armed suspicious line.
     Watch {
         n: u32,
-        wake: bool,
-        reason: String,
+        quiet: Duration,
+        /// The armed match and how long ago it matched.
+        armed: Option<(WatchKind, Duration)>,
     },
     ToolDone(ToolResult),
     /// Waiting before a provider retry (`seconds` left, the reason in `text`).

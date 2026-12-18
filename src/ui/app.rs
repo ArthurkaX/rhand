@@ -33,6 +33,7 @@ use crate::ui::markdown;
 use crate::ui::overlay::{Outcome, Overlay, Request};
 use crate::ui::repl::{State, Status};
 use crate::ui::theme;
+use crate::watch::WatchKind;
 
 mod nav;
 mod text;
@@ -130,11 +131,27 @@ impl Search {
     }
 }
 
+fn watch_limit(seconds: u64) -> String {
+    if seconds >= 60 && seconds.is_multiple_of(60) {
+        let minutes = seconds / 60;
+        if minutes >= 60 && minutes.is_multiple_of(60) {
+            format!("{}h", minutes / 60)
+        } else {
+            format!("{minutes}m")
+        }
+    } else {
+        duration(Duration::from_secs(seconds))
+    }
+}
+
 pub struct App {
     model: String,
     effort: Option<String>,
     autocompact: Option<u64>,
     check_interval: u64,
+    watch: bool,
+    react: u64,
+    stall: u64,
     provider: String,
     window: u64,
     context: u64,
@@ -157,8 +174,10 @@ pub struct App {
     /// The tail of the running command's output.
     live_tail: String,
     live_for: u32,
-    /// The last WAIT verdict from the watch request for the running command.
-    watch_reason: String,
+    /// When the running command last produced output, for the quiet timer.
+    last_output: Instant,
+    /// A suspicious line waiting for the reaction timer, and when it matched.
+    watch_armed: Option<(WatchKind, Instant)>,
     /// When the last turn event arrived, for "Waiting for …".
     last_event: Instant,
     /// Host of the provider, named when it is slow to answer.
@@ -209,6 +228,9 @@ impl App {
             effort,
             autocompact: None,
             check_interval: 60,
+            watch: false,
+            react: 10,
+            stall: 300,
             provider: String::new(),
             window,
             context: 0,
@@ -228,7 +250,8 @@ impl App {
             streamed: 0,
             live_tail: String::new(),
             live_for: 0,
-            watch_reason: String::new(),
+            last_output: Instant::now(),
+            watch_armed: None,
             last_event: Instant::now(),
             host,
             scroll: 0,
@@ -448,6 +471,12 @@ impl App {
 
     pub(super) fn set_check_interval(&mut self, seconds: u64) {
         self.check_interval = seconds;
+    }
+
+    pub(super) fn set_watch(&mut self, watch: bool, react: u64, stall: u64) {
+        self.watch = watch;
+        self.react = react;
+        self.stall = stall;
     }
 
     pub(super) fn session_dir(&self) -> &Path {
@@ -776,7 +805,8 @@ impl App {
             } => {
                 self.live_tail.clear();
                 self.live_for = n;
-                self.watch_reason.clear();
+                self.last_output = Instant::now();
+                self.watch_armed = None;
                 self.phase = Phase::Running {
                     command: command.clone(),
                     started: Instant::now(),
@@ -790,6 +820,8 @@ impl App {
                 if matches!(self.phase, Phase::Running { .. }) {
                     self.live_for = n;
                     self.live_tail = output;
+                    self.last_output = Instant::now();
+                    self.watch_armed = None;
                 }
             }
             Event::Retry { seconds, text } => {
@@ -798,17 +830,16 @@ impl App {
                     text,
                 };
             }
-            Event::Watch { n, wake, reason } => {
+            Event::Watch { n, quiet, armed } => {
                 if n == self.live_for {
-                    if wake {
-                        self.watch_reason.clear();
-                    } else {
-                        self.watch_reason = reason;
-                    }
+                    let now = Instant::now();
+                    self.last_output = now.checked_sub(quiet).unwrap_or(now);
+                    self.watch_armed = armed
+                        .map(|(kind, elapsed)| (kind, now.checked_sub(elapsed).unwrap_or(now)));
                 }
             }
             Event::ToolDone(result) => {
-                self.watch_reason.clear();
+                self.watch_armed = None;
                 if !self.feed.finish_tool(result.n, result.clone()) {
                     self.show_error(result.head);
                 }
@@ -1982,12 +2013,22 @@ impl App {
         let tokens = self.streamed / 4;
         let mut tail = format!("  {}", duration(elapsed));
         if let Phase::Running { started, .. } = &self.phase {
-            let check_in = self
-                .check_interval
-                .saturating_sub(started.elapsed().as_secs());
-            tail.push_str(&format!(" · check in {check_in}s"));
-            if !self.watch_reason.is_empty() {
-                tail.push_str(&format!(" · watch: {}", self.watch_reason));
+            if self.watch {
+                let quiet = self.last_output.elapsed();
+                tail.push_str(&format!(
+                    " · quiet {} / {}",
+                    duration(quiet),
+                    watch_limit(self.stall)
+                ));
+                if let Some((kind, at)) = self.watch_armed {
+                    let left = self.react.saturating_sub(at.elapsed().as_secs());
+                    tail.push_str(&format!(" · suspicious: {}, {}s", kind.label(), left));
+                }
+            } else {
+                let check_in = self
+                    .check_interval
+                    .saturating_sub(started.elapsed().as_secs());
+                tail.push_str(&format!(" · check in {check_in}s"));
             }
         }
         if tokens > 0 {

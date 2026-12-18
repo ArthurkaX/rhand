@@ -34,7 +34,6 @@ pub fn est_tokens(s: &str) -> u64 {
     (s.len() as u64).div_ceil(4)
 }
 
-#[allow(dead_code)]
 pub fn est_msg_tokens(m: &Msg) -> u64 {
     m.blocks
         .iter()

@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 use crate::config::Config;
 use crate::history::{Block, Msg, Role};
-use crate::provider::{self, Provider, Reply, Usage};
+use crate::provider::{self, Provider, Reply, ToolChoice, Usage};
 use crate::sse::SseParser;
 
 pub struct OpenAi {
@@ -26,9 +26,10 @@ impl Provider for OpenAi {
         &'a self,
         system: &'a str,
         history: &'a [Msg],
+        tools: ToolChoice,
         on_text: &'a mut dyn FnMut(&str),
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Reply>> + 'a>> {
-        Box::pin(self.complete_inner(system, history, on_text))
+        Box::pin(self.complete_inner(system, history, tools, on_text))
     }
 }
 
@@ -37,10 +38,11 @@ impl OpenAi {
         &self,
         system: &str,
         history: &[Msg],
+        tools: ToolChoice,
         on_text: &mut dyn FnMut(&str),
     ) -> Result<Reply> {
         let url = format!("{}/chat/completions", self.cfg.base_url);
-        let body = build_body(&self.cfg, system, history);
+        let body = build_body(&self.cfg, system, history, tools);
         let payload = serde_json::to_vec(&body).context("serializing request")?;
         let mut hdrs = HeaderMap::new();
         let key = HeaderValue::from_str(&format!("Bearer {}", self.cfg.api_key))
@@ -111,10 +113,10 @@ fn messages_json(history: &[Msg]) -> Vec<Value> {
     out
 }
 
-pub fn build_body(cfg: &Config, system: &str, history: &[Msg]) -> Value {
+pub fn build_body(cfg: &Config, system: &str, history: &[Msg], tools: ToolChoice) -> Value {
     let mut messages = vec![json!({"role": "system", "content": system})];
     messages.extend(messages_json(history));
-    json!({
+    let mut body = json!({
         "model": cfg.model,
         "messages": messages,
         "tools": [{
@@ -127,7 +129,27 @@ pub fn build_body(cfg: &Config, system: &str, history: &[Msg]) -> Value {
         }],
         "stream": true,
         "stream_options": {"include_usage": true},
-    })
+    });
+    if tools == ToolChoice::None {
+        body["tool_choice"] = json!("none");
+    }
+    body
+}
+
+/// OpenAI's `prompt_tokens` **includes** `prompt_tokens_details.cached_tokens`,
+/// so the cached part is subtracted to keep the buckets disjoint.
+fn openai_usage(u: &Value) -> Usage {
+    let prompt = u.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0);
+    let cache_read = u
+        .pointer("/prompt_tokens_details/cached_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    Usage {
+        input: prompt.saturating_sub(cache_read),
+        output: u.get("completion_tokens").and_then(Value::as_u64).unwrap_or(0),
+        cache_read,
+        cache_write: 0,
+    }
 }
 
 fn map_finish(reason: &str) -> &'static str {
@@ -201,15 +223,7 @@ fn handle_chunk(
         bail!("OpenAI stream error: {msg}");
     }
     if let Some(u) = v.get("usage").filter(|u| !u.is_null()) {
-        usage.add(Usage {
-            input: u.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0),
-            output: u.get("completion_tokens").and_then(Value::as_u64).unwrap_or(0),
-            cache_read: u
-                .pointer("/prompt_tokens_details/cached_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(0),
-            cache_write: 0,
-        });
+        usage.add(openai_usage(u));
     }
     let Some(choice) = v.get("choices").and_then(|c| c.get(0)) else {
         return Ok(());
@@ -303,7 +317,7 @@ mod tests {
     #[test]
     fn body_uses_function_tools_and_include_usage() {
         let cfg = crate::config::test_config();
-        let body = build_body(&cfg, "sys", &[Msg::user_text("hi")]);
+        let body = build_body(&cfg, "sys", &[Msg::user_text("hi")], ToolChoice::Auto);
         assert_eq!(body["messages"][0]["role"], "system");
         assert_eq!(body["messages"][0]["content"], "sys");
         assert_eq!(body["messages"][1]["content"], "hi");
@@ -354,9 +368,10 @@ mod tests {
         assert_eq!(streamed, "I will run ls.");
         assert_eq!(text, "I will run ls.");
         assert_eq!(finish.as_deref(), Some("tool_calls"));
-        assert_eq!(usage.input, 120);
-        assert_eq!(usage.output, 30);
-        assert_eq!(usage.cache_read, 90);
+        // prompt_tokens (120) includes cached (90): input must stay disjoint.
+        assert_eq!((usage.input, usage.cache_read, usage.output), (30, 90, 30));
+        assert_eq!(usage.prompt(), 120);
+        assert_eq!(usage.context(), 150);
         match &blocks[1] {
             Block::ToolUse { id, name, input } => {
                 assert_eq!(id, "call_7");
@@ -365,6 +380,28 @@ mod tests {
             }
             other => panic!("unexpected block: {other:?}"),
         }
+    }
+
+    #[test]
+    fn normalizes_usage_without_counting_cache_twice() {
+        let u = openai_usage(&json!({
+            "prompt_tokens": 1000,
+            "completion_tokens": 50,
+            "prompt_tokens_details": {"cached_tokens": 900},
+        }));
+        assert_eq!((u.input, u.cache_read, u.output), (100, 900, 50));
+        assert_eq!(u.prompt(), 1000);
+        // Cached tokens are counted once: 100 + 900 + 50, not 1000 + 900 + 50.
+        assert_eq!(u.context(), 1050);
+        let price = crate::config::Price { input: 4.0, output: 20.0, cache_read: 0.2, cache_write: 5.0 };
+        let expected = (100.0 * 4.0 + 900.0 * 0.2 + 50.0 * 20.0) / 1_000_000.0;
+        assert!((u.cost(&price) - expected).abs() < 1e-12);
+    }
+
+    #[test]
+    fn handles_usage_without_cache_details() {
+        let u = openai_usage(&json!({"prompt_tokens": 100, "completion_tokens": 7}));
+        assert_eq!((u.input, u.cache_read, u.output), (100, 0, 7));
     }
 
     #[test]

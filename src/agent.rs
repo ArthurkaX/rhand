@@ -4,13 +4,18 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use serde_json::Value;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::bash::{self, Detached, RunOutcome};
 use crate::config::Config;
-use crate::history::{Block, Msg, Role, est_tokens};
-use crate::provider::{self, Provider, Usage};
+use crate::history::{Block, Msg, Role, est_msg_tokens, est_tokens};
+use crate::meter;
+use crate::provider::{self, Provider, ToolChoice, Usage};
 use crate::session::{self, Session};
+
+const COMPACT_PROMPT: &str = "Summarize the work so far for a fresh context: the task, what has been done, \
+the current state of the machine and files, and the next steps. Be brief and specific; answer with the \
+summary only.";
 
 #[derive(Deserialize)]
 struct BashInput {
@@ -18,6 +23,11 @@ struct BashInput {
     command: String,
     timeout: Option<u64>,
     detach: Option<bool>,
+    /// Call ids whose results should be forgotten.
+    #[serde(default)]
+    forget: Vec<u32>,
+    /// Replaces the first forgotten result (or, alone, becomes this call's result).
+    note: Option<String>,
 }
 
 struct Job {
@@ -33,9 +43,16 @@ pub struct Agent {
     session: Session,
     system: String,
     cwd: PathBuf,
+    task: String,
     history: Vec<Msg>,
     calls: u32,
     jobs: Vec<Job>,
+    /// Context size measured at the last reply.
+    last_context: u64,
+    /// `history.len()` at the moment of that measurement.
+    measured_at: usize,
+    total: Usage,
+    started: Instant,
 }
 
 impl Agent {
@@ -56,34 +73,48 @@ impl Agent {
             session,
             system,
             cwd,
+            task: String::new(),
             history: Vec::new(),
             calls: 0,
             jobs: Vec::new(),
+            last_context: 0,
+            measured_at: 0,
+            total: Usage::default(),
+            started: Instant::now(),
         })
     }
 
     pub async fn run(&mut self, task: String) -> Result<String> {
+        self.task = task.clone();
         self.history.push(Msg::user_text(task));
-        let mut total = Usage::default();
 
         for turn in 1..=self.cfg.max_turns {
+            self.maybe_compact().await?;
+
             let mut printed = false;
             let mut on_text = |t: &str| {
                 printed = true;
                 eprint!("{t}");
             };
-            let reply = self
-                .provider
-                .complete(&self.system, &self.history, &mut on_text)
-                .await?;
+            let mut retried_thinking = false;
+            let reply = loop {
+                match self
+                    .provider
+                    .complete(&self.system, &self.history, ToolChoice::Auto, &mut on_text)
+                    .await
+                {
+                    Ok(r) => break r,
+                    Err(e) if !retried_thinking && is_thinking_error(&e) => {
+                        eprintln!("[rh] thinking signature rejected: dropping all thinking blocks and retrying");
+                        self.drop_thinking();
+                        retried_thinking = true;
+                    }
+                    Err(e) => return Err(e),
+                }
+            };
             if printed {
                 eprintln!();
             }
-            total.add(reply.usage);
-            eprintln!(
-                "[rh] turn {turn}: in {} (cached {}) cache_write {} out {}",
-                reply.usage.input, reply.usage.cache_read, reply.usage.cache_write, reply.usage.output
-            );
 
             if reply.stop_reason.as_deref() == Some("refusal") {
                 let text = reply.text();
@@ -92,6 +123,7 @@ impl Agent {
                     if text.is_empty() { String::new() } else { format!(": {text}") }
                 );
             }
+            self.total.plus(reply.usage);
             let truncated = reply.stop_reason.as_deref() == Some("max_tokens");
             let tool_uses: Vec<(String, Value)> = reply
                 .blocks
@@ -103,6 +135,17 @@ impl Agent {
                 .collect();
 
             self.history.push(Msg { role: Role::Assistant, blocks: reply.blocks.clone() });
+            self.last_context = reply.usage.context();
+            self.measured_at = self.history.len();
+
+            let meter_line = meter::line(
+                self.last_context,
+                self.cfg.context_window,
+                reply.usage,
+                self.cfg.price.as_ref().map(|p| self.total.cost(p)),
+                self.started.elapsed(),
+                turn,
+            );
 
             if tool_uses.is_empty() {
                 if truncated {
@@ -111,6 +154,7 @@ impl Agent {
                     ));
                     continue;
                 }
+                eprintln!("{meter_line}");
                 let text = reply.text();
                 if text.trim().is_empty() {
                     bail!("model returned an empty reply without calling bash");
@@ -128,7 +172,10 @@ impl Agent {
                         .into(),
                 ));
             }
+            // Append-only: the meter is added to the same message, never rewritten.
+            results.push(Block::Text(meter_line.clone()));
             self.history.push(Msg { role: Role::User, blocks: results });
+            eprintln!("{meter_line}");
         }
 
         bail!("no final answer after {} turns", self.cfg.max_turns)
@@ -146,7 +193,10 @@ impl Agent {
                 };
             }
         };
-        if parsed.command.trim().is_empty() {
+        let forget = parsed.forget.clone();
+        let note = parsed.note.clone();
+        let prune_only = parsed.command.trim().is_empty() && (!forget.is_empty() || note.is_some());
+        if parsed.command.trim().is_empty() && !prune_only {
             return Block::ToolResult {
                 id: id.to_string(),
                 n: self.calls + 1,
@@ -156,7 +206,31 @@ impl Agent {
         }
         self.calls += 1;
         let n = self.calls;
+        let pruning = !forget.is_empty() || note.is_some();
 
+        if prune_only {
+            let report = self.forget(&forget, note.as_deref());
+            eprintln!("#{n} prune: {report}");
+            return Block::ToolResult {
+                id: id.to_string(),
+                n,
+                content: format!("#{n} {report}"),
+                is_error: false,
+            };
+        }
+
+        let mut block = self.run_command(id, n, parsed).await;
+        if pruning
+            && let Block::ToolResult { content, .. } = &mut block
+        {
+            let report = self.forget(&forget, note.as_deref());
+            eprintln!("#{n} prune: {report}");
+            content.push_str(&format!("\n{report}"));
+        }
+        block
+    }
+
+    async fn run_command(&mut self, id: &str, n: u32, parsed: BashInput) -> Block {
         if parsed.detach.unwrap_or(false) {
             eprintln!("#{n} $ {} [detach]", parsed.command);
             let job_id = self.jobs.len() as u32 + 1;
@@ -254,6 +328,123 @@ impl Agent {
         Block::ToolResult { id: id.to_string(), n, content, is_error: false }
     }
 
+    /// Replaces the contents of the given results and drops every thinking block
+    /// (editing history invalidates preserved thinking).
+    fn forget(&mut self, ids: &[u32], note: Option<&str>) -> String {
+        let mut replaced = Vec::new();
+        let mut first = true;
+        for msg in &mut self.history {
+            for b in &mut msg.blocks {
+                if let Block::ToolResult { n, content, .. } = b
+                    && ids.contains(n)
+                    && !replaced.contains(n)
+                {
+                    *content = match note {
+                        Some(note) if first => note.to_string(),
+                        _ => format!("[#{n} forgotten]"),
+                    };
+                    replaced.push(*n);
+                    first = false;
+                }
+            }
+        }
+        self.drop_thinking();
+        let missing: Vec<u32> = ids.iter().filter(|n| !replaced.contains(n)).copied().collect();
+        let mut report = if replaced.is_empty() {
+            // A note without ids has no result to land in; keep it as this call's result.
+            match note {
+                Some(note) if ids.is_empty() => format!("note: {note}"),
+                _ => "nothing forgotten".to_string(),
+            }
+        } else {
+            let list: Vec<String> = replaced.iter().map(|n| format!("#{n}")).collect();
+            format!("forgot {}", list.join(", "))
+        };
+        if !missing.is_empty() {
+            let list: Vec<String> = missing.iter().map(|n| format!("#{n}")).collect();
+            report.push_str(&format!(" (unknown: {})", list.join(", ")));
+        }
+        report
+    }
+
+    fn drop_thinking(&mut self) {
+        for msg in &mut self.history {
+            msg.blocks.retain(|b| !matches!(b, Block::Thinking(_)));
+        }
+        self.history.retain(|m| !m.blocks.is_empty());
+    }
+
+    /// Forgets the older half of all tool results (used when compaction is too long).
+    fn forget_older_half(&mut self) -> String {
+        let mut ids = Vec::new();
+        for msg in &self.history {
+            for b in &msg.blocks {
+                if let Block::ToolResult { n, .. } = b {
+                    ids.push(*n);
+                }
+            }
+        }
+        let half = ids.len() / 2;
+        ids.truncate(half);
+        self.forget(&ids, None)
+    }
+
+    fn estimated_context(&self) -> u64 {
+        let from = self.measured_at.min(self.history.len());
+        let added: u64 = self.history[from..].iter().map(est_msg_tokens).sum();
+        self.last_context + added
+    }
+
+    async fn maybe_compact(&mut self) -> Result<()> {
+        let estimated = self.estimated_context();
+        let limit = (self.cfg.context_window as f64 * self.cfg.compact_at) as u64;
+        if estimated <= limit {
+            return Ok(());
+        }
+        eprintln!(
+            "[rh] compaction: estimated context {estimated} > {limit} ({:.0}% of {})",
+            self.cfg.compact_at * 100.0,
+            self.cfg.context_window
+        );
+
+        let mut retried = false;
+        loop {
+            let mut probe = self.history.clone();
+            probe.push(Msg::user_text(COMPACT_PROMPT));
+            let mut sink = |_: &str| {};
+            match self
+                .provider
+                .complete(&self.system, &probe, ToolChoice::None, &mut sink)
+                .await
+            {
+                Ok(reply) => {
+                    let summary = reply.text().trim().to_string();
+                    if summary.is_empty() {
+                        bail!("compaction returned an empty summary");
+                    }
+                    self.history = vec![
+                        Msg::user_text(self.task.clone()),
+                        Msg::user_text(format!("Summary of the work so far:\n\n{summary}")),
+                    ];
+                    self.last_context = 0;
+                    self.measured_at = 0;
+                    eprintln!(
+                        "[rh] compaction done: {} chars of summary, history reset to task + summary",
+                        summary.len()
+                    );
+                    return Ok(());
+                }
+                Err(e) if !retried && is_length_error(&e) => {
+                    eprintln!("[rh] compaction request is too long: forgetting older outputs");
+                    let report = self.forget_older_half();
+                    eprintln!("[rh] {report}");
+                    retried = true;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
     fn reap_jobs(&mut self) {
         for job in &mut self.jobs {
             if job.finished.is_some() {
@@ -284,6 +475,24 @@ impl Agent {
     }
 }
 
+fn is_thinking_error(e: &anyhow::Error) -> bool {
+    let text = format!("{e:#}").to_lowercase();
+    text.contains("400") && (text.contains("signature") || text.contains("thinking"))
+}
+
+fn is_length_error(e: &anyhow::Error) -> bool {
+    let text = format!("{e:#}").to_lowercase();
+    [
+        "too long",
+        "context length",
+        "maximum context",
+        "context_length_exceeded",
+        "exceeds the maximum",
+    ]
+    .iter()
+    .any(|needle| text.contains(needle))
+}
+
 fn preview(head: &str, output: &str) {
     eprintln!("{head}");
     for (shown, line) in output.lines().enumerate() {
@@ -300,28 +509,142 @@ fn preview(head: &str, output: &str) {
 mod tests {
     use super::*;
 
-    #[test]
-    fn parses_tool_input() {
-        let input = serde_json::json!({"command": "ls", "timeout": 5, "detach": false});
-        let parsed: BashInput = serde_json::from_value(input).unwrap();
-        assert_eq!(parsed.command, "ls");
-        assert_eq!(parsed.timeout, Some(5));
-        assert_eq!(parsed.detach, Some(false));
-    }
-
-    #[test]
-    fn accepts_input_without_optional_fields() {
-        let parsed: BashInput = serde_json::from_value(serde_json::json!({"command": "ls"})).unwrap();
-        assert_eq!(parsed.timeout, None);
-    }
-
-    #[test]
-    fn timeout_zero_falls_back_to_config() {
+    fn agent() -> Agent {
+        #[allow(deprecated)]
+        rustls::crypto::ring::default_provider().install_default().ok();
         let cfg = crate::config::test_config();
-        let t = match Some(0u64) {
-            Some(0) | None => cfg.default_timeout,
-            Some(t) => t,
-        };
-        assert_eq!(t, 120);
+        Agent {
+            provider: provider::build(&cfg, reqwest::Client::new()),
+            cfg,
+            session: Session { dir: std::env::temp_dir() },
+            system: String::new(),
+            cwd: std::env::temp_dir(),
+            task: "the task".into(),
+            history: Vec::new(),
+            calls: 0,
+            jobs: Vec::new(),
+            last_context: 0,
+            measured_at: 0,
+            total: Usage::default(),
+            started: Instant::now(),
+        }
+    }
+
+    fn result(n: u32, content: &str) -> Block {
+        Block::ToolResult { id: format!("tu_{n}"), n, content: content.into(), is_error: false }
+    }
+
+    fn content_of(a: &Agent, n: u32) -> Option<String> {
+        for msg in &a.history {
+            for b in &msg.blocks {
+                if let Block::ToolResult { n: m, content, .. } = b
+                    && *m == n
+                {
+                    return Some(content.clone());
+                }
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn forgets_results_and_keeps_append_only_rest() {
+        let mut a = agent();
+        a.history.push(Msg {
+            role: Role::Assistant,
+            blocks: vec![Block::Thinking(serde_json::json!({"type": "thinking"})), Block::Text("ok".into())],
+        });
+        a.history.push(Msg { role: Role::User, blocks: vec![result(1, "one"), result(2, "two")] });
+        a.history.push(Msg { role: Role::User, blocks: vec![result(3, "three")] });
+
+        let report = a.forget(&[1, 3], None);
+        assert!(report.contains("#1") && report.contains("#3"), "{report}");
+        assert_eq!(content_of(&a, 1).as_deref(), Some("[#1 forgotten]"));
+        assert_eq!(content_of(&a, 2).as_deref(), Some("two"));
+        assert_eq!(content_of(&a, 3).as_deref(), Some("[#3 forgotten]"));
+        // Every thinking block is gone after a prune.
+        assert!(
+            a.history.iter().all(|m| m.blocks.iter().all(|b| !matches!(b, Block::Thinking(_)))),
+            "thinking blocks must be dropped"
+        );
+    }
+
+    #[test]
+    fn note_goes_into_the_first_forgotten_result() {
+        let mut a = agent();
+        a.history.push(Msg { role: Role::User, blocks: vec![result(1, "one"), result(2, "two")] });
+        a.forget(&[1, 2], Some("kept: builds pass"));
+        assert_eq!(content_of(&a, 1).as_deref(), Some("kept: builds pass"));
+        assert_eq!(content_of(&a, 2).as_deref(), Some("[#2 forgotten]"));
+    }
+
+    #[test]
+    fn note_without_ids_is_kept_in_the_result() {
+        let mut a = agent();
+        a.history.push(Msg { role: Role::User, blocks: vec![result(1, "one")] });
+        let report = a.forget(&[], Some("remember: build passes"));
+        assert_eq!(report, "note: remember: build passes");
+        assert_eq!(content_of(&a, 1).as_deref(), Some("one"));
+    }
+
+    #[test]
+    fn reports_unknown_ids() {
+        let mut a = agent();
+        a.history.push(Msg { role: Role::User, blocks: vec![result(1, "one")] });
+        let report = a.forget(&[1, 7], None);
+        assert!(report.contains("forgot #1"));
+        assert!(report.contains("unknown: #7"));
+    }
+
+    #[test]
+    fn forget_older_half_keeps_the_newer_results() {
+        let mut a = agent();
+        a.history.push(Msg {
+            role: Role::User,
+            blocks: vec![result(1, "1"), result(2, "2"), result(3, "3"), result(4, "4")],
+        });
+        a.forget_older_half();
+        assert_eq!(content_of(&a, 1).as_deref(), Some("[#1 forgotten]"));
+        assert_eq!(content_of(&a, 2).as_deref(), Some("[#2 forgotten]"));
+        assert_eq!(content_of(&a, 3).as_deref(), Some("3"));
+        assert_eq!(content_of(&a, 4).as_deref(), Some("4"));
+    }
+
+    #[test]
+    fn estimates_context_from_last_measurement() {
+        let mut a = agent();
+        a.history.push(Msg::user_text("first"));
+        a.last_context = 1000;
+        a.measured_at = 1;
+        assert_eq!(a.estimated_context(), 1000);
+        a.history.push(Msg::user_text("x".repeat(400)));
+        assert_eq!(a.estimated_context(), 1000 + est_msg_tokens(&a.history[1]));
+    }
+
+    #[test]
+    fn detects_thinking_and_length_errors() {
+        let thinking = anyhow::anyhow!(
+            "Anthropic returned 400 Bad Request: invalid `signature` in `thinking` block"
+        );
+        assert!(is_thinking_error(&thinking));
+        assert!(!is_thinking_error(&anyhow::anyhow!("Anthropic returned 500: oops")));
+
+        let length = anyhow::anyhow!("OpenAI returned 400: This model's maximum context length is 8192 tokens");
+        assert!(is_length_error(&length));
+        assert!(is_length_error(&anyhow::anyhow!("Anthropic returned 400: prompt is too long")));
+        assert!(!is_length_error(&anyhow::anyhow!("connection reset")));
+    }
+
+    #[test]
+    fn parses_forget_and_note_input() {
+        let parsed: BashInput =
+            serde_json::from_value(serde_json::json!({"forget": [1, 2], "note": "n", "command": ""})).unwrap();
+        assert_eq!(parsed.forget, vec![1, 2]);
+        assert_eq!(parsed.note.as_deref(), Some("n"));
+        assert!(parsed.command.is_empty());
+
+        let parsed: BashInput = serde_json::from_value(serde_json::json!({"command": "ls"})).unwrap();
+        assert!(parsed.forget.is_empty());
+        assert!(parsed.note.is_none());
     }
 }

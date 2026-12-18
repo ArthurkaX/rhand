@@ -5,6 +5,7 @@ mod anthropic;
 mod bash;
 mod config;
 mod history;
+mod meter;
 mod openai;
 mod provider;
 mod session;

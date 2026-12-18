@@ -8,9 +8,11 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
-use crate::config::{Config, ProviderKind};
+use crate::config::{Config, Price, ProviderKind};
 use crate::history::{Block, Msg};
 
+/// Token usage normalized to disjoint buckets: `input` never includes cached tokens,
+/// so adding the fields never counts a cached token twice.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Usage {
     pub input: u64,
@@ -20,6 +22,7 @@ pub struct Usage {
 }
 
 impl Usage {
+    /// Applies a partial usage report (streaming events repeat fields).
     pub fn add(&mut self, other: Usage) {
         // Fields the API repeats are overwritten; missing ones stay as they were.
         if other.input > 0 {
@@ -35,6 +38,40 @@ impl Usage {
             self.cache_write = other.cache_write;
         }
     }
+
+    /// Accumulates a finished reply into a running total.
+    pub fn plus(&mut self, other: Usage) {
+        self.input += other.input;
+        self.output += other.output;
+        self.cache_read += other.cache_read;
+        self.cache_write += other.cache_write;
+    }
+
+    /// All prompt tokens of one request, cached ones included.
+    pub fn prompt(&self) -> u64 {
+        self.input + self.cache_read + self.cache_write
+    }
+
+    /// Size of the context after a reply: everything sent plus everything produced.
+    pub fn context(&self) -> u64 {
+        self.prompt() + self.output
+    }
+
+    /// USD cost of this usage at `price` (USD per million tokens).
+    pub fn cost(&self, price: &Price) -> f64 {
+        (self.input as f64 * price.input
+            + self.cache_read as f64 * price.cache_read
+            + self.cache_write as f64 * price.cache_write
+            + self.output as f64 * price.output)
+            / 1_000_000.0
+    }
+}
+
+/// Whether the model may call tools on this request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolChoice {
+    Auto,
+    None,
 }
 
 pub struct Reply {
@@ -61,6 +98,7 @@ pub trait Provider: Send + Sync {
         &'a self,
         system: &'a str,
         history: &'a [Msg],
+        tools: ToolChoice,
         on_text: &'a mut dyn FnMut(&str),
     ) -> Pin<Box<dyn Future<Output = Result<Reply>> + 'a>>;
 }

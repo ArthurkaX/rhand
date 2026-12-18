@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 use crate::config::Config;
 use crate::history::{Block, Msg};
-use crate::provider::{self, Provider, Reply, Usage};
+use crate::provider::{self, Provider, Reply, ToolChoice, Usage};
 use crate::sse::SseParser;
 
 pub struct Anthropic {
@@ -26,9 +26,10 @@ impl Provider for Anthropic {
         &'a self,
         system: &'a str,
         history: &'a [Msg],
+        tools: ToolChoice,
         on_text: &'a mut dyn FnMut(&str),
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Reply>> + 'a>> {
-        Box::pin(self.complete_inner(system, history, on_text))
+        Box::pin(self.complete_inner(system, history, tools, on_text))
     }
 }
 
@@ -37,10 +38,11 @@ impl Anthropic {
         &self,
         system: &str,
         history: &[Msg],
+        tools: ToolChoice,
         on_text: &mut dyn FnMut(&str),
     ) -> Result<Reply> {
         let url = format!("{}/v1/messages", self.cfg.base_url);
-        let body = build_body(&self.cfg, system, history);
+        let body = build_body(&self.cfg, system, history, tools);
         let payload = serde_json::to_vec(&body).context("serializing request")?;
         let hdrs = headers(&self.cfg)?;
         let resp = provider::send_with_retries(&self.client, &url, hdrs, &payload, "Anthropic").await?;
@@ -130,7 +132,7 @@ fn messages_json(history: &[Msg]) -> Vec<Value> {
     out
 }
 
-pub fn build_body(cfg: &Config, system: &str, history: &[Msg]) -> Value {
+pub fn build_body(cfg: &Config, system: &str, history: &[Msg], tools: ToolChoice) -> Value {
     let mut body = json!({
         "model": cfg.model,
         "max_tokens": cfg.max_tokens,
@@ -154,9 +156,14 @@ pub fn build_body(cfg: &Config, system: &str, history: &[Msg]) -> Value {
     if is_official(&cfg.base_url) {
         body["fallbacks"] = json!("default");
     }
+    if tools == ToolChoice::None {
+        body["tool_choice"] = json!({"type": "none"});
+    }
     body
 }
 
+/// Anthropic reports `input_tokens` **without** the cached prompt, so the
+/// buckets are already disjoint here.
 fn usage_of(v: &Value) -> Usage {
     let n = |k: &str| v.get(k).and_then(Value::as_u64).unwrap_or(0);
     Usage {
@@ -384,7 +391,7 @@ mod tests {
     fn body_has_no_sampling_params_and_has_fallbacks_only_for_official() {
         let mut cfg = crate::config::test_config();
         cfg.base_url = "https://api.anthropic.com".into();
-        let body = build_body(&cfg, "sys", &[Msg::user_text("hi")]);
+        let body = build_body(&cfg, "sys", &[Msg::user_text("hi")], ToolChoice::Auto);
         assert!(body.get("temperature").is_none());
         assert!(body.get("top_p").is_none());
         assert_eq!(body["fallbacks"], "default");
@@ -395,8 +402,37 @@ mod tests {
         assert_eq!(body["tools"][0]["input_schema"]["required"][0], "command");
 
         cfg.base_url = "https://proxy.example.com".into();
-        let body = build_body(&cfg, "sys", &[Msg::user_text("hi")]);
+        let body = build_body(&cfg, "sys", &[Msg::user_text("hi")], ToolChoice::Auto);
         assert!(body.get("fallbacks").is_none());
+    }
+
+    #[test]
+    fn normalizes_usage_without_counting_cache_twice() {
+        // Anthropic reports input_tokens *without* the cached prompt.
+        let u = usage_of(&json!({
+            "input_tokens": 100,
+            "cache_read_input_tokens": 900,
+            "cache_creation_input_tokens": 0,
+            "output_tokens": 50,
+        }));
+        assert_eq!((u.input, u.cache_read, u.output), (100, 900, 50));
+        assert_eq!(u.prompt(), 1000);
+        // Cached tokens are counted once: 100 + 900 + 50, not 1000 + 900 + 50.
+        assert_eq!(u.context(), 1050);
+        let price = crate::config::Price { input: 4.0, output: 20.0, cache_read: 0.2, cache_write: 5.0 };
+        let expected = (100.0 * 4.0 + 900.0 * 0.2 + 50.0 * 20.0) / 1_000_000.0;
+        assert!((u.cost(&price) - expected).abs() < 1e-12);
+    }
+
+    #[test]
+    fn cache_creation_is_part_of_the_prompt() {
+        let u = usage_of(&json!({
+            "input_tokens": 10,
+            "cache_creation_input_tokens": 500,
+            "output_tokens": 1,
+        }));
+        assert_eq!(u.prompt(), 510);
+        assert_eq!(u.context(), 511);
     }
 
     #[test]

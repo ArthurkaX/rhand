@@ -1,4 +1,4 @@
-//! Copying text to the system clipboard.
+//! Copying text and reading text or images from the system clipboard.
 //!
 //! `wl-copy` or `xclip` is used when one is available; otherwise [`copy`]
 //! returns the OSC 52 escape sequence for the caller to write to the terminal
@@ -23,7 +23,15 @@ const PASTE_TOOLS: [&[&str]; 3] = [
     ],
     &["xclip", "-o", "-selection", "clipboard", "-t", "STRING"],
 ];
+const IMAGE_TYPES: [&str; 3] = ["image/png", "image/jpeg", "image/webp"];
 const TOOL_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// What Ctrl-V found in the clipboard.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Content {
+    Text(String),
+    Image { media_type: String, data: Vec<u8> },
+}
 
 /// Copies `text` to the clipboard. Returns `None` when `wl-copy` or `xclip`
 /// took it, or `Some(osc52_sequence)` when the caller should write that
@@ -34,24 +42,63 @@ pub fn copy(text: &str) -> Option<String> {
     copy_with(text, ssh, path.as_deref())
 }
 
-/// Text from the local clipboard (Ctrl-V), or None when no tool has it.
-/// Over SSH the local clipboard would be the wrong machine's.
-pub fn paste() -> Option<String> {
+/// Text or an image from the local clipboard (Ctrl-V), or None when no tool
+/// has it. Over SSH the local clipboard would be the wrong machine's.
+pub fn paste() -> Option<Content> {
     let ssh = std::env::var_os("SSH_CONNECTION").is_some();
     let path = std::env::var_os("PATH");
     paste_with(ssh, path.as_deref())
 }
 
-fn paste_with(skip_tools: bool, path: Option<&OsStr>) -> Option<String> {
+pub fn paste_with(skip_tools: bool, path: Option<&OsStr>) -> Option<Content> {
     if skip_tools {
         return None;
     }
+    if let Some(text) = paste_text(path) {
+        return Some(Content::Text(text));
+    }
+    paste_image(path).map(|(media_type, data)| Content::Image { media_type, data })
+}
+
+fn paste_text(path: Option<&OsStr>) -> Option<String> {
     for argv in PASTE_TOOLS {
-        if let Some(text) = read_tool(argv, path) {
+        if let Some(text) = read_tool(argv, path).filter(|text| !text.is_empty()) {
             return Some(text);
         }
     }
     None
+}
+
+fn paste_image(path: Option<&OsStr>) -> Option<(String, Vec<u8>)> {
+    if let Some(types) = read_tool(&["wl-paste", "--list-types"], path)
+        && let Some(media_type) = pick_image_type(&types)
+    {
+        let argv = ["wl-paste", "--type", media_type];
+        if let Some(data) = read_tool_bytes(&argv, path).filter(|data| !data.is_empty()) {
+            return Some((media_type.to_string(), data));
+        }
+    }
+    let targets = ["xclip", "-selection", "clipboard", "-t", "TARGETS", "-o"];
+    if let Some(types) = read_tool(&targets, path)
+        && let Some(media_type) = pick_image_type(&types)
+    {
+        let argv = ["xclip", "-selection", "clipboard", "-t", media_type, "-o"];
+        if let Some(data) = read_tool_bytes(&argv, path).filter(|data| !data.is_empty()) {
+            return Some((media_type.to_string(), data));
+        }
+    }
+    None
+}
+
+fn pick_image_type(types: &str) -> Option<&'static str> {
+    let offered: Vec<&str> = types
+        .lines()
+        .map(|line| line.split(';').next().unwrap_or("").trim())
+        .collect();
+    IMAGE_TYPES
+        .iter()
+        .copied()
+        .find(|mime| offered.iter().any(|line| line.eq_ignore_ascii_case(mime)))
 }
 
 fn read_tool(argv: &[&str], path: Option<&OsStr>) -> Option<String> {
@@ -264,7 +311,10 @@ mod tests {
             "wl-paste",
             &format!("printf '%s\\n' \"$@\" > {}; printf 'hello'", q(&args)),
         );
-        assert_eq!(paste_with(false, Some(bin.path())), Some("hello".into()));
+        assert_eq!(
+            paste_with(false, Some(bin.path())),
+            Some(Content::Text("hello".into()))
+        );
         assert_eq!(bin.read("args"), "--no-newline\n--type\ntext\n");
     }
 
@@ -282,7 +332,7 @@ mod tests {
         );
         assert_eq!(
             paste_with(false, Some(bin.path())),
-            Some("via string".into())
+            Some(Content::Text("via string".into()))
         );
         assert_eq!(
             bin.read("args"),
@@ -305,6 +355,56 @@ mod tests {
         assert!(!pasteable_text("hello\0world"));
         assert!(!pasteable_text("\u{1}\u{2}\u{3}\u{4}abc"));
         assert!(pasteable_text("a\u{1}bcdefghij"));
+    }
+
+    #[test]
+    fn wl_paste_reads_an_image_from_the_clipboard() {
+        let bin = TempBin::new("wl-image");
+        bin.script(
+            "wl-paste",
+            "case \" $* \" in\n\
+             *' --list-types '*) printf 'text/plain\\nimage/png\\n' ;;\n\
+             *' --type image/png '*) printf '\\211PNG\\r\\n\\032\\n' ;;\n\
+             *) exit 1 ;;\n\
+             esac",
+        );
+        assert_eq!(
+            paste_with(false, Some(bin.path())),
+            Some(Content::Image {
+                media_type: "image/png".into(),
+                data: b"\x89PNG\r\n\x1a\n".to_vec(),
+            })
+        );
+    }
+
+    #[test]
+    fn xclip_reads_image_targets_when_wl_paste_fails() {
+        let bin = TempBin::new("xclip-image");
+        bin.script("wl-paste", "exit 1");
+        bin.script(
+            "xclip",
+            "case \" $* \" in\n\
+             *' -t TARGETS -o '*) printf 'TARGETS\\ntext/plain\\nimage/jpeg\\n' ;;\n\
+             *' -t image/jpeg -o '*) printf 'JPEGDATA' ;;\n\
+             *) exit 1 ;;\n\
+             esac",
+        );
+        assert_eq!(
+            paste_with(false, Some(bin.path())),
+            Some(Content::Image {
+                media_type: "image/jpeg".into(),
+                data: b"JPEGDATA".to_vec(),
+            })
+        );
+        bin.script("wl-paste", "exit 1");
+        bin.script(
+            "xclip",
+            "case \" $* \" in\n\
+             *' -t TARGETS -o '*) printf 'text/plain\\n' ;;\n\
+             *) exit 1 ;;\n\
+             esac",
+        );
+        assert_eq!(paste_with(false, Some(bin.path())), None);
     }
 
     #[test]

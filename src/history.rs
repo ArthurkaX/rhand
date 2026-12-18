@@ -10,7 +10,7 @@ pub enum Role {
     Assistant,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Block {
     Text(String),
     /// A provider reasoning block kept verbatim (Anthropic `thinking` / `redacted_thinking`).

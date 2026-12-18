@@ -249,6 +249,15 @@ pub fn rejects_transcript_edit(error: &anyhow::Error) -> bool {
     transcript_rejection(error).is_some()
 }
 
+/// Whether the endpoint or model rejected an image part of the request.
+pub fn image_rejection(error: &anyhow::Error) -> bool {
+    let (status, body, _) = api_parts(error);
+    let lower = body.to_lowercase();
+    let mentions_image =
+        lower.contains("image") || lower.contains("vision") || lower.contains("multimodal");
+    mentions_image && matches!(status, 200 | 400 | 413 | 415 | 422)
+}
+
 pub struct Reply {
     pub blocks: Vec<Block>,
     pub stop_reason: Option<String>,
@@ -607,6 +616,20 @@ mod tests {
         assert!(!p.contains("forget"), "{p}");
         assert!(!p.contains("detach"), "{p}");
         assert!(!p.contains("[meter]"), "{p}");
+    }
+
+    #[test]
+    fn detects_image_rejections() {
+        assert!(image_rejection(&anyhow::anyhow!(
+            "OpenAI returned 400: image_url is not supported by this model"
+        )));
+        assert!(image_rejection(&anyhow::anyhow!(
+            "Anthropic returned 422: unsupported multimodal content"
+        )));
+        assert!(!image_rejection(&anyhow::anyhow!(
+            "OpenAI returned 400: maximum context length exceeded"
+        )));
+        assert!(!image_rejection(&anyhow::anyhow!("connection reset")));
     }
 
     #[test]

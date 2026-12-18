@@ -61,11 +61,41 @@ struct ToolOutput {
     full_path: Option<PathBuf>,
 }
 
+/// One user message as the interface sends it: what the feed shows and the
+/// blocks the model receives (text plus any pasted images).
+#[derive(Clone, Debug, PartialEq)]
+pub struct UserMessage {
+    pub label: String,
+    pub blocks: Vec<Block>,
+}
+
+impl UserMessage {
+    pub fn text(text: impl Into<String>) -> Self {
+        let label = text.into();
+        Self {
+            blocks: vec![Block::Text(label.clone())],
+            label,
+        }
+    }
+}
+
+impl From<String> for UserMessage {
+    fn from(text: String) -> Self {
+        Self::text(text)
+    }
+}
+
+impl From<&str> for UserMessage {
+    fn from(text: &str) -> Self {
+        Self::text(text)
+    }
+}
+
 /// A turn started by harness events, optionally together with a user message.
 #[derive(Clone, Debug)]
 pub struct HarnessTurn {
     pub notes: String,
-    pub user: Option<String>,
+    pub user: Option<UserMessage>,
 }
 
 enum JobKind {
@@ -326,15 +356,24 @@ impl Agent {
         self.run_input(task, blocks).await
     }
 
+    /// Runs a user turn whose blocks may include pasted images.
+    pub async fn run_user(&mut self, message: UserMessage) -> Result<String> {
+        self.run_input(message.label, message.blocks).await
+    }
+
     /// Runs a new turn with harness notes (and an optional queued user message).
     pub async fn run_harness(&mut self, turn: HarnessTurn) -> Result<String> {
-        let label = turn.user.clone().unwrap_or_else(|| turn.notes.clone());
+        let label = turn
+            .user
+            .as_ref()
+            .map(|user| user.label.clone())
+            .unwrap_or_else(|| turn.notes.clone());
         let mut blocks = Vec::new();
         if !turn.notes.is_empty() {
             blocks.push(Block::Text(turn.notes));
         }
         if let Some(user) = turn.user {
-            blocks.push(Block::Text(user));
+            blocks.extend(user.blocks);
         }
         if blocks.is_empty() {
             blocks.push(Block::Text(String::new()));
@@ -395,6 +434,11 @@ impl Agent {
                         self.drop_thinking();
                         retried_thinking = true;
                         self.persist();
+                    }
+                    Err(e) if provider::image_rejection(&e) => {
+                        return Err(e.context(
+                            "the model or endpoint rejected an image; edit transcript.json with /context or rewind to a message without images (nothing was removed automatically)",
+                        ));
                     }
                     Err(e) if compaction::overflow(&e) => {
                         if !overflow_compacted && self.compact_context(true).await? {
@@ -1880,7 +1924,7 @@ impl Agent {
     }
 
     /// Takes the waiting harness events as the next turn; `user` joins them.
-    pub fn take_harness_turn(&mut self, user: Option<String>) -> Option<HarnessTurn> {
+    pub fn take_harness_turn(&mut self, user: Option<UserMessage>) -> Option<HarnessTurn> {
         if self.job_notices.is_empty() {
             return None;
         }
@@ -1890,7 +1934,13 @@ impl Agent {
         } else {
             format!("[harness] {notes}")
         };
-        let user = user.filter(|text| !text.trim().is_empty());
+        let user = user.filter(|user| {
+            !user.label.trim().is_empty()
+                || user
+                    .blocks
+                    .iter()
+                    .any(|block| matches!(block, Block::Image { .. }))
+        });
         Some(HarnessTurn { notes, user })
     }
 
@@ -4861,7 +4911,10 @@ mod tests {
             .take_harness_turn(Some("please check it".into()))
             .expect("a harness turn");
         assert_eq!(turn.notes, "[harness] job 1 exit 0 after 1s");
-        assert_eq!(turn.user.as_deref(), Some("please check it"));
+        assert_eq!(
+            turn.user.as_ref().map(|user| user.label.as_str()),
+            Some("please check it")
+        );
         assert!(!a.has_pending_events());
         assert!(a.take_harness_turn(Some("later".into())).is_none());
     }

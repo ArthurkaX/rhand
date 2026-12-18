@@ -13,7 +13,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line as TextLine, Span as TextSpan};
 use ratatui::widgets::Paragraph;
 
-use crate::agent::HarnessTurn;
+use crate::agent::{HarnessTurn, UserMessage};
 use crate::compaction;
 use crate::config::EFFORTS;
 use crate::events::Event;
@@ -53,6 +53,8 @@ pub(super) enum Action {
     EditInput(String),
     Suspend,
     Mouse(bool),
+    /// A user message carrying pasted images (plain text stays `Task`).
+    Message(UserMessage),
 }
 
 enum Phase {
@@ -145,6 +147,12 @@ fn watch_limit(seconds: u64) -> String {
     }
 }
 
+#[derive(Clone, Debug)]
+struct PendingImage {
+    media_type: String,
+    data: Vec<u8>,
+}
+
 pub struct App {
     model: String,
     effort: Option<String>,
@@ -219,6 +227,9 @@ pub struct App {
     /// Pasted blocks standing behind `[Pasted text #N +M lines]` placeholders.
     pastes: HashMap<u32, String>,
     next_paste: u32,
+    /// Pasted images standing behind `[Image #N]` markers.
+    images: HashMap<u32, PendingImage>,
+    next_image: u32,
 }
 
 impl App {
@@ -280,6 +291,8 @@ impl App {
             current_reply: String::new(),
             pastes: HashMap::new(),
             next_paste: 0,
+            images: HashMap::new(),
+            next_image: 0,
         }
     }
 
@@ -300,8 +313,9 @@ impl App {
         self.quit = true;
     }
 
-    pub(super) fn next_queued(&mut self) -> Option<String> {
-        self.queue.pop_front()
+    pub(super) fn next_queued(&mut self) -> Option<UserMessage> {
+        let text = self.queue.pop_front()?;
+        Some(self.user_message(&text))
     }
 
     pub(super) fn animating(&self) -> bool {
@@ -323,6 +337,8 @@ impl App {
         self.focused_message = None;
         self.pending_echo = None;
         self.input.clear();
+        self.images.clear();
+        self.next_image = 0;
         self.scroll = 0;
     }
 
@@ -339,78 +355,113 @@ impl App {
         self.current_reply.clear();
         let mut pending: HashMap<String, (String, Option<String>, bool)> = HashMap::new();
         let mut in_turn = false;
+        let mut image_no = 0u32;
         for msg in history {
-            for block in &msg.blocks {
-                match block {
-                    MsgBlock::Text(text) => match msg.role {
-                        Role::User => {
-                            if crate::session::is_context_block(text)
-                                || text.starts_with("[meter] ")
-                                || text.starts_with("[harness] ")
-                                || text.starts_with("Your last reply was cut off")
-                            {
-                                continue;
+            match msg.role {
+                Role::User => {
+                    let mut display = String::new();
+                    let mut compacted = false;
+                    for block in &msg.blocks {
+                        match block {
+                            MsgBlock::Text(text) => {
+                                if crate::session::is_context_block(text)
+                                    || text.starts_with("[meter] ")
+                                    || text.starts_with("[harness] ")
+                                    || text.starts_with("Your last reply was cut off")
+                                {
+                                    continue;
+                                }
+                                if compaction::is_summary_message(text)
+                                    || text.starts_with("Summary of the work so far:")
+                                {
+                                    compacted = true;
+                                    continue;
+                                }
+                                display.push_str(text);
                             }
-                            if compaction::is_summary_message(text)
-                                || text.starts_with("Summary of the work so far:")
-                            {
-                                self.notice("context compacted");
-                                continue;
+                            MsgBlock::Image { .. } => {
+                                image_no += 1;
+                                display.push_str(&format!("[Image #{image_no}]"));
                             }
-                            if in_turn {
-                                self.feed.push(Item::Receipt {
-                                    receipt: Receipt::Done,
-                                    elapsed: Duration::ZERO,
-                                });
+                            MsgBlock::ToolResult {
+                                id,
+                                n,
+                                content,
+                                is_error,
+                            } => {
+                                let (command, description, detach) =
+                                    pending.remove(id).unwrap_or_default();
+                                let result = tool_result(content, *n, *is_error);
+                                self.feed.start_tool(*n, command, description, detach);
+                                self.feed.finish_tool(*n, result);
                             }
-                            self.feed.push(Item::User(text.clone()));
-                            in_turn = true;
-                        }
-                        Role::Assistant => {
-                            if !text.trim().is_empty() {
-                                self.replies.push(text.clone());
-                                self.feed.push(Item::Assistant {
-                                    text: text.clone(),
-                                    done: true,
-                                });
-                            }
-                        }
-                    },
-                    MsgBlock::Thinking(value) => {
-                        if let Some(text) = value.get("thinking").and_then(|v| v.as_str()) {
-                            self.add_thinking(text);
+                            _ => {}
                         }
                     }
-                    MsgBlock::ToolUse { id, input, .. } => {
-                        let command = input
-                            .get("command")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string();
-                        let description = input
-                            .get("description")
-                            .and_then(|v| v.as_str())
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string);
-                        let detach = input
-                            .get("detach")
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(false);
-                        pending.insert(id.clone(), (command, description, detach));
+                    if compacted {
+                        self.notice("context compacted");
                     }
-                    MsgBlock::ToolResult {
-                        id,
-                        n,
-                        content,
-                        is_error,
-                    } => {
-                        let (command, description, detach) = pending.remove(id).unwrap_or_default();
-                        let result = tool_result(content, *n, *is_error);
-                        self.feed.start_tool(*n, command, description, detach);
-                        self.feed.finish_tool(*n, result);
+                    if !display.is_empty() {
+                        if in_turn {
+                            self.feed.push(Item::Receipt {
+                                receipt: Receipt::Done,
+                                elapsed: Duration::ZERO,
+                            });
+                        }
+                        self.feed.push(Item::User(display));
+                        in_turn = true;
                     }
-                    MsgBlock::Image { .. } => {}
+                }
+                Role::Assistant => {
+                    for block in &msg.blocks {
+                        match block {
+                            MsgBlock::Text(text) => {
+                                if !text.trim().is_empty() {
+                                    self.replies.push(text.clone());
+                                    self.feed.push(Item::Assistant {
+                                        text: text.clone(),
+                                        done: true,
+                                    });
+                                }
+                            }
+                            MsgBlock::Thinking(value) => {
+                                if let Some(text) = value.get("thinking").and_then(|v| v.as_str()) {
+                                    self.add_thinking(text);
+                                }
+                            }
+                            MsgBlock::ToolUse { id, input, .. } => {
+                                let command = input
+                                    .get("command")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                let description = input
+                                    .get("description")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_string);
+                                let detach = input
+                                    .get("detach")
+                                    .and_then(|v| v.as_bool())
+                                    .unwrap_or(false);
+                                pending.insert(id.clone(), (command, description, detach));
+                            }
+                            MsgBlock::ToolResult {
+                                id,
+                                n,
+                                content,
+                                is_error,
+                            } => {
+                                let (command, description, detach) =
+                                    pending.remove(id).unwrap_or_default();
+                                let result = tool_result(content, *n, *is_error);
+                                self.feed.start_tool(*n, command, description, detach);
+                                self.feed.finish_tool(*n, result);
+                            }
+                            MsgBlock::Image { .. } => {}
+                        }
+                    }
                 }
             }
         }
@@ -420,6 +471,7 @@ impl App {
                 elapsed: Duration::ZERO,
             });
         }
+        self.next_image = image_no;
     }
 
     /// One warning when the context passes 85%, again only after it grows.
@@ -665,10 +717,27 @@ impl App {
     }
 
     fn paste(&mut self) {
-        match crate::clipboard::paste() {
-            Some(text) if !text.is_empty() => self.paste_text(&text),
-            _ => self.flash("Nothing to paste · rh does not take images yet"),
+        self.paste_content(crate::clipboard::paste());
+    }
+
+    fn paste_content(&mut self, content: Option<crate::clipboard::Content>) {
+        match content {
+            Some(crate::clipboard::Content::Text(text)) if !text.is_empty() => {
+                self.paste_text(&text)
+            }
+            Some(crate::clipboard::Content::Image { media_type, data }) => {
+                self.paste_image(media_type, data)
+            }
+            _ => self.flash("Nothing to paste"),
         }
+    }
+
+    fn paste_image(&mut self, media_type: String, data: Vec<u8>) {
+        self.next_image += 1;
+        let n = self.next_image;
+        self.images.insert(n, PendingImage { media_type, data });
+        self.input.insert_str(&format!("[Image #{n}] "));
+        self.refresh_menu();
     }
 
     fn paste_text(&mut self, data: &str) {
@@ -693,6 +762,53 @@ impl App {
             out = out.replace(&format!("[Pasted text #{n} +{lines} lines]"), body);
         }
         out
+    }
+
+    /// Replaces `[Image #N]` markers with image blocks, keeping the text
+    /// around and between them as text blocks.
+    fn user_message(&self, text: &str) -> UserMessage {
+        const PREFIX: &str = "[Image #";
+        let mut blocks = Vec::new();
+        let mut last = 0usize;
+        let mut at = 0usize;
+        let mut found = false;
+        while let Some(rel) = text[at..].find(PREFIX) {
+            let start = at + rel;
+            let inner_start = start + PREFIX.len();
+            let Some(rel_end) = text[inner_start..].find(']') else {
+                break;
+            };
+            let end = inner_start + rel_end + 1;
+            let digits = &text[inner_start..end - 1];
+            let n = (!digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()))
+                .then(|| digits.parse::<u32>().ok())
+                .flatten();
+            if let Some(image) = n.and_then(|n| self.images.get(&n)) {
+                if start > last {
+                    blocks.push(MsgBlock::Text(text[last..start].to_string()));
+                }
+                blocks.push(MsgBlock::Image {
+                    media_type: image.media_type.clone(),
+                    data: crate::base64::encode(&image.data),
+                });
+                last = end;
+                found = true;
+            }
+            at = end;
+        }
+        if !found {
+            return UserMessage {
+                label: text.to_string(),
+                blocks: vec![MsgBlock::Text(text.to_string())],
+            };
+        }
+        if last < text.len() {
+            blocks.push(MsgBlock::Text(text[last..].to_string()));
+        }
+        UserMessage {
+            label: text.to_string(),
+            blocks,
+        }
     }
 
     pub(super) fn set_title(&mut self, title: &str) {
@@ -752,7 +868,7 @@ impl App {
         self.phase = Phase::Thinking;
         self.feed.push(Item::Harness(turn.notes.clone()));
         if let Some(user) = &turn.user {
-            self.feed.push(Item::User(user.clone()));
+            self.feed.push(Item::User(user.label.clone()));
         }
         self.scroll = 0;
         self.selection = None;
@@ -1394,7 +1510,16 @@ impl App {
             self.flash("queued · it goes at the next step");
             return Action::None;
         }
-        Action::Task(text)
+        let message = self.user_message(&text);
+        if message
+            .blocks
+            .iter()
+            .any(|block| matches!(block, MsgBlock::Image { .. }))
+        {
+            Action::Message(message)
+        } else {
+            Action::Task(text)
+        }
     }
 
     fn show_diff(&mut self, arg: &str) {

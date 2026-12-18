@@ -17,7 +17,7 @@ use ratatui::backend::CrosstermBackend;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::MissedTickBehavior;
 
-use crate::agent::{Agent, HarnessTurn, TranscriptLoad};
+use crate::agent::{Agent, HarnessTurn, TranscriptLoad, UserMessage};
 use crate::events::Event;
 use crate::session;
 use crate::ui::app::{Action, App, TurnOutcome};
@@ -38,13 +38,13 @@ pub struct UiSettings {
 }
 
 enum PendingTurn {
-    User(String),
+    User(UserMessage),
     Harness(HarnessTurn),
 }
 
 /// Starts a harness turn when events are waiting, joining the user's message
 /// if there is one; otherwise it is just the user's next turn.
-fn pending_turn(agent: &mut Agent, user: Option<String>) -> Option<PendingTurn> {
+fn pending_turn(agent: &mut Agent, user: Option<UserMessage>) -> Option<PendingTurn> {
     if agent.has_pending_events() {
         agent.take_harness_turn(user).map(PendingTurn::Harness)
     } else {
@@ -158,7 +158,7 @@ async fn event_loop(
         }
         if let Some(turn) = next.take() {
             match &turn {
-                PendingTurn::User(task) => app.begin_turn(task),
+                PendingTurn::User(user) => app.begin_turn(&user.label),
                 PendingTurn::Harness(harness) => app.begin_harness_turn(harness),
             }
             draw(terminal, app)?;
@@ -187,7 +187,11 @@ async fn event_loop(
                     Some(Ok(event)) => match app.on_term(event) {
                         Action::Task(task) => {
                             agent.poll_jobs();
-                            next = pending_turn(agent, Some(task));
+                            next = pending_turn(agent, Some(UserMessage::text(task)));
+                        }
+                        Action::Message(message) => {
+                            agent.poll_jobs();
+                            next = pending_turn(agent, Some(message));
                         }
                         Action::Shell(command) => {
                             run_shell(app, terminal, events, tick, &command).await?;
@@ -477,7 +481,7 @@ async fn run_turn(
     let outcome = {
         let future = async {
             match turn {
-                PendingTurn::User(task) => agent.run(task.clone()).await,
+                PendingTurn::User(user) => agent.run_user(user.clone()).await,
                 PendingTurn::Harness(turn) => agent.run_harness(turn.clone()).await,
             }
         };

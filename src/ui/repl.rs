@@ -149,7 +149,7 @@ pub async fn run(mut agent: Agent, tty: bool) -> Result<()> {
             Action::Task(task) => {
                 agent.poll_jobs();
                 let input = if agent.has_pending_events()
-                    && let Some(turn) = agent.take_harness_turn(Some(task.clone()))
+                    && let Some(turn) = agent.take_harness_turn(Some(task.clone().into()))
                 {
                     eprintln!("\n{}", turn.notes);
                     TurnInput::Harness(turn)

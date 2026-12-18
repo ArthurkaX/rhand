@@ -1,6 +1,132 @@
 use super::*;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
+use std::os::unix::fs::PermissionsExt;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+static TEMP_COUNTER: AtomicU32 = AtomicU32::new(0);
+
+struct TempBin {
+    dir: PathBuf,
+}
+
+impl TempBin {
+    fn new(name: &str) -> Self {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let n = TEMP_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = home
+            .join("Scratch/rhand/tmp/app-tests")
+            .join(format!("{}-{n}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Self { dir }
+    }
+
+    fn script(&self, name: &str, body: &str) {
+        let path = self.dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&path, perms).unwrap();
+    }
+}
+
+impl Drop for TempBin {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[test]
+fn pasting_an_image_from_wl_paste_inserts_a_marker_and_keeps_bytes() {
+    let bin = TempBin::new("image");
+    bin.script(
+        "wl-paste",
+        "case \" $* \" in\n\
+         *' --list-types '*) printf 'text/plain\\nimage/png\\n' ;;\n\
+         *' --type image/png '*) printf '\\211PNG\\r\\n\\032\\n' ;;\n\
+         *) exit 1 ;;\n\
+         esac",
+    );
+    let mut app = App::new("m".into(), None, 1000, String::new());
+    let content = crate::clipboard::paste_with(false, Some(bin.dir.as_os_str()));
+    app.paste_content(content);
+    assert_eq!(app.input.text(), "[Image #1] ");
+    let image = app.images.get(&1).expect("the image bytes are kept");
+    assert_eq!(image.media_type, "image/png");
+    assert_eq!(image.data, b"\x89PNG\r\n\x1a\n");
+    match app.submit() {
+        Action::Message(message) => {
+            assert_eq!(message.label, "[Image #1] ");
+            assert_eq!(
+                message.blocks[0],
+                MsgBlock::Image {
+                    media_type: "image/png".into(),
+                    data: crate::base64::encode(b"\x89PNG\r\n\x1a\n"),
+                }
+            );
+        }
+        other => panic!("expected an image message, got {other:?}"),
+    }
+}
+
+#[test]
+fn image_markers_become_blocks_with_text_between() {
+    let mut app = App::new("m".into(), None, 1000, String::new());
+    app.paste_content(Some(crate::clipboard::Content::Image {
+        media_type: "image/png".into(),
+        data: b"one".to_vec(),
+    }));
+    app.input.insert_str("between ");
+    app.paste_content(Some(crate::clipboard::Content::Image {
+        media_type: "image/jpeg".into(),
+        data: b"two".to_vec(),
+    }));
+    let message = app.user_message(&app.input.text());
+    assert_eq!(message.label, "[Image #1] between [Image #2] ");
+    assert_eq!(
+        message.blocks,
+        vec![
+            MsgBlock::Image {
+                media_type: "image/png".into(),
+                data: crate::base64::encode(b"one"),
+            },
+            MsgBlock::Text(" between ".into()),
+            MsgBlock::Image {
+                media_type: "image/jpeg".into(),
+                data: crate::base64::encode(b"two"),
+            },
+            MsgBlock::Text(" ".into()),
+        ]
+    );
+}
+
+#[test]
+fn replaying_a_session_shows_image_markers_and_continues_numbering() {
+    let history = vec![Msg {
+        role: Role::User,
+        blocks: vec![
+            MsgBlock::Text("look ".into()),
+            MsgBlock::Image {
+                media_type: "image/png".into(),
+                data: "abc".into(),
+            },
+            MsgBlock::Text(" now".into()),
+        ],
+    }];
+    let mut app = App::new("m".into(), None, 1000, String::new());
+    app.replay(&history);
+    let text = flat(&mut app);
+    assert!(text.contains("look [Image #1] now"), "{text}");
+    assert_eq!(app.next_image, 1);
+    app.paste_content(Some(crate::clipboard::Content::Image {
+        media_type: "image/png".into(),
+        data: b"x".to_vec(),
+    }));
+    assert_eq!(app.input.text(), "[Image #2] ");
+}
 
 #[test]
 fn finds_text_in_the_feed_lines() {

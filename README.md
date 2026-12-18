@@ -24,12 +24,15 @@ Options: `--config <path>`, `-p, --provider anthropic|openai`, `-m, --model <id>
  of their output, dim thinking summaries and prune notes (wheel or PgUp/PgDn,
  drag to select and copy)
 
- ⠹ Running $ cargo test 8s · ctrl-c to interrupt
- ↳ a message typed during the turn · queued
+ ┆
+ ● Running…  8s · ↓ 120 tokens · esc to interrupt
+ │  $ cargo test · 8s
+ │    error[E0308]: mismatched types
+ ↳ a message typed during the turn · at the next step · ↑ takes it back
 ──────────────────────────────────────────────────────────────────────────────
-❯ fix the failing test
+ › fix the failing test
 ──────────────────────────────────────────────────────────────────────────────
- claude-opus-5-5 · high              context 23.4k/1M ▕███░░░░░░░░▏ 2% · turn 5
+ claude-opus-5-5 · high   ? for shortcuts     context ━━━━━━━━━━━━ 2% · turn 5
 ```
 
 A turn is a thread: your message on a band, the reply and its tools as `├─`
@@ -43,25 +46,30 @@ the turn, closes the menu or a modal, twice on a typed input clears it (it goes
 into the history), and twice on an empty input goes back to before one of your
 messages (it returns to the input). Ctrl-C interrupts too and twice on an empty
 input quits; Ctrl-D deletes forward, or quits when the input is empty. ↑/↓ walks
-the input history (kept in `${XDG_STATE_HOME:-~/.local/state}/rhand/input_history`)
-and, on an empty input during a turn, takes back the last queued message. Tab or
-Enter completes `/commands` and `@files` (folders stay open); a message typed
-while the model works is queued for the next step. `!command` runs in the shell
-here without the model seeing it.
+the input history (kept in `${XDG_STATE_HOME:-~/.local/state}/rhand/input_history`,
+this folder's messages first) and, on an empty input during a turn, takes back the
+last queued message. Tab or Enter completes `/commands` and `@files` (prefixes
+first, then names containing what was typed; folders stay open); a message typed
+while the model works is queued for the next step. Big pastes become
+`[Pasted text #N +M lines]` placeholders, are removed whole and expand on send.
+`!command` runs in the shell here without the model seeing it.
 
-`?` or `/help` opens the shortcut sheet (↑/↓ pages it). Ctrl-R searches what you
-sent, Ctrl-G (or Ctrl-X Ctrl-E) edits the input in `$EDITOR`, Ctrl-F searches the
-screen, Alt-P picks the model, Ctrl-V pastes text from the clipboard, Ctrl-O
-expands every command and its output, Ctrl-L redraws, Ctrl-Z suspends. The
-welcome at the top names the model and the folder; leaving rh prints the
-conversation back to the terminal and a `Session saved · N in · M out · rh -c
-resumes it here` line.
+`?` on an empty input shows the keys sheet in the lower part of the screen (↑/↓
+pages it, Esc or `?` closes); `/help` prints the command groups and keys into the
+feed. Ctrl-R searches what you sent, Ctrl-G (or Ctrl-X Ctrl-E) edits the input in
+`$EDITOR`, Ctrl-F searches the screen (`enter`/`n` older, `N` newer), Alt-P picks
+the model, Ctrl-V pastes text from the clipboard, Alt-↑/↓ jumps between your
+messages, Ctrl-O expands every command and its output, Ctrl-L redraws, Ctrl-Z
+suspends. The welcome at the top names the model and the folder; leaving rh
+prints the conversation back to the terminal and a `Session saved · N in · M out
+· rh -c resumes it here` line.
 
-`/clear`, `/new`, `/resume`, `/fork` (`/branch`), `/rename [title]`,
-`/thinking` (titles, full or off) and `/quit` (`/exit`) manage the session;
-`/resume` opens a picker where ↑/↓ moves, typing filters, Enter resumes, Ctrl+A
-switches between this folder and every folder, Ctrl+R renames and Ctrl+D deletes
-(the directory moves to `sessions/.trash/`).
+`/clear` (also `/new`), `/resume`, `/fork` (`/branch`), `/rename [title]`,
+`/thinking` (titles, full or off), `/mouse` (release mouse capture to the
+terminal, or take it back) and `/quit` (`/exit`) manage the session; `/resume`
+opens a picker at the bottom where ↑/↓ moves, typing filters, Enter resumes,
+Ctrl+A switches between this folder and every folder, Ctrl+R renames and Ctrl+D
+deletes (the directory moves to `sessions/.trash/`).
 
 The editing commands are `/diff` (changes since your last message; `/diff all`
 for the whole session, `/diff PATH` for one file), `/undo` (restore the files to

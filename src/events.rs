@@ -110,7 +110,6 @@ pub enum Event {
     Compacted {
         before: u64,
         after: u64,
-        summary_chars: usize,
     },
     Meter(Meter),
     /// Anything worth a line of its own: retries, compaction, job exits.
@@ -205,13 +204,9 @@ impl Sink for Headless {
             } => eprintln!(
                 "[rh] compaction: estimated context {estimated} > {limit} ({percent}% of {window})"
             ),
-            Event::Compacted {
-                before,
-                after,
-                summary_chars,
-            } => eprintln!(
-                "[rh] compaction done: {summary_chars} chars of summary, history reset to task + summary ({before} → ~{after} tokens)"
-            ),
+            Event::Compacted { before, after, .. } => {
+                eprintln!("[rh] context compacted: {before} → {after} tokens")
+            }
             Event::Meter(m) => eprintln!("{}", m.line()),
             Event::Notice(text) => {
                 if self.streaming {

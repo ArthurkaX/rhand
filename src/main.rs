@@ -3,6 +3,7 @@
 mod agent;
 mod bash;
 mod clipboard;
+mod compaction;
 mod config;
 mod events;
 mod history;
@@ -148,6 +149,7 @@ async fn real_main() -> Result<()> {
     let info = (
         cfg.model.clone(),
         cfg.effort.clone(),
+        cfg.autocompact,
         cfg.context_window,
         cfg.theme.clone(),
     );
@@ -211,16 +213,19 @@ async fn real_main() -> Result<()> {
         agent::Agent::new(cfg, client, session, cwd, sink)?
     };
     if interactive {
-        let (model, effort, window, theme) = info;
+        let (model, effort, autocompact, window, theme) = info;
         ui::theme::install(ui::theme::detect(theme.as_deref()));
         return ui::tui::run(
             agent,
             events.expect("the channel of the interactive run"),
-            model,
-            effort,
-            window,
+            ui::tui::UiSettings {
+                model,
+                effort,
+                autocompact,
+                window,
+                host,
+            },
             picker,
-            host,
         )
         .await;
     }
@@ -247,6 +252,9 @@ fn apply_preferences(cfg: &mut config::Config, prefs: &session::Preferences, cli
         && config::EFFORTS.contains(&effort)
     {
         cfg.effort = Some(effort.to_string());
+    }
+    if let Some(choice) = prefs.autocompact {
+        cfg.autocompact = choice.threshold();
     }
 }
 
@@ -344,6 +352,7 @@ mod tests {
         let prefs = session::Preferences {
             model: Some("saved-model".into()),
             effort: Some("low".into()),
+            autocompact: Some(config::Autocompact::Limit(300_000)),
         };
         let mut cfg = config::test_config();
         cfg.model = "config-model".into();
@@ -351,6 +360,7 @@ mod tests {
         apply_preferences(&mut cfg, &prefs, false);
         assert_eq!(cfg.model, "saved-model");
         assert_eq!(cfg.effort.as_deref(), Some("low"));
+        assert_eq!(cfg.autocompact, Some(300_000));
 
         let mut cfg = config::test_config();
         cfg.model = "flag-model".into();

@@ -63,6 +63,10 @@ pub const GROUPS: &[(&str, &[(&str, &str)])] = &[
         &[
             ("/model", "switch the model"),
             ("/effort", "reasoning effort"),
+            (
+                "/autocompact",
+                "summarize old context at a budget (/autocompact off)",
+            ),
         ],
     ),
     (

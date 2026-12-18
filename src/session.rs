@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::config::Autocompact;
 use crate::history::Msg;
 use crate::llm::provider::Usage;
 
@@ -22,6 +23,7 @@ pub const PREFERENCES_FILE: &str = "preferences.json";
 pub struct Preferences {
     pub model: Option<String>,
     pub effort: Option<String>,
+    pub autocompact: Option<Autocompact>,
 }
 
 impl Preferences {
@@ -164,6 +166,16 @@ fn remember_effort_in(path: &Path, effort: Option<&str>) -> Result<()> {
     let mut prefs = Preferences::load_from(path).unwrap_or_default();
     prefs.effort = effort.map(str::to_string);
     prefs.save_to(path)
+}
+
+pub fn remember_autocompact(threshold: Option<u64>) -> Result<()> {
+    let path = preferences_path();
+    let mut prefs = Preferences::load_from(&path).unwrap_or_default();
+    prefs.autocompact = Some(match threshold {
+        Some(tokens) => Autocompact::Limit(tokens),
+        None => Autocompact::Off,
+    });
+    prefs.save_to(&path)
 }
 
 pub fn id_of(dir: &Path) -> String {
@@ -689,9 +701,13 @@ mod tests {
 
         remember_model_in(&path, "  gpt-5  ").unwrap();
         remember_effort_in(&path, Some("low")).unwrap();
+        let mut prefs = Preferences::load_from(&path).unwrap();
+        prefs.autocompact = Some(Autocompact::Limit(300_000));
+        prefs.save_to(&path).unwrap();
         let loaded = Preferences::load_from(&path).unwrap();
         assert_eq!(loaded.model.as_deref(), Some("gpt-5"));
         assert_eq!(loaded.effort.as_deref(), Some("low"));
+        assert_eq!(loaded.autocompact, Some(Autocompact::Limit(300_000)));
 
         remember_model_in(&path, "gpt-6").unwrap();
         let loaded = Preferences::load_from(&path).unwrap();
@@ -699,9 +715,13 @@ mod tests {
         assert_eq!(loaded.effort.as_deref(), Some("low"));
 
         remember_effort_in(&path, None).unwrap();
+        let mut prefs = Preferences::load_from(&path).unwrap();
+        prefs.autocompact = Some(Autocompact::Off);
+        prefs.save_to(&path).unwrap();
         let loaded = Preferences::load_from(&path).unwrap();
         assert_eq!(loaded.model.as_deref(), Some("gpt-6"));
         assert_eq!(loaded.effort, None);
+        assert_eq!(loaded.autocompact, Some(Autocompact::Off));
 
         assert!(remember_effort_in(&path, Some("huge")).is_err());
         assert!(remember_model_in(&path, "  ").is_err());

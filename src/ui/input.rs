@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-pub const COMMANDS: [(&str, &str); 17] = [
+pub const COMMANDS: [(&str, &str); 18] = [
     ("/help", "shortcuts and commands"),
     ("/clear", "start a fresh session (also /new)"),
     ("/diff", "file changes since your last message"),
@@ -12,6 +12,7 @@ pub const COMMANDS: [(&str, &str); 17] = [
     ("/context", "edit the model's transcript in $EDITOR"),
     ("/model", "switch the model"),
     ("/effort", "reasoning effort"),
+    ("/autocompact", "rolling compaction budget"),
     ("/status", "model, context and session"),
     ("/thinking", "reasoning summaries: titles, full or off"),
     ("/new", "start a fresh session"),

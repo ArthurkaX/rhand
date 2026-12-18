@@ -87,6 +87,32 @@ pub enum ToolChoice {
     None,
 }
 
+/// Per-request knobs. A summary request has an empty tool list and its own output cap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RequestOptions {
+    pub tools: ToolChoice,
+    pub include_tools: bool,
+    pub max_tokens: Option<u32>,
+}
+
+impl RequestOptions {
+    pub fn normal(tools: ToolChoice) -> Self {
+        Self {
+            tools,
+            include_tools: true,
+            max_tokens: None,
+        }
+    }
+
+    pub fn summary(max_tokens: u32) -> Self {
+        Self {
+            tools: ToolChoice::None,
+            include_tools: false,
+            max_tokens: Some(max_tokens),
+        }
+    }
+}
+
 pub struct Reply {
     pub blocks: Vec<Block>,
     pub stop_reason: Option<String>,
@@ -112,7 +138,7 @@ pub trait Provider: Send + Sync {
         system: &'a str,
         tool_description: &'a str,
         history: &'a [Msg],
-        tools: ToolChoice,
+        options: RequestOptions,
         progress: &'a mut dyn FnMut(Progress<'_>),
     ) -> Pin<Box<dyn Future<Output = Result<Reply>> + 'a>>;
 }

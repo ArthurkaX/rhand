@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 use crate::config::Config;
 use crate::history::{self, Block, Msg, Role};
-use crate::llm::provider::{self, Provider, Reply, ToolChoice, Usage};
+use crate::llm::provider::{self, Provider, Reply, RequestOptions, ToolChoice, Usage};
 use crate::llm::sse::SseParser;
 
 pub struct OpenAi {
@@ -27,10 +27,10 @@ impl Provider for OpenAi {
         system: &'a str,
         tool_description: &'a str,
         history: &'a [Msg],
-        tools: ToolChoice,
+        options: RequestOptions,
         progress: &'a mut dyn FnMut(provider::Progress<'_>),
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Reply>> + 'a>> {
-        Box::pin(self.complete_inner(system, tool_description, history, tools, progress))
+        Box::pin(self.complete_inner(system, tool_description, history, options, progress))
     }
 }
 
@@ -40,11 +40,11 @@ impl OpenAi {
         system: &str,
         tool_description: &str,
         history: &[Msg],
-        tools: ToolChoice,
+        options: RequestOptions,
         progress: &mut dyn FnMut(provider::Progress<'_>),
     ) -> Result<Reply> {
         let url = format!("{}/chat/completions", self.cfg.base_url);
-        let body = build_body(&self.cfg, system, tool_description, history, tools);
+        let body = build_body(&self.cfg, system, tool_description, history, options);
         let payload = serde_json::to_vec(&body).context("serializing request")?;
         let hdrs = headers(&self.cfg)?;
         let resp =
@@ -260,27 +260,44 @@ pub fn build_body(
     system: &str,
     tool_description: &str,
     history: &[Msg],
-    tools: ToolChoice,
+    options: RequestOptions,
 ) -> Value {
     let mut messages = vec![json!({"role": "system", "content": system})];
     messages.extend(messages_json(
         history,
         reasoning_policy(&cfg.base_url, &cfg.model),
     ));
-    let mut body = json!({
-        "model": cfg.model,
-        "messages": messages,
-        "tools": [{
+    let tools = if options.include_tools {
+        json!([{
             "type": "function",
             "function": {
                 "name": "bash",
                 "description": tool_description,
                 "parameters": provider::tool_parameters(),
             },
-        }],
+        }])
+    } else {
+        json!([])
+    };
+    let mut body = json!({
+        "model": cfg.model,
+        "messages": messages,
+        "tools": tools,
         "stream": true,
         "stream_options": {"include_usage": true},
     });
+    if let Some(max_tokens) = options.max_tokens {
+        let slug = model_slug(&cfg.model);
+        let key = if ["o1", "o3", "o4", "gpt-5", "gpt-6"]
+            .iter()
+            .any(|prefix| slug.starts_with(prefix))
+        {
+            "max_completion_tokens"
+        } else {
+            "max_tokens"
+        };
+        body[key] = json!(max_tokens);
+    }
     if let Some(effort) = &cfg.effort
         && !effort.is_empty()
         && let Value::Object(fields) = effort_fields(&cfg.base_url, &cfg.model, effort)
@@ -289,7 +306,7 @@ pub fn build_body(
             body[k] = v;
         }
     }
-    if tools == ToolChoice::None {
+    if options.include_tools && options.tools == ToolChoice::None {
         body["tool_choice"] = json!("none");
     }
     body
@@ -621,7 +638,7 @@ mod tests {
             "sys",
             "bash tool",
             &[Msg::user_text("hi")],
-            ToolChoice::Auto,
+            RequestOptions::normal(ToolChoice::Auto),
         );
         assert_eq!(body["messages"][0]["role"], "system");
         assert_eq!(body["messages"][0]["content"], "sys");
@@ -643,7 +660,7 @@ mod tests {
             "sys",
             "bash tool",
             &[Msg::user_text("hi")],
-            ToolChoice::Auto,
+            RequestOptions::normal(ToolChoice::Auto),
         );
         assert!(body.get("reasoning_effort").is_none());
     }
@@ -1004,5 +1021,53 @@ mod tests {
         }
         assert_eq!(reasoning, "think more");
         assert!(text.is_empty());
+    }
+
+    #[test]
+    fn summary_body_matches_the_freehand_reference_shape() {
+        let mut cfg = crate::config::test_config();
+        cfg.model = "ollama/deepseek-v4.1-flash:1214".into();
+        cfg.effort = Some("medium".into());
+        let prompt = "<conversation>\n[User]: hi\n</conversation>\n\nFORMAT";
+        let body = build_body(
+            &cfg,
+            crate::compaction::SYSTEM,
+            "",
+            &[Msg::user_text(prompt)],
+            RequestOptions::summary(16_384),
+        );
+        let mut keys: Vec<&str> = body
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            [
+                "max_tokens",
+                "messages",
+                "model",
+                "reasoning_effort",
+                "stream",
+                "stream_options",
+                "thinking",
+                "tools",
+            ]
+        );
+        assert_eq!(body["max_tokens"], 16_384);
+        assert_eq!(body["tools"], json!([]));
+        assert!(body.get("tool_choice").is_none());
+        assert_eq!(
+            body["messages"][0],
+            json!({"role": "system", "content": crate::compaction::SYSTEM})
+        );
+        assert_eq!(
+            body["messages"][1],
+            json!({"role": "user", "content": prompt})
+        );
+        assert_eq!(body["thinking"], json!({"type": "enabled"}));
+        assert_eq!(body["reasoning_effort"], "medium");
     }
 }

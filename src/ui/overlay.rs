@@ -28,6 +28,7 @@ pub(super) enum Request {
     Open(PathBuf),
     SetModel(String),
     SetEffort(String),
+    SetAutocompact(Option<u64>),
     ListModels,
     CopyCode { text: String, which: String },
     Undo { commit: String, label: String },

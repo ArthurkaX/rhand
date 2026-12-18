@@ -13,6 +13,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line as TextLine, Span as TextSpan};
 use ratatui::widgets::Paragraph;
 
+use crate::compaction;
 use crate::config::EFFORTS;
 use crate::events::Event;
 use crate::history::{Block as MsgBlock, Msg, Role};
@@ -132,6 +133,7 @@ impl Search {
 pub struct App {
     model: String,
     effort: Option<String>,
+    autocompact: Option<u64>,
     provider: String,
     window: u64,
     context: u64,
@@ -200,6 +202,7 @@ impl App {
         Self {
             model,
             effort,
+            autocompact: None,
             provider: String::new(),
             window,
             context: 0,
@@ -316,7 +319,9 @@ impl App {
                             {
                                 continue;
                             }
-                            if text.starts_with("Summary of the work so far:") {
+                            if compaction::is_summary_message(text)
+                                || text.starts_with("Summary of the work so far:")
+                            {
                                 self.notice("context compacted");
                                 continue;
                             }
@@ -427,6 +432,10 @@ impl App {
 
     pub(super) fn set_effort(&mut self, effort: Option<&str>) {
         self.effort = effort.map(str::to_string);
+    }
+
+    pub(super) fn set_autocompact(&mut self, threshold: Option<u64>) {
+        self.autocompact = threshold;
     }
 
     pub(super) fn session_dir(&self) -> &Path {
@@ -753,7 +762,10 @@ impl App {
                 description,
                 detach,
             } => {
-                self.phase = Phase::Running { command: command.clone(), started: Instant::now() };
+                self.phase = Phase::Running {
+                    command: command.clone(),
+                    started: Instant::now(),
+                };
                 // A detached job gets its own line when it starts; it never finishes.
                 if !detach {
                     self.feed.start_tool(n, command, description, detach);
@@ -784,9 +796,7 @@ impl App {
             Event::Prune { n, report } => self.feed.push(Item::Prune { n, report }),
             Event::Compacting { .. } => {}
             Event::Compacted { before, after, .. } => self.feed.push(Item::Notice {
-                text: format!(
-                    "Context nearly full, compacted as a fallback: {before} → ~{after} tokens; original transcript archived"
-                ),
+                text: format!("context compacted: {before} → {after} tokens"),
                 kind: NoticeKind::Note,
             }),
             Event::Meter(meter) => {
@@ -1224,6 +1234,7 @@ impl App {
                     | "undo"
                     | "model"
                     | "effort"
+                    | "autocompact"
                     | "context"
             );
             if waiting && self.busy() {
@@ -1261,6 +1272,7 @@ impl App {
                 "context" => self.requests.push_back(Request::EditContext),
                 "model" => self.model_command(arg),
                 "effort" => self.effort_command(arg),
+                "autocompact" => self.autocompact_command(arg),
                 "status" => self.show_status(),
                 "thinking" => self.thinking_command(arg),
                 "mouse" => {
@@ -1481,6 +1493,35 @@ impl App {
         }
     }
 
+    fn autocompact_command(&mut self, arg: &str) {
+        let arg = arg.trim();
+        if arg.is_empty() {
+            let window = if self.window > 0 {
+                format!(" · context window {}", self.window)
+            } else {
+                String::new()
+            };
+            let state = match self.autocompact {
+                Some(tokens) => format!("{tokens} tokens"),
+                None => "off".to_string(),
+            };
+            self.say(format!("Autocompact: {state}{window}"));
+            return;
+        }
+        if arg.eq_ignore_ascii_case("off") {
+            self.requests.push_back(Request::SetAutocompact(None));
+            return;
+        }
+        match compaction::parse_limit(arg) {
+            Ok(tokens) => self
+                .requests
+                .push_back(Request::SetAutocompact(Some(tokens))),
+            Err(_) => self.say_warn(
+                "Use /autocompact 300k, /autocompact 300000, /autocompact 1m or /autocompact off.",
+            ),
+        }
+    }
+
     fn show_status(&mut self) {
         let pct = if self.window > 0 {
             format!(
@@ -1519,6 +1560,13 @@ impl App {
             ),
             ("Endpoint".to_string(), self.host.clone()),
             ("Context".to_string(), context),
+            (
+                "Autocompact".to_string(),
+                match self.autocompact {
+                    Some(tokens) => format!("{tokens} tokens"),
+                    None => "off".to_string(),
+                },
+            ),
             (
                 "Session".to_string(),
                 self.current_session.display().to_string(),

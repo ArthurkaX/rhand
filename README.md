@@ -77,7 +77,9 @@ before your last message, after a confirmation), `/copy` (the model's last reply
 `/copy N`, `/copy code`), `/context` (open `transcript.json` in `$EDITOR`; valid
 edits are applied with thinking blocks reset), `/model` (a picker; for an
 OpenAI-compatible service the list comes from `GET /models`), `/effort` (a
-reasoning-effort picker) and `/status`. Before every turn rh checkpoints the
+reasoning-effort picker), `/autocompact 300k|1m|off` (past this budget older messages
+are summarized, the last ~20k tokens stay as they are, the old history goes to
+`compaction-NNNN.json`) and `/status`. Before every turn rh checkpoints the
 working folder in a private git repository under
 `${XDG_STATE_HOME:-~/.local/state}/rhand/snapshots/` (with alternates on the
 project's objects, honouring `.gitignore` and skipping files over 1 MiB); it
@@ -125,7 +127,7 @@ model = "gpt-5"
 api_key_env = "OPENAI_API_KEY"     # or api_key = "..."
 ```
 
-Other keys: `theme = "auto" | "dark" | "light"` (the terminal background decides when it is `auto`), `api_key_file = "~/.config/rhand/key"` (the key is read from the file and trimmed; priority is `api_key` > `api_key_file` > `api_key_env`), `context_window`, `compact_at` (0.8), `max_turns` (300), `output_limit` (40000 chars), `default_timeout` (120 s), `price = { input = 4.0, output = 20.0, cache_read = 0.2, cache_write = 5.0 }` in USD per million tokens.
+Other keys: `theme = "auto" | "dark" | "light"` (the terminal background decides when it is `auto`), `api_key_file = "~/.config/rhand/key"` (the key is read from the file and trimmed; priority is `api_key` > `api_key_file` > `api_key_env`), `context_window`, `autocompact = 300000` (or `"off"`; a `/autocompact` choice is remembered and wins over the config, like `/model`; the old `compact_at` is ignored with a warning), `max_turns` (300), `output_limit` (40000 chars), `default_timeout` (120 s), `price = { input = 4.0, output = 20.0, cache_read = 0.2, cache_write = 5.0 }` in USD per million tokens.
 
 `[headers]` is a table of arbitrary HTTP headers sent by every provider with every request, including `GET /models` (for example custom session headers):
 

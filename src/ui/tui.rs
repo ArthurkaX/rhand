@@ -25,16 +25,29 @@ use crate::ui::format::undo_note;
 use crate::ui::overlay::Request;
 use crate::ui::repl::State;
 
+pub struct UiSettings {
+    pub model: String,
+    pub effort: Option<String>,
+    pub autocompact: Option<u64>,
+    pub window: u64,
+    pub host: String,
+}
+
 pub async fn run(
     mut agent: Agent,
     mut rx: UnboundedReceiver<Event>,
-    model: String,
-    effort: Option<String>,
-    window: u64,
+    settings: UiSettings,
     picker: bool,
-    host: String,
 ) -> Result<()> {
+    let UiSettings {
+        model,
+        effort,
+        autocompact,
+        window,
+        host,
+    } = settings;
     let mut app = App::new(model, effort, window, host);
+    app.set_autocompact(autocompact);
     app.set_provider(agent.provider_name());
     app.announce_idle();
     // The banner and the resume notice were queued before the app existed.
@@ -257,6 +270,17 @@ async fn apply_requests(
                 }
                 Err(e) => app.show_error(format!("{e:#}")),
             },
+            Request::SetAutocompact(threshold) => {
+                agent.set_autocompact(threshold);
+                app.set_autocompact(threshold);
+                if let Err(e) = session::remember_autocompact(threshold) {
+                    app.show_error(format!("Saving the autocompact choice: {e:#}"));
+                }
+                match threshold {
+                    Some(tokens) => app.say(format!("Autocompact: {tokens} tokens")),
+                    None => app.say("Autocompact: off"),
+                }
+            }
             Request::CopyCode { text, which } => app.copy_text(&text, &which),
             Request::Undo { commit, label } => match app.undo_snapshot(&commit, &label) {
                 Ok(files) if !files.is_empty() => agent.note(undo_note(&label, &files)),

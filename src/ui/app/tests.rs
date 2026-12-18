@@ -744,6 +744,45 @@ fn status_shows_the_model_context_and_session() {
 }
 
 #[test]
+fn autocompact_command_parses_budgets_and_off_and_shows_the_current_setting() {
+    let mut app = App::new("m".into(), None, 1_000_000, String::new());
+    app.set_autocompact(Some(300_000));
+    app.input.set_text("/autocompact");
+    assert_eq!(app.submit(), Action::None);
+    let text = flat(&mut app);
+    assert!(text.contains("Autocompact: 300000 tokens"), "{text}");
+    assert!(text.contains("context window 1000000"), "{text}");
+
+    app.input.set_text("/autocompact 300k");
+    assert_eq!(app.submit(), Action::None);
+    assert_eq!(
+        app.next_request(),
+        Some(Request::SetAutocompact(Some(300_000)))
+    );
+
+    app.input.set_text("/autocompact 1m");
+    assert_eq!(app.submit(), Action::None);
+    assert_eq!(
+        app.next_request(),
+        Some(Request::SetAutocompact(Some(1_000_000)))
+    );
+
+    app.input.set_text("/autocompact off");
+    assert_eq!(app.submit(), Action::None);
+    assert_eq!(app.next_request(), Some(Request::SetAutocompact(None)));
+
+    app.input.set_text("/autocompact nope");
+    assert_eq!(app.submit(), Action::None);
+    assert!(app.next_request().is_none());
+    assert!(flat(&mut app).contains("Use /autocompact 300k"));
+
+    app.begin_turn("busy");
+    app.input.set_text("/autocompact 300k");
+    assert_eq!(app.submit(), Action::None);
+    assert!(app.next_request().is_none());
+}
+
+#[test]
 fn diff_and_undo_without_a_checkpoint_say_so() {
     let mut app = App::new("m".into(), None, 1000, String::new());
     app.current_session = PathBuf::from("/tmp/rhand-no-checkpoints");

@@ -9,18 +9,15 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::bash::{self, Detached, RunOutcome};
+use crate::compaction::{self, Prepared, Settings};
 use crate::config::{Config, EFFORTS, ProviderKind};
 use crate::events::{Event, Meter, Sink, ToolResult};
 use crate::history::{Block, Msg, Role, est_msg_tokens, est_tokens};
-use crate::llm::provider::{self, Progress, Provider, Reply, ToolChoice, Usage};
+use crate::llm::provider::{self, Progress, Provider, Reply, RequestOptions, ToolChoice, Usage};
 use crate::llm::providers;
 use crate::session::{self, Meta, Session};
 use crate::snapshots::Snapshots;
 use crate::text;
-
-const COMPACT_PROMPT: &str = "Summarize the work so far for a fresh context: the task, what has been done, \
-the current state of the machine and files, and the next steps. Be brief and specific; answer with the \
-summary only.";
 
 #[derive(Deserialize)]
 struct BashInput {
@@ -196,12 +193,18 @@ impl Agent {
         }
         self.persist();
 
+        let mut overflow_compacted = false;
         for _ in 1..=self.cfg.max_turns {
-            self.maybe_compact().await?;
+            if !overflow_compacted {
+                self.compact_context(false).await?;
+            }
 
             let mut retried_thinking = false;
             let reply = loop {
-                match self.complete(ToolChoice::Auto).await {
+                match self
+                    .complete(RequestOptions::normal(ToolChoice::Auto))
+                    .await
+                {
                     Ok(r) => break r,
                     Err(e) if !retried_thinking && is_thinking_error(&e) => {
                         self.emit(Event::Notice(
@@ -211,9 +214,24 @@ impl Agent {
                         self.drop_thinking();
                         retried_thinking = true;
                     }
+                    Err(e) if compaction::overflow(&e) => {
+                        if !overflow_compacted && self.compact_context(true).await? {
+                            overflow_compacted = true;
+                            continue;
+                        }
+                        let window = if self.cfg.context_window > 0 {
+                            format!(" of {} tokens", self.cfg.context_window)
+                        } else {
+                            String::new()
+                        };
+                        return Err(e.context(format!(
+                            "the context no longer fits the model's window{window}"
+                        )));
+                    }
                     Err(e) => return Err(e),
                 }
             };
+            overflow_compacted = false;
 
             if reply.stop_reason.as_deref() == Some("refusal") {
                 let text = reply.text();
@@ -261,10 +279,22 @@ impl Agent {
             let meter_line = meter.line();
 
             if tool_uses.is_empty() {
+                // Like freehand, every reply is followed by the meter, the final one too,
+                // so the next task starts after it.
+                let mut blocks = Vec::new();
                 if truncated {
-                    self.history.push(Msg::user_text(
-                        "Your last reply was cut off by max_tokens. Continue from where it stopped.",
+                    blocks.push(Block::Text(
+                        "Your last reply was cut off by max_tokens. Continue from where it stopped."
+                            .into(),
                     ));
+                }
+                blocks.push(Block::Text(meter_line));
+                self.history.push(Msg {
+                    role: Role::User,
+                    blocks,
+                });
+                self.persist();
+                if truncated {
                     continue;
                 }
                 self.emit(Event::Meter(meter));
@@ -299,7 +329,7 @@ impl Agent {
     }
 
     /// One provider request, streaming the reply's text to the sink.
-    async fn complete(&mut self, tools: ToolChoice) -> Result<Reply> {
+    async fn complete(&mut self, options: RequestOptions) -> Result<Reply> {
         let mut printed = false;
         let sink = Arc::clone(&self.sink);
         let tool_description = provider::tool_description(
@@ -313,7 +343,7 @@ impl Agent {
                 &self.system,
                 &tool_description,
                 &self.history,
-                tools,
+                options,
                 &mut |event: Progress<'_>| {
                     let mut sink = match sink.lock() {
                         Ok(sink) => sink,
@@ -621,64 +651,118 @@ impl Agent {
         self.history.retain(|m| !m.blocks.is_empty());
     }
 
-    /// Forgets the older half of all tool results (used when compaction is too long).
-    fn forget_older_half(&mut self) -> String {
-        let mut ids = Vec::new();
-        for msg in &self.history {
-            for b in &msg.blocks {
-                if let Block::ToolResult { n, .. } = b {
-                    ids.push(*n);
-                }
-            }
-        }
-        let half = ids.len() / 2;
-        ids.truncate(half);
-        self.forget(&ids, None)
-    }
-
-    fn estimated_context(&self) -> u64 {
-        let from = self.measured_at.min(self.history.len());
-        let added: u64 = self.history[from..].iter().map(est_msg_tokens).sum();
-        self.last_context + added
-    }
-
-    async fn maybe_compact(&mut self) -> Result<()> {
-        let estimated = self.estimated_context();
-        let limit = (self.cfg.context_window as f64 * self.cfg.compact_at) as u64;
-        if estimated <= limit {
-            return Ok(());
-        }
-        self.emit(Event::Compacting {
-            estimated,
-            limit,
-            percent: (self.cfg.compact_at * 100.0).round() as u8,
-            window: self.cfg.context_window,
-        });
-
-        let mut retried = false;
-        loop {
-            let mut probe = self.history.clone();
-            probe.push(Msg::user_text(COMPACT_PROMPT));
-            let sink = Arc::clone(&self.sink);
+    fn context_tokens(&self) -> u64 {
+        if self.last_context > 0 && self.measured_at <= self.history.len() {
+            let added: u64 = self.history[self.measured_at..]
+                .iter()
+                .map(est_msg_tokens)
+                .sum();
+            self.last_context.saturating_add(added)
+        } else {
             let tool_description = provider::tool_description(
                 &provider::current_user(),
                 &self.cwd,
                 self.cfg.default_timeout,
             );
-            match self
+            let schema = format!("{}{}", tool_description, provider::tool_parameters());
+            est_tokens(&self.system)
+                + est_tokens(&schema)
+                + compaction::estimate_history(&self.history)
+        }
+    }
+
+    fn compaction_settings(&self) -> Settings {
+        Settings {
+            enabled: self.cfg.autocompact.is_some(),
+            threshold_tokens: self.cfg.autocompact,
+            ..Settings::default()
+        }
+    }
+
+    fn compaction_failed(&mut self, error: impl Into<String>) {
+        self.emit(Event::Notice(format!(
+            "compaction failed: {}",
+            error.into()
+        )));
+    }
+
+    fn archive_history(&self) -> Result<PathBuf> {
+        let mut n = 1u32;
+        let path = loop {
+            let candidate = self.session.dir.join(format!("compaction-{n:04}.json"));
+            if !candidate.exists() {
+                break candidate;
+            }
+            n += 1;
+        };
+        let bytes = serde_json::to_vec(&serde_json::json!({"items": self.history}))
+            .context("serializing the old history")?;
+        std::fs::write(&path, bytes).with_context(|| format!("writing {}", path.display()))?;
+        Ok(path)
+    }
+
+    async fn compact_context(&mut self, force: bool) -> Result<bool> {
+        let window = (self.cfg.context_window > 0).then_some(self.cfg.context_window);
+        let settings = self.compaction_settings();
+        let before = self.context_tokens();
+        let limit = compaction::threshold(window, &settings);
+        if !force && limit.is_none_or(|limit| before <= limit) {
+            return Ok(false);
+        }
+        let Some(prepared) = compaction::prepare(&self.history, settings.keep_recent_tokens) else {
+            return Ok(false);
+        };
+        let percent = limit
+            .filter(|_| self.cfg.context_window > 0)
+            .map(|limit| (limit.saturating_mul(100) / self.cfg.context_window).min(255) as u8)
+            .unwrap_or(0);
+        self.emit(Event::Compacting {
+            estimated: before,
+            limit: limit.unwrap_or(0),
+            percent,
+            window: self.cfg.context_window,
+        });
+
+        let Prepared {
+            previous,
+            history,
+            prefix,
+            kept,
+        } = prepared;
+        let mut tasks = Vec::new();
+        if !history.is_empty() || !previous.is_empty() {
+            tasks.push((history, previous, false));
+        }
+        if !prefix.is_empty() {
+            tasks.push((prefix, String::new(), true));
+        }
+
+        let mut parts = Vec::new();
+        for (messages, previous, split) in tasks {
+            let content = compaction::prompt(&messages, &previous, split);
+            let user = Msg::user_text(content);
+            let request_tokens = est_tokens(compaction::SYSTEM) + est_msg_tokens(&user);
+            let Some(cap) = compaction::summary_cap(self.cfg.max_tokens, window, request_tokens)
+            else {
+                self.compaction_failed("not enough context space to generate a summary");
+                return Ok(false);
+            };
+            let sink = Arc::clone(&self.sink);
+            let reply = self
                 .provider
                 .complete(
-                    &self.system,
-                    &tool_description,
-                    &probe,
-                    ToolChoice::None,
+                    compaction::SYSTEM,
+                    "",
+                    std::slice::from_ref(&user),
+                    RequestOptions::summary(cap),
                     &mut |event: Progress<'_>| {
                         let mut sink = match sink.lock() {
                             Ok(sink) => sink,
                             Err(poisoned) => poisoned.into_inner(),
                         };
-                        // Compaction shows no text, but retries must still be reported.
+                        // The summary itself is not streamed into the feed.
                         match event {
+                            Progress::Text(_) => {}
                             Progress::Notice(notice) => {
                                 sink.emit(Event::Notice(notice.to_string()))
                             }
@@ -686,43 +770,71 @@ impl Agent {
                                 seconds,
                                 text: text.to_string(),
                             }),
-                            Progress::Text(_) => {}
                         }
                     },
                 )
-                .await
-            {
+                .await;
+            match reply {
                 Ok(reply) => {
+                    self.total.plus(reply.usage);
                     let summary = reply.text().trim().to_string();
-                    if summary.is_empty() {
-                        bail!("compaction returned an empty summary");
+                    let calls = reply
+                        .blocks
+                        .iter()
+                        .any(|block| matches!(block, Block::ToolUse { .. }));
+                    let incomplete = matches!(
+                        reply.stop_reason.as_deref(),
+                        Some("max_tokens" | "refusal" | "model_context_window_exceeded")
+                    );
+                    if summary.is_empty() || calls || incomplete {
+                        self.persist();
+                        self.compaction_failed(
+                            "the summary was empty, incomplete, refused, or contained tool calls",
+                        );
+                        return Ok(false);
                     }
-                    self.history = vec![
-                        Msg::user_text(self.task.clone()),
-                        Msg::user_text(format!("Summary of the work so far:\n\n{summary}")),
-                    ];
-                    self.last_context = 0;
-                    self.measured_at = 0;
-                    let after: u64 = self.history.iter().map(est_msg_tokens).sum();
+                    let mut part = String::new();
+                    if split {
+                        part.push_str("## Current Task (Early Messages)\n");
+                    }
+                    part.push_str(&summary);
+                    parts.push(part);
+                }
+                Err(e) => {
                     self.persist();
-                    self.emit(Event::Compacted {
-                        before: estimated,
-                        after,
-                        summary_chars: summary.len(),
-                    });
-                    return Ok(());
+                    self.compaction_failed(format!("{e:#}"));
+                    return Ok(false);
                 }
-                Err(e) if !retried && is_length_error(&e) => {
-                    self.emit(Event::Notice(
-                        "compaction request is too long: forgetting older outputs".into(),
-                    ));
-                    let report = self.forget_older_half();
-                    self.emit(Event::Notice(report));
-                    retried = true;
-                }
-                Err(e) => return Err(e),
             }
         }
+
+        let summary = parts.join("\n\n");
+        let replacement: Vec<Msg> = std::iter::once(Msg::user_text(format!(
+            "{}{}{}",
+            compaction::PREFIX,
+            summary,
+            compaction::SUFFIX
+        )))
+        .chain(kept)
+        .collect();
+        if summary.is_empty()
+            || compaction::estimate_history(&replacement)
+                >= compaction::estimate_history(&self.history)
+        {
+            self.compaction_failed("the summary would not reduce the context");
+            return Ok(false);
+        }
+        if let Err(e) = self.archive_history() {
+            self.compaction_failed(format!("could not archive the old history: {e:#}"));
+            return Ok(false);
+        }
+        self.history = replacement;
+        self.last_context = 0;
+        self.measured_at = 0;
+        let after = self.context_tokens();
+        self.persist();
+        self.emit(Event::Compacted { before, after });
+        Ok(true)
     }
 
     fn reap_jobs(&mut self) {
@@ -871,6 +983,11 @@ impl Agent {
         Ok(())
     }
 
+    /// Sets the rolling compaction threshold (`None` disables it).
+    pub fn set_autocompact(&mut self, threshold: Option<u64>) {
+        self.cfg.autocompact = threshold;
+    }
+
     /// Queues a harness note for the model; it goes before the next user message.
     pub fn note(&mut self, text: impl Into<String>) {
         self.notes.push(text.into());
@@ -890,8 +1007,8 @@ impl Agent {
         self.history = cleaned;
         self.calls = max_call(&self.history);
         self.task = first_task(&self.history);
-        self.measured_at = self.history.len();
-        self.last_context = self.history.iter().map(est_msg_tokens).sum();
+        self.measured_at = 0;
+        self.last_context = 0;
         self.notes.push(format!(
             "[harness] loaded your edited transcript.json ({before} -> {after} messages)."
         ));
@@ -969,6 +1086,7 @@ impl Agent {
                     && !session::is_context_block(text)
                     && !text.starts_with("[meter] ")
                     && !text.starts_with("[harness] ")
+                    && !compaction::is_summary_message(text)
                     && !text.starts_with("Summary of the work so far:")
                     && !text.starts_with("Your last reply was cut off")
                 {
@@ -1002,7 +1120,7 @@ impl Agent {
             .filter(|m| m.role == Role::Assistant)
             .count() as u32;
         self.last_context = 0;
-        self.measured_at = self.history.len();
+        self.measured_at = 0;
         self.calls = max_call(&self.history);
         self.task = first_task(&self.history);
         self.persist();
@@ -1146,6 +1264,7 @@ fn first_task(history: &[Msg]) -> String {
                 && !session::is_context_block(text)
                 && !text.starts_with("[meter] ")
                 && !text.starts_with("[harness] ")
+                && !compaction::is_summary_message(text)
                 && !text.starts_with("Summary of the work so far:")
                 && !text.starts_with("Your last reply was cut off")
             {
@@ -1172,19 +1291,6 @@ fn max_call(history: &[Msg]) -> u32 {
 fn is_thinking_error(e: &anyhow::Error) -> bool {
     let text = format!("{e:#}").to_lowercase();
     text.contains("400") && (text.contains("signature") || text.contains("thinking"))
-}
-
-fn is_length_error(e: &anyhow::Error) -> bool {
-    let text = format!("{e:#}").to_lowercase();
-    [
-        "too long",
-        "context length",
-        "maximum context",
-        "context_length_exceeded",
-        "exceeds the maximum",
-    ]
-    .iter()
-    .any(|needle| text.contains(needle))
 }
 
 /// The text of the reply's thinking blocks, if the provider sent any.
@@ -1235,6 +1341,63 @@ mod tests {
             notes: Vec::new(),
             snap_warned: false,
         }
+    }
+
+    struct StubProvider {
+        blocks: Vec<Block>,
+        stop_reason: Option<String>,
+        usage: Usage,
+    }
+
+    impl StubProvider {
+        fn text(text: &str) -> Self {
+            Self {
+                blocks: vec![Block::Text(text.into())],
+                stop_reason: Some("end_turn".into()),
+                usage: Usage {
+                    input: 10,
+                    output: 20,
+                    ..Usage::default()
+                },
+            }
+        }
+    }
+
+    impl Provider for StubProvider {
+        fn complete<'a>(
+            &'a self,
+            _system: &'a str,
+            _tool_description: &'a str,
+            _history: &'a [Msg],
+            _options: RequestOptions,
+            _progress: &'a mut dyn FnMut(Progress<'_>),
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Reply>> + 'a>> {
+            let blocks = self.blocks.clone();
+            let stop_reason = self.stop_reason.clone();
+            let usage = self.usage;
+            Box::pin(async move {
+                Ok(Reply {
+                    blocks,
+                    stop_reason,
+                    usage,
+                })
+            })
+        }
+    }
+
+    fn compaction_history() -> Vec<Msg> {
+        vec![
+            Msg::user_text("a".repeat(80_000)),
+            Msg {
+                role: Role::Assistant,
+                blocks: vec![Block::Text("old answer".into())],
+            },
+            Msg::user_text("b".repeat(80_000)),
+            Msg {
+                role: Role::Assistant,
+                blocks: vec![Block::Text("new answer".into())],
+            },
+        ]
     }
 
     fn temp_agent(name: &str) -> (Agent, PathBuf) {
@@ -1447,37 +1610,18 @@ mod tests {
     }
 
     #[test]
-    fn forget_older_half_keeps_the_newer_results() {
-        let mut a = agent();
-        a.history.push(Msg {
-            role: Role::User,
-            blocks: vec![
-                result(1, "1"),
-                result(2, "2"),
-                result(3, "3"),
-                result(4, "4"),
-            ],
-        });
-        a.forget_older_half();
-        assert_eq!(content_of(&a, 1).as_deref(), Some("[#1 forgotten]"));
-        assert_eq!(content_of(&a, 2).as_deref(), Some("[#2 forgotten]"));
-        assert_eq!(content_of(&a, 3).as_deref(), Some("3"));
-        assert_eq!(content_of(&a, 4).as_deref(), Some("4"));
-    }
-
-    #[test]
     fn estimates_context_from_last_measurement() {
         let mut a = agent();
         a.history.push(Msg::user_text("first"));
         a.last_context = 1000;
         a.measured_at = 1;
-        assert_eq!(a.estimated_context(), 1000);
+        assert_eq!(a.context_tokens(), 1000);
         a.history.push(Msg::user_text("x".repeat(400)));
-        assert_eq!(a.estimated_context(), 1000 + est_msg_tokens(&a.history[1]));
+        assert_eq!(a.context_tokens(), 1000 + est_msg_tokens(&a.history[1]));
     }
 
     #[test]
-    fn detects_thinking_and_length_errors() {
+    fn detects_thinking_errors() {
         let thinking = anyhow::anyhow!(
             "Anthropic returned 400 Bad Request: invalid `signature` in `thinking` block"
         );
@@ -1485,15 +1629,14 @@ mod tests {
         assert!(!is_thinking_error(&anyhow::anyhow!(
             "Anthropic returned 500: oops"
         )));
+    }
 
-        let length = anyhow::anyhow!(
-            "OpenAI returned 400: This model's maximum context length is 8192 tokens"
-        );
-        assert!(is_length_error(&length));
-        assert!(is_length_error(&anyhow::anyhow!(
-            "Anthropic returned 400: prompt is too long"
-        )));
-        assert!(!is_length_error(&anyhow::anyhow!("connection reset")));
+    #[test]
+    fn context_falls_back_to_an_estimate_without_usage() {
+        let mut a = agent();
+        a.history.push(Msg::user_text("x".repeat(400)));
+        a.last_context = 0;
+        assert!(a.context_tokens() >= 100);
     }
 
     #[test]
@@ -1726,6 +1869,87 @@ mod tests {
                 .iter()
                 .all(|m| m.blocks.iter().all(|b| !matches!(b, Block::Thinking(_))))
         );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn compaction_replaces_old_history_and_archives_it() {
+        let (mut a, root) = temp_agent("compact-ok");
+        a.cfg.autocompact = Some(1);
+        a.history = compaction_history();
+        let original = a.history.clone();
+        a.provider = Box::new(StubProvider::text("short summary"));
+
+        assert!(a.compact_context(false).await.unwrap());
+        assert_eq!(a.history.len(), 3);
+        assert!(compaction::is_summary_message(&compaction::text(
+            &a.history[0]
+        )));
+        assert!(compaction::text(&a.history[0]).contains("short summary"));
+        assert_eq!(compaction::text(&a.history[1]), "b".repeat(80_000));
+        assert_eq!(a.total.input, 10);
+        assert_eq!(a.total.output, 20);
+
+        let archive = a.session.dir.join("compaction-0001.json");
+        assert!(archive.is_file());
+        let archived: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&archive).unwrap()).unwrap();
+        assert_eq!(archived["items"].as_array().unwrap().len(), original.len());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn compaction_keeps_history_when_summary_does_not_reduce_it() {
+        let (mut a, root) = temp_agent("compact-too-big");
+        a.cfg.autocompact = Some(1);
+        a.history = compaction_history();
+        let original_len = a.history.len();
+        a.provider = Box::new(StubProvider::text(&"s".repeat(300_000)));
+
+        assert!(!a.compact_context(false).await.unwrap());
+        assert_eq!(a.history.len(), original_len);
+        assert!(!compaction::is_summary_message(&compaction::text(
+            &a.history[0]
+        )));
+        assert!(!a.session.dir.join("compaction-0001.json").exists());
+        assert_eq!(a.total.output, 20);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn final_reply_is_followed_by_the_meter() {
+        let (mut a, root) = temp_agent("final-meter");
+        a.provider = Box::new(StubProvider::text("done"));
+        assert_eq!(a.run("task".into()).await.unwrap(), "done");
+        let last = a.history.last().unwrap();
+        assert_eq!(last.role, Role::User);
+        assert!(compaction::text(last).starts_with("[harness] turn 1 |"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn compaction_rejects_summaries_with_tool_calls() {
+        let (mut a, root) = temp_agent("compact-tools");
+        a.cfg.autocompact = Some(1);
+        a.history = compaction_history();
+        a.provider = Box::new(StubProvider {
+            blocks: vec![
+                Block::Text("summary".into()),
+                Block::ToolUse {
+                    id: "c1".into(),
+                    name: "bash".into(),
+                    input: serde_json::json!({"command": "ls"}),
+                },
+            ],
+            stop_reason: Some("tool_use".into()),
+            usage: Usage::default(),
+        });
+
+        assert!(!a.compact_context(false).await.unwrap());
+        assert_eq!(a.history.len(), 4);
+        assert!(!compaction::is_summary_message(&compaction::text(
+            &a.history[0]
+        )));
         let _ = std::fs::remove_dir_all(root);
     }
 }

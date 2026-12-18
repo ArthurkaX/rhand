@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 use crate::config::Config;
 use crate::history::{Block, Msg};
-use crate::llm::provider::{self, Provider, Reply, ToolChoice, Usage};
+use crate::llm::provider::{self, Provider, Reply, RequestOptions, ToolChoice, Usage};
 use crate::llm::sse::SseParser;
 
 pub struct Anthropic {
@@ -27,10 +27,10 @@ impl Provider for Anthropic {
         system: &'a str,
         tool_description: &'a str,
         history: &'a [Msg],
-        tools: ToolChoice,
+        options: RequestOptions,
         progress: &'a mut dyn FnMut(provider::Progress<'_>),
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Reply>> + 'a>> {
-        Box::pin(self.complete_inner(system, tool_description, history, tools, progress))
+        Box::pin(self.complete_inner(system, tool_description, history, options, progress))
     }
 }
 
@@ -40,11 +40,11 @@ impl Anthropic {
         system: &str,
         tool_description: &str,
         history: &[Msg],
-        tools: ToolChoice,
+        options: RequestOptions,
         progress: &mut dyn FnMut(provider::Progress<'_>),
     ) -> Result<Reply> {
         let url = format!("{}/v1/messages", self.cfg.base_url);
-        let body = build_body(&self.cfg, system, tool_description, history, tools);
+        let body = build_body(&self.cfg, system, tool_description, history, options);
         let payload = serde_json::to_vec(&body).context("serializing request")?;
         let hdrs = headers(&self.cfg)?;
         let resp =
@@ -153,22 +153,27 @@ pub fn build_body(
     system: &str,
     tool_description: &str,
     history: &[Msg],
-    tools: ToolChoice,
+    options: RequestOptions,
 ) -> Value {
+    let tools = if options.include_tools {
+        json!([{
+            "name": "bash",
+            "description": tool_description,
+            "input_schema": provider::tool_parameters(),
+        }])
+    } else {
+        json!([])
+    };
     let mut body = json!({
         "model": cfg.model,
-        "max_tokens": cfg.max_tokens,
+        "max_tokens": options.max_tokens.unwrap_or(cfg.max_tokens),
         "system": [{
             "type": "text",
             "text": system,
             "cache_control": {"type": "ephemeral"},
         }],
         "messages": messages_json(history),
-        "tools": [{
-            "name": "bash",
-            "description": tool_description,
-            "input_schema": provider::tool_parameters(),
-        }],
+        "tools": tools,
         "stream": true,
         "thinking": {"type": "adaptive"},
     });
@@ -178,7 +183,7 @@ pub fn build_body(
     if is_official(&cfg.base_url) {
         body["fallbacks"] = json!("default");
     }
-    if tools == ToolChoice::None {
+    if options.include_tools && options.tools == ToolChoice::None {
         body["tool_choice"] = json!({"type": "none"});
     }
     body
@@ -489,7 +494,7 @@ mod tests {
             "sys",
             "bash tool",
             &[Msg::user_text("hi")],
-            ToolChoice::Auto,
+            RequestOptions::normal(ToolChoice::Auto),
         );
         assert!(body.get("temperature").is_none());
         assert!(body.get("top_p").is_none());
@@ -506,7 +511,7 @@ mod tests {
             "sys",
             "bash tool",
             &[Msg::user_text("hi")],
-            ToolChoice::Auto,
+            RequestOptions::normal(ToolChoice::Auto),
         );
         assert!(body.get("fallbacks").is_none());
     }
@@ -633,5 +638,24 @@ mod tests {
             }
             other => panic!("unexpected third block: {other:?}"),
         }
+    }
+
+    #[test]
+    fn summary_body_has_no_bash_tool_and_uses_the_summary_cap() {
+        let cfg = crate::config::test_config();
+        let prompt = "<conversation>\n[User]: hi\n</conversation>\n\nFORMAT";
+        let body = build_body(
+            &cfg,
+            crate::compaction::SYSTEM,
+            "",
+            &[Msg::user_text(prompt)],
+            RequestOptions::summary(16_384),
+        );
+        assert_eq!(body["max_tokens"], 16_384);
+        assert_eq!(body["tools"], json!([]));
+        assert!(body.get("tool_choice").is_none());
+        assert_eq!(body["system"][0]["text"], crate::compaction::SYSTEM);
+        assert_eq!(body["messages"][0]["content"][0]["text"], prompt);
+        assert_eq!(body["thinking"]["type"], "adaptive");
     }
 }

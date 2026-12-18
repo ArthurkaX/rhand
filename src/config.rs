@@ -2,12 +2,82 @@
 
 use anyhow::{Context, Result, bail};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 /// Reasoning effort levels offered by `/effort` when the service publishes none.
 pub const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
+/// `/autocompact` choice or `autocompact` config value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Autocompact {
+    Off,
+    Limit(u64),
+}
+
+impl Autocompact {
+    pub fn threshold(self) -> Option<u64> {
+        match self {
+            Self::Off => None,
+            Self::Limit(tokens) => Some(tokens),
+        }
+    }
+}
+
+impl Serialize for Autocompact {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        match self {
+            Self::Off => serializer.serialize_str("off"),
+            Self::Limit(tokens) => serializer.serialize_u64(*tokens),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Autocompact {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct Visitor;
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = Autocompact;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a positive token budget or \"off\"")
+            }
+            fn visit_u64<E: serde::de::Error>(
+                self,
+                value: u64,
+            ) -> std::result::Result<Self::Value, E> {
+                if value == 0 {
+                    Err(E::custom("autocompact must be positive or \"off\""))
+                } else {
+                    Ok(Autocompact::Limit(value))
+                }
+            }
+            fn visit_i64<E: serde::de::Error>(
+                self,
+                value: i64,
+            ) -> std::result::Result<Self::Value, E> {
+                if value <= 0 {
+                    Err(E::custom("autocompact must be positive or \"off\""))
+                } else {
+                    Ok(Autocompact::Limit(value as u64))
+                }
+            }
+            fn visit_str<E: serde::de::Error>(
+                self,
+                value: &str,
+            ) -> std::result::Result<Self::Value, E> {
+                if value.eq_ignore_ascii_case("off") {
+                    Ok(Autocompact::Off)
+                } else {
+                    Err(E::custom(
+                        "autocompact must be a positive token budget or \"off\"",
+                    ))
+                }
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -53,7 +123,9 @@ pub struct File {
     effort: Option<String>,
     theme: Option<String>,
     context_window: Option<u64>,
-    compact_at: Option<f64>,
+    autocompact: Option<Autocompact>,
+    /// Old key, ignored with a warning; use `autocompact`.
+    compact_at: Option<toml::Value>,
     max_turns: Option<u32>,
     output_limit: Option<usize>,
     default_timeout: Option<u64>,
@@ -74,11 +146,9 @@ pub struct Config {
     pub effort: Option<String>,
     /// "auto" (the terminal background), "dark" or "light".
     pub theme: Option<String>,
-    #[allow(dead_code)] // used by fallback compaction in step 3
     pub context_window: u64,
-    /// Fraction of `context_window` at which fallback compaction runs.
-    #[allow(dead_code)] // used by fallback compaction in step 3
-    pub compact_at: f64,
+    /// Rolling compaction threshold; `None` means disabled (window fallback only).
+    pub autocompact: Option<u64>,
     pub max_turns: u32,
     /// Max characters of tool output kept in history (head + tail).
     pub output_limit: usize,
@@ -167,6 +237,10 @@ pub fn load(
         ProviderKind::Anthropic if model != "claude-haiku-4-5" => 1_000_000,
         _ => 128_000,
     });
+    if file.compact_at.is_some() {
+        eprintln!("[rh] warning: compact_at is ignored; use autocompact = 300000 or \"off\"");
+    }
+    let autocompact = file.autocompact.and_then(Autocompact::threshold);
 
     Ok(Config {
         provider,
@@ -183,7 +257,7 @@ pub fn load(
         effort: file.effort.or(Some("high".into())),
         theme,
         context_window,
-        compact_at: file.compact_at.unwrap_or(0.8),
+        autocompact,
         max_turns: file.max_turns.unwrap_or(300),
         output_limit: file.output_limit.unwrap_or(40_000),
         default_timeout: file.default_timeout.unwrap_or(120),
@@ -252,7 +326,7 @@ pub fn test_config() -> Config {
         effort: Some("high".into()),
         theme: None,
         context_window: 1_000_000,
-        compact_at: 0.8,
+        autocompact: None,
         max_turns: 300,
         output_limit: 40_000,
         default_timeout: 120,
@@ -404,5 +478,33 @@ mod tests {
         assert_eq!(expand_tilde("~"), home());
         assert_eq!(expand_tilde("/abs/key"), PathBuf::from("/abs/key"));
         assert_eq!(expand_tilde("keys/~mid"), PathBuf::from("keys/~mid"));
+    }
+
+    #[test]
+    fn reads_autocompact_budget_and_off_and_ignores_compact_at() {
+        let cfg = temp(
+            "autocompact.toml",
+            "provider = \"openai\"\nmodel = \"gpt-5\"\napi_key = \"k\"\nautocompact = 300000\n",
+        );
+        assert_eq!(load_file(&cfg).unwrap().autocompact, Some(300_000));
+        let _ = std::fs::remove_file(cfg);
+        let off = temp(
+            "autocompact-off.toml",
+            "provider = \"openai\"\nmodel = \"gpt-5\"\napi_key = \"k\"\nautocompact = \"off\"\n",
+        );
+        assert_eq!(load_file(&off).unwrap().autocompact, None);
+        let _ = std::fs::remove_file(off);
+        let old = temp(
+            "compact-at.toml",
+            "provider = \"openai\"\nmodel = \"gpt-5\"\napi_key = \"k\"\ncompact_at = 0.8\n",
+        );
+        assert_eq!(load_file(&old).unwrap().autocompact, None);
+        let _ = std::fs::remove_file(old);
+        let bad = temp(
+            "autocompact-bad.toml",
+            "provider = \"openai\"\nmodel = \"gpt-5\"\napi_key = \"k\"\nautocompact = \"soon\"\n",
+        );
+        assert!(load_file(&bad).is_err());
+        let _ = std::fs::remove_file(bad);
     }
 }

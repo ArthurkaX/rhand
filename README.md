@@ -24,7 +24,7 @@ Options: `-c, --config <path>`, `-p, --provider anthropic|openai`, `-m, --model 
 provider = "anthropic"
 model = "claude-opus-5-5"          # default
 # base_url = "https://api.anthropic.com"
-# api_key = "..."                  # or api_key_env, default ANTHROPIC_API_KEY
+# api_key = "..."                  # or api_key_file / api_key_env, default ANTHROPIC_API_KEY
 # max_tokens = 32000
 # effort = "high"                  # output_config.effort
 ```
@@ -37,7 +37,7 @@ model = "gpt-5"
 api_key_env = "OPENAI_API_KEY"     # or api_key = "..."
 ```
 
-Other keys: `context_window`, `compact_at` (0.8), `max_turns` (300), `output_limit` (20000 chars), `default_timeout` (120 s), `price = { input = 4.0, output = 20.0, cache_read = 0.2, cache_write = 5.0 }` in USD per million tokens.
+Other keys: `api_key_file = "~/.config/rhand/key"` (the key is read from the file and trimmed; priority is `api_key` > `api_key_file` > `api_key_env`), `context_window`, `compact_at` (0.8), `max_turns` (300), `output_limit` (20000 chars), `default_timeout` (120 s), `price = { input = 4.0, output = 20.0, cache_read = 0.2, cache_write = 5.0 }` in USD per million tokens.
 
 ## The tool
 

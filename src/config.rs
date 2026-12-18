@@ -42,6 +42,7 @@ pub struct File {
     model: Option<String>,
     base_url: Option<String>,
     api_key: Option<String>,
+    api_key_file: Option<String>,
     api_key_env: Option<String>,
     max_tokens: Option<u32>,
     effort: Option<String>,
@@ -108,14 +109,17 @@ pub fn load(path: Option<PathBuf>, provider: Option<ProviderKind>, model: Option
     let env_name = file.api_key_env.clone().unwrap_or_else(|| def_env.to_string());
     let (api_key, auth_bearer) = match file.api_key {
         Some(k) => (k, false),
-        None => match std::env::var(&env_name) {
-            Ok(k) => (k, env_name == "ANTHROPIC_AUTH_TOKEN"),
-            Err(_) => match provider {
-                ProviderKind::Anthropic => match std::env::var("ANTHROPIC_AUTH_TOKEN") {
-                    Ok(k) => (k, true),
-                    Err(_) => (String::new(), false),
+        None => match file.api_key_file {
+            Some(path) => (read_key_file(&path)?, false),
+            None => match std::env::var(&env_name) {
+                Ok(k) => (k, env_name == "ANTHROPIC_AUTH_TOKEN"),
+                Err(_) => match provider {
+                    ProviderKind::Anthropic => match std::env::var("ANTHROPIC_AUTH_TOKEN") {
+                        Ok(k) => (k, true),
+                        Err(_) => (String::new(), false),
+                    },
+                    ProviderKind::Openai => (String::new(), false),
                 },
-                ProviderKind::Openai => (String::new(), false),
             },
         },
     };
@@ -143,6 +147,25 @@ pub fn load(path: Option<PathBuf>, provider: Option<ProviderKind>, model: Option
         default_timeout: file.default_timeout.unwrap_or(120),
         price,
     })
+}
+
+/// Expands a leading `~` to the home directory.
+fn expand_tilde(path: &str) -> PathBuf {
+    if path == "~" {
+        return home();
+    }
+    match path.strip_prefix("~/") {
+        Some(rest) => home().join(rest),
+        None => PathBuf::from(path),
+    }
+}
+
+/// Reads an API key from a file, trimming trailing whitespace and newlines.
+fn read_key_file(path: &str) -> Result<String> {
+    let path = expand_tilde(path);
+    let key = std::fs::read_to_string(&path)
+        .with_context(|| format!("reading api_key_file {}", path.display()))?;
+    Ok(key.trim().to_string())
 }
 
 fn known_price(model: &str) -> Option<Price> {
@@ -179,10 +202,74 @@ pub fn test_config() -> Config {
 mod tests {
     use super::*;
 
+    fn temp(name: &str, body: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("rh-config-{}-{name}", std::process::id()));
+        std::fs::write(&path, body).unwrap();
+        path
+    }
+
+    fn load_file(cfg: &std::path::Path) -> Result<Config> {
+        load(Some(cfg.to_path_buf()), None, None)
+    }
+
     #[test]
     fn parses_provider_names() {
         assert_eq!("anthropic".parse::<ProviderKind>().unwrap(), ProviderKind::Anthropic);
         assert_eq!("openai".parse::<ProviderKind>().unwrap(), ProviderKind::Openai);
         assert!("other".parse::<ProviderKind>().is_err());
+    }
+
+    #[test]
+    fn reads_api_key_file_and_trims_it() {
+        let path = temp("key", "  sk-from-file\n\n");
+        assert_eq!(read_key_file(&path.display().to_string()).unwrap(), "sk-from-file");
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn api_key_beats_file_and_env() {
+        let path = temp(
+            "priority-key.toml",
+            "provider = \"openai\"\nmodel = \"gpt-5\"\napi_key = \"inline\"\n\
+             api_key_file = \"/nonexistent/rhand-key\"\napi_key_env = \"PATH\"\n",
+        );
+        // The unreadable file is never touched, so no error either.
+        assert_eq!(load_file(&path).unwrap().api_key, "inline");
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn api_key_file_beats_env() {
+        let key = temp("priority-file-key", "sk-from-file\n");
+        let cfg = temp(
+            "priority-file.toml",
+            &format!(
+                "provider = \"openai\"\nmodel = \"gpt-5\"\napi_key_file = {:?}\napi_key_env = \"PATH\"\n",
+                key.display().to_string()
+            ),
+        );
+        assert_eq!(load_file(&cfg).unwrap().api_key, "sk-from-file");
+        let _ = std::fs::remove_file(key);
+        let _ = std::fs::remove_file(cfg);
+    }
+
+    #[test]
+    fn unreadable_api_key_file_reports_the_path() {
+        let cfg = temp(
+            "missing-key.toml",
+            "provider = \"openai\"\nmodel = \"gpt-5\"\napi_key_file = \"/nonexistent/rhand-key\"\n",
+        );
+        let err = load_file(&cfg).unwrap_err().to_string();
+        assert!(err.contains("/nonexistent/rhand-key"), "{err}");
+        assert!(err.contains("api_key_file"), "{err}");
+        let _ = std::fs::remove_file(cfg);
+    }
+
+    #[test]
+    fn expands_leading_tilde_only() {
+        assert_eq!(expand_tilde("~/keys/anthropic"), home().join("keys/anthropic"));
+        assert_eq!(expand_tilde("~"), home());
+        assert_eq!(expand_tilde("/abs/key"), PathBuf::from("/abs/key"));
+        assert_eq!(expand_tilde("keys/~mid"), PathBuf::from("keys/~mid"));
     }
 }

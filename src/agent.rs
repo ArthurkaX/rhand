@@ -494,13 +494,6 @@ impl Agent {
         let note = parsed.note.clone();
         let has_command = !parsed.command.trim().is_empty();
         let has_job = parsed.job.is_some();
-        if has_command && has_job {
-            return self.failed(
-                id,
-                self.calls + 1,
-                "give either command or job, not both".into(),
-            );
-        }
         let prune_only = !has_command && !has_job && (!forget.is_empty() || note.is_some());
         if !has_command && !has_job && !prune_only {
             return self.failed(id, self.calls + 1, "give either command or job".into());
@@ -570,6 +563,15 @@ impl Agent {
                 content.push('\n');
             }
             content.push_str(&blocks);
+        }
+        if let Some(job_id) = job_id
+            && has_command
+            && let Block::ToolResult { content, .. } = &mut block
+        {
+            content.insert_str(
+                0,
+                &format!("[command ignored: job={job_id} given; waited for job {job_id}]\n"),
+            );
         }
         if let Some(tool) = result {
             self.emit(Event::ToolDone(tool));
@@ -3619,34 +3621,55 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bash_input_requires_exactly_one_of_command_and_job() {
+    async fn bash_input_requires_command_or_job() {
         let (mut a, root) = temp_agent("bg-validation");
-        let (both, err) = bash_call(
-            &mut a,
-            1,
-            serde_json::json!({
-                "command": "echo hi",
-                "job": 1,
-                "description": "both"
-            }),
-        )
-        .await;
-        assert!(err, "{both}");
-        assert!(both.contains("either command or job"), "{both}");
-
         let (neither, err) =
-            bash_call(&mut a, 2, serde_json::json!({"description": "nothing"})).await;
+            bash_call(&mut a, 1, serde_json::json!({"description": "nothing"})).await;
         assert!(err, "{neither}");
         assert!(neither.contains("either command or job"), "{neither}");
 
         let (unknown, err) = bash_call(
             &mut a,
-            3,
+            2,
             serde_json::json!({"job": 99, "description": "missing job"}),
         )
         .await;
         assert!(err, "{unknown}");
         assert!(unknown.contains("job 99 not found"), "{unknown}");
+        drop(a);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn wait_job_ignores_a_given_command() {
+        let (mut a, root) = temp_agent("bg-ignore-command");
+        a.cfg.check_interval = 1;
+        let (content, err) = bash_call(
+            &mut a,
+            1,
+            serde_json::json!({
+                "command": "sleep 1.2; echo finished",
+                "description": "run in background"
+            }),
+        )
+        .await;
+        assert!(!err, "{content}");
+        assert!(content.contains("[running "), "{content}");
+        a.cfg.check_interval = 10;
+        let (waited, err) = bash_call(
+            &mut a,
+            2,
+            serde_json::json!({
+                "command": "true",
+                "job": 1,
+                "description": "wait with a dummy command"
+            }),
+        )
+        .await;
+        assert!(!err, "{waited}");
+        assert!(waited.contains("command ignored"), "{waited}");
+        assert!(waited.contains("finished"), "{waited}");
+        assert!(waited.contains("[exit 0,"), "{waited}");
         drop(a);
         let _ = std::fs::remove_dir_all(root);
     }

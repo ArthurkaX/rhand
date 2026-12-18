@@ -1,0 +1,642 @@
+//! Modals: the session picker, the title prompt and the delete confirmation.
+//! They own their keys, their drawing and their state; the app only opens them
+//! and carries out the requests they return.
+
+use std::path::{Path, PathBuf};
+
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::Frame;
+use ratatui::layout::Rect;
+use ratatui::style::Style;
+use ratatui::text::{Line as TextLine, Span as TextSpan};
+use ratatui::widgets::{Block, Clear, Paragraph};
+
+use crate::session::{self, Entry};
+use crate::ui::input::Editor;
+use crate::ui::line;
+
+/// Something the event loop must do to the agent, which the app does not own.
+/// Session commands and the modals both produce these.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Request {
+    New,
+    Fork,
+    RenameCurrent(String),
+    Rename(PathBuf, String),
+    Delete(PathBuf),
+    Open(PathBuf),
+}
+
+/// What a modal wants from the loop: nothing, closing rh, or a session change.
+pub(super) enum Outcome {
+    None,
+    Quit,
+    Request(Request),
+}
+
+#[derive(Default)]
+pub(super) enum Overlay {
+    #[default]
+    None,
+    Picker(Picker),
+    Prompt(Prompt),
+    Confirm(Confirm),
+}
+
+impl Overlay {
+    pub(super) fn is_open(&self) -> bool {
+        !matches!(self, Overlay::None)
+    }
+
+    pub(super) fn picker(startup: bool, cwd: &Path, current: &Path) -> Self {
+        Overlay::Picker(Picker::new(startup, cwd, current))
+    }
+
+    pub(super) fn prompt_rename_current(title: &str) -> Self {
+        let mut editor = Editor::default();
+        editor.set_text(title);
+        Overlay::Prompt(Prompt {
+            title: "Rename the session".into(),
+            editor,
+            action: PromptAction::RenameCurrent,
+            back: None,
+        })
+    }
+
+    pub(super) fn key(&mut self, key: KeyEvent) -> Outcome {
+        if key.kind == KeyEventKind::Release {
+            return Outcome::None;
+        }
+        match std::mem::replace(self, Overlay::None) {
+            Overlay::None => Outcome::None,
+            Overlay::Picker(mut picker) => match picker.key(key) {
+                Step::Keep => {
+                    *self = Overlay::Picker(picker);
+                    Outcome::None
+                }
+                Step::Close => Outcome::None,
+                Step::Request(request) => Outcome::Request(request),
+                Step::Prompt(prompt) => {
+                    *self = Overlay::Prompt(prompt);
+                    Outcome::None
+                }
+                Step::Confirm(confirm) => {
+                    *self = Overlay::Confirm(confirm);
+                    Outcome::None
+                }
+                Step::Quit => Outcome::Quit,
+            },
+            Overlay::Prompt(mut prompt) => match prompt.key(key) {
+                PromptStep::Keep => {
+                    *self = Overlay::Prompt(prompt);
+                    Outcome::None
+                }
+                PromptStep::Request(request) => Outcome::Request(request),
+                PromptStep::Close(back) => {
+                    *self = back.map(Overlay::Picker).unwrap_or(Overlay::None);
+                    Outcome::None
+                }
+            },
+            Overlay::Confirm(mut confirm) => match confirm.key(key) {
+                ConfirmStep::Keep => {
+                    *self = Overlay::Confirm(confirm);
+                    Outcome::None
+                }
+                ConfirmStep::Request(request) => Outcome::Request(request),
+                ConfirmStep::Close(back) => {
+                    *self = back.map(Overlay::Picker).unwrap_or(Overlay::None);
+                    Outcome::None
+                }
+            },
+        }
+    }
+
+    pub(super) fn render(&self, frame: &mut Frame, area: Rect) {
+        let width = area.width.saturating_sub(8).clamp(30, 78).min(area.width);
+        let content_width = width.saturating_sub(2) as usize;
+        let room = area.height.saturating_sub(8).max(3) as usize;
+        let (title, lines, cursor) = match self {
+            Overlay::None => return,
+            Overlay::Picker(picker) => picker.view(content_width, room),
+            Overlay::Prompt(prompt) => prompt.view(content_width),
+            Overlay::Confirm(confirm) => confirm.view(content_width),
+        };
+        let height = (lines.len() as u16 + 2).min(area.height).max(4);
+        let rect = Rect {
+            x: area.x + (area.width.saturating_sub(width)) / 2,
+            y: area.y + (area.height.saturating_sub(height)) / 2,
+            width,
+            height,
+        };
+        frame.render_widget(Clear, rect);
+        let block = Block::bordered()
+            .title(TextLine::from(TextSpan::styled(format!(" {title} "), line::accent())))
+            .border_style(line::dim());
+        frame.render_widget(Paragraph::new(lines).block(block), rect);
+        if let Some((x, y)) = cursor {
+            frame.set_cursor_position((
+                rect.x + 1 + x.min(width.saturating_sub(2)),
+                rect.y + 1 + y,
+            ));
+        }
+    }
+}
+
+/// What the picker's key did: nothing, a request, a sub-modal, or leaving.
+enum Step {
+    Keep,
+    Close,
+    Request(Request),
+    Prompt(Prompt),
+    Confirm(Confirm),
+    Quit,
+}
+
+#[derive(Clone)]
+pub(super) struct Picker {
+    entries: Vec<Entry>,
+    /// Indices into `entries` that match the filter.
+    shown: Vec<usize>,
+    filter: String,
+    at: usize,
+    everywhere: bool,
+    /// Opened by `rh -r`: canceling it leaves rh.
+    startup: bool,
+    /// The folder the list is filtered to.
+    cwd: PathBuf,
+    /// The session the agent is in; it is not offered for resume or delete.
+    current: PathBuf,
+}
+
+impl Picker {
+    fn new(startup: bool, cwd: &Path, current: &Path) -> Self {
+        let mut picker = Self {
+            entries: Vec::new(),
+            shown: Vec::new(),
+            filter: String::new(),
+            at: 0,
+            everywhere: false,
+            startup,
+            cwd: cwd.to_path_buf(),
+            current: current.to_path_buf(),
+        };
+        picker.reload();
+        picker
+    }
+
+    fn reload(&mut self) {
+        let base = session::base();
+        self.entries =
+            session::list_in(&base, if self.everywhere { None } else { Some(&self.cwd) });
+        self.entries.retain(|entry| entry.dir != self.current);
+        self.refilter();
+    }
+
+    fn refilter(&mut self) {
+        let query = self.filter.to_lowercase();
+        self.shown = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| {
+                query.is_empty()
+                    || entry.meta.title.to_lowercase().contains(&query)
+                    || entry.meta.id.contains(&query)
+                    || entry.meta.cwd.to_string_lossy().to_lowercase().contains(&query)
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if self.at >= self.shown.len() {
+            self.at = self.shown.len().saturating_sub(1);
+        }
+    }
+
+    fn selected(&self) -> Option<&Entry> {
+        self.shown.get(self.at).map(|i| &self.entries[*i])
+    }
+
+    fn step(&mut self, step: isize) {
+        if self.shown.is_empty() {
+            self.at = 0;
+            return;
+        }
+        self.at = (self.at as isize + step).clamp(0, self.shown.len() as isize - 1) as usize;
+    }
+
+    fn key(&mut self, key: KeyEvent) -> Step {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Esc => {
+                return if self.startup { Step::Quit } else { Step::Close };
+            }
+            KeyCode::Char('c') if ctrl => {
+                return if self.startup { Step::Quit } else { Step::Close };
+            }
+            KeyCode::Enter => {
+                if let Some(entry) = self.selected() {
+                    return Step::Request(Request::Open(entry.dir.clone()));
+                }
+            }
+            KeyCode::Up => self.step(-1),
+            KeyCode::Char('p') if ctrl => self.step(-1),
+            KeyCode::Down => self.step(1),
+            KeyCode::Char('n') if ctrl => self.step(1),
+            KeyCode::PageUp => self.step(-10),
+            KeyCode::PageDown => self.step(10),
+            KeyCode::Char('a') if ctrl => {
+                self.everywhere = !self.everywhere;
+                self.reload();
+            }
+            KeyCode::Char('r') if ctrl => {
+                if let Some(entry) = self.selected() {
+                    let dir = entry.dir.clone();
+                    let mut editor = Editor::default();
+                    editor.set_text(&entry.meta.title);
+                    return Step::Prompt(Prompt {
+                        title: "Rename the session".into(),
+                        editor,
+                        action: PromptAction::RenameSession(dir),
+                        back: Some(self.clone()),
+                    });
+                }
+            }
+            KeyCode::Char('d') if ctrl => {
+                if let Some(entry) = self.selected() {
+                    let title = if entry.meta.title.is_empty() {
+                        entry.meta.id.clone()
+                    } else {
+                        entry.meta.title.clone()
+                    };
+                    let dir = entry.dir.clone();
+                    return Step::Confirm(Confirm {
+                        question: format!("Delete \"{title}\"?"),
+                        at: 0,
+                        dir,
+                        back: Some(self.clone()),
+                    });
+                }
+            }
+            KeyCode::Backspace => {
+                self.filter.pop();
+                self.refilter();
+            }
+            KeyCode::Char(c) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
+                self.filter.push(c);
+                self.refilter();
+            }
+            _ => {}
+        }
+        Step::Keep
+    }
+
+    fn view(&self, width: usize, room: usize) -> (String, Vec<TextLine<'static>>, Option<(u16, u16)>) {
+        let title = if self.everywhere {
+            "Resume a session · every folder"
+        } else {
+            "Resume a session"
+        };
+        let mut lines = Vec::new();
+        let filter = if self.filter.is_empty() {
+            TextSpan::styled(" type to filter", line::dim())
+        } else {
+            TextSpan::styled(line::cut(&format!(" filter: {}", self.filter), width), Style::default())
+        };
+        lines.push(TextLine::from(filter));
+        lines.push(TextLine::default());
+        if self.shown.is_empty() {
+            let hint = if self.everywhere {
+                "   no sessions yet"
+            } else {
+                "   no earlier sessions here · ctrl+a shows every folder"
+            };
+            lines.push(TextLine::from(TextSpan::styled(line::cut(hint, width), line::dim())));
+        } else {
+            let count = self.shown.len().min(room);
+            let start = self
+                .at
+                .saturating_sub(count / 2)
+                .min(self.shown.len().saturating_sub(count));
+            for (pos, index) in self.shown.iter().enumerate().skip(start).take(count) {
+                let entry = &self.entries[*index];
+                let selected = pos == self.at;
+                let label = if entry.meta.title.is_empty() {
+                    "(untitled)".to_string()
+                } else {
+                    entry.meta.title.clone()
+                };
+                let label = line::cut(&label, width.saturating_sub(28).max(12));
+                let mut line = TextLine::from(vec![
+                    TextSpan::styled(if selected { " ❯ " } else { "   " }, line::accent_plain()),
+                    TextSpan::styled(
+                        label.clone(),
+                        if selected { line::accent() } else { Style::default() },
+                    ),
+                ]);
+                let detail = format!(
+                    "{} · {} · {} · {}",
+                    entry.meta.cwd.display(),
+                    entry.meta.model,
+                    session::stamp(entry.meta.updated),
+                    turns_text(entry.meta.turns)
+                );
+                let used = 3 + line::width(&label);
+                if width > used + 18 {
+                    let room = width - used - 2;
+                    line.push_span(TextSpan::styled(
+                        format!("  {}", line::cut(&detail, room)),
+                        line::dim(),
+                    ));
+                }
+                lines.push(line);
+            }
+        }
+        lines.push(TextLine::default());
+        let hint = format!(
+            " ↑↓ move · enter resume · ctrl+a {} · ctrl+r rename · ctrl+d delete · esc cancel",
+            if self.everywhere { "this folder" } else { "every folder" }
+        );
+        lines.push(TextLine::from(TextSpan::styled(line::cut(&hint, width), line::dim())));
+        (title.to_string(), lines, None)
+    }
+}
+
+enum PromptStep {
+    Keep,
+    Request(Request),
+    Close(Option<Picker>),
+}
+
+pub(super) struct Prompt {
+    title: String,
+    editor: Editor,
+    action: PromptAction,
+    /// Where Esc goes back to, when the prompt was opened from the picker.
+    back: Option<Picker>,
+}
+
+enum PromptAction {
+    RenameCurrent,
+    RenameSession(PathBuf),
+}
+
+impl Prompt {
+    fn key(&mut self, key: KeyEvent) -> PromptStep {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Esc => return PromptStep::Close(self.back.take()),
+            KeyCode::Enter => {
+                let text = self.editor.text().trim().to_string();
+                if text.is_empty() {
+                    return PromptStep::Keep;
+                }
+                return PromptStep::Request(match &self.action {
+                    PromptAction::RenameCurrent => Request::RenameCurrent(text),
+                    PromptAction::RenameSession(dir) => Request::Rename(dir.clone(), text),
+                });
+            }
+            KeyCode::Backspace => self.editor.backspace(),
+            KeyCode::Delete => self.editor.delete(),
+            KeyCode::Left => self.editor.left(),
+            KeyCode::Right => self.editor.right(),
+            KeyCode::Home => self.editor.home(),
+            KeyCode::End => self.editor.end(),
+            KeyCode::Char('u') if ctrl => self.editor.kill_line(),
+            KeyCode::Char(c) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
+                self.editor.insert(c)
+            }
+            _ => {}
+        }
+        PromptStep::Keep
+    }
+
+    fn view(&self, width: usize) -> (String, Vec<TextLine<'static>>, Option<(u16, u16)>) {
+        let text = self.editor.lines.first().cloned().unwrap_or_default();
+        let before: String = text.chars().take(self.editor.col).collect();
+        let cursor = line::width(&before);
+        let scroll = cursor.saturating_sub(width.saturating_sub(3));
+        let shown: String = text.chars().skip(scroll).collect();
+        let lines = vec![
+            TextLine::from(TextSpan::styled(
+                format!(" {}", line::cut(&shown, width.saturating_sub(1))),
+                Style::default(),
+            )),
+            TextLine::default(),
+            TextLine::from(TextSpan::styled(" enter save · esc cancel", line::dim())),
+        ];
+        let x = 1 + cursor.saturating_sub(scroll) as u16;
+        (self.title.clone(), lines, Some((x, 0)))
+    }
+}
+
+enum ConfirmStep {
+    Keep,
+    Request(Request),
+    Close(Option<Picker>),
+}
+
+pub(super) struct Confirm {
+    question: String,
+    at: usize,
+    dir: PathBuf,
+    back: Option<Picker>,
+}
+
+impl Confirm {
+    fn key(&mut self, key: KeyEvent) -> ConfirmStep {
+        match key.code {
+            KeyCode::Esc => return ConfirmStep::Close(self.back.take()),
+            KeyCode::Up | KeyCode::Down | KeyCode::Tab | KeyCode::BackTab => self.at = 1 - self.at,
+            KeyCode::Enter => {
+                if self.at == 1 {
+                    return ConfirmStep::Request(Request::Delete(self.dir.clone()));
+                }
+                return ConfirmStep::Close(self.back.take());
+            }
+            _ => {}
+        }
+        ConfirmStep::Keep
+    }
+
+    fn view(&self, width: usize) -> (String, Vec<TextLine<'static>>, Option<(u16, u16)>) {
+        let mut lines = vec![
+            TextLine::from(TextSpan::styled(
+                format!(" {}", line::cut(&self.question, width.saturating_sub(1))),
+                Style::default(),
+            )),
+            TextLine::default(),
+        ];
+        for (i, label) in ["No, keep it", "Yes, delete it (moved to .trash)"].iter().enumerate() {
+            let selected = self.at == i;
+            lines.push(TextLine::from(vec![
+                TextSpan::styled(if selected { " ❯ " } else { "   " }, line::accent_plain()),
+                TextSpan::styled(
+                    line::cut(label, width.saturating_sub(3)),
+                    if selected { line::accent() } else { Style::default() },
+                ),
+            ]));
+        }
+        lines.push(TextLine::default());
+        lines.push(TextLine::from(TextSpan::styled(
+            " ↑↓ choose · enter confirm · esc cancel",
+            line::dim(),
+        )));
+        ("Delete a session".to_string(), lines, None)
+    }
+}
+
+fn turns_text(turns: u32) -> String {
+    match turns {
+        1 => "1 turn".to_string(),
+        n => format!("{n} turns"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::Meta;
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn key_with(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
+        KeyEvent::new(code, modifiers)
+    }
+
+    fn entry(id: &str, title: &str) -> Entry {
+        Entry {
+            meta: Meta {
+                id: id.into(),
+                cwd: PathBuf::from("/work"),
+                title: title.into(),
+                model: "model".into(),
+                created: 10,
+                updated: 20,
+                turns: 3,
+                context: 500,
+            },
+            dir: PathBuf::from(format!("/sessions/{id}")),
+        }
+    }
+
+    fn picker(entries: Vec<Entry>) -> Overlay {
+        let mut picker = Picker {
+            entries,
+            shown: Vec::new(),
+            filter: String::new(),
+            at: 0,
+            everywhere: false,
+            startup: false,
+            cwd: PathBuf::from("/work"),
+            current: PathBuf::from("/sessions/current"),
+        };
+        picker.refilter();
+        Overlay::Picker(picker)
+    }
+
+    #[test]
+    fn the_picker_filters_and_moves() {
+        let overlay = picker(vec![
+            entry("a", "alpha"),
+            entry("b", "beta"),
+            entry("c", "gamma"),
+        ]);
+        let Overlay::Picker(mut picker) = overlay else { panic!() };
+        assert_eq!(picker.shown, [0, 1, 2]);
+        picker.filter = "ga".into();
+        picker.refilter();
+        assert_eq!(picker.shown, [2]);
+        assert_eq!(picker.selected().unwrap().meta.id, "c");
+        picker.filter = "WORK".into();
+        picker.refilter();
+        assert_eq!(picker.shown, [0, 1, 2]);
+        picker.filter.clear();
+        picker.refilter();
+        picker.step(9);
+        assert_eq!(picker.at, 2);
+        picker.step(-9);
+        assert_eq!(picker.at, 0);
+    }
+
+    #[test]
+    fn picker_enter_opens_the_selected_session() {
+        let mut overlay = picker(vec![entry("a", "alpha"), entry("b", "beta")]);
+        if let Overlay::Picker(picker) = &mut overlay {
+            picker.filter = "beta".into();
+            picker.refilter();
+        }
+        assert!(matches!(
+            overlay.key(key(KeyCode::Enter)),
+            Outcome::Request(Request::Open(dir)) if dir == Path::new("/sessions/b")
+        ));
+        assert!(!overlay.is_open());
+    }
+
+    #[test]
+    fn picker_rename_and_delete_ask_through_modals() {
+        let mut overlay = picker(vec![entry("a", "alpha")]);
+        assert!(matches!(overlay.key(key_with(KeyCode::Char('r'), KeyModifiers::CONTROL)), Outcome::None));
+        let Overlay::Prompt(prompt) = &overlay else { panic!("a rename prompt") };
+        assert_eq!(prompt.editor.text(), "alpha");
+        let Outcome::Request(Request::Rename(dir, title)) = overlay.key(key(KeyCode::Enter)) else {
+            panic!("a rename request");
+        };
+        assert_eq!((dir, title), (PathBuf::from("/sessions/a"), "alpha".to_string()));
+
+        let mut overlay = picker(vec![entry("a", "alpha")]);
+        overlay.key(key_with(KeyCode::Char('d'), KeyModifiers::CONTROL));
+        let Overlay::Confirm(confirm) = &overlay else { panic!("a delete confirmation") };
+        assert_eq!(confirm.at, 0);
+        overlay.key(key(KeyCode::Down));
+        assert!(matches!(
+            overlay.key(key(KeyCode::Enter)),
+            Outcome::Request(Request::Delete(dir)) if dir == Path::new("/sessions/a")
+        ));
+    }
+
+    #[test]
+    fn escape_returns_from_a_prompt_to_the_picker() {
+        let mut overlay = picker(vec![entry("a", "alpha")]);
+        overlay.key(key_with(KeyCode::Char('r'), KeyModifiers::CONTROL));
+        overlay.key(key(KeyCode::Esc));
+        assert!(matches!(overlay, Overlay::Picker(_)));
+        overlay.key(key(KeyCode::Esc));
+        assert!(!overlay.is_open());
+    }
+
+    #[test]
+    fn canceling_the_startup_picker_leaves() {
+        let mut picker = Picker {
+            entries: vec![entry("a", "alpha")],
+            shown: Vec::new(),
+            filter: String::new(),
+            at: 0,
+            everywhere: false,
+            startup: true,
+            cwd: PathBuf::from("/work"),
+            current: PathBuf::from("/sessions/current"),
+        };
+        picker.refilter();
+        let mut overlay = Overlay::Picker(picker);
+        assert!(matches!(overlay.key(key(KeyCode::Esc)), Outcome::Quit));
+
+        let mut overlay = self::picker(vec![entry("a", "alpha")]);
+        assert!(matches!(overlay.key(key(KeyCode::Esc)), Outcome::None));
+        assert!(!overlay.is_open());
+    }
+
+    #[test]
+    fn a_rename_prompt_takes_typing() {
+        let mut overlay = Overlay::prompt_rename_current("old");
+        for ch in ['!', '!'] {
+            overlay.key(key(KeyCode::Char(ch)));
+        }
+        let Overlay::Prompt(prompt) = &overlay else { panic!() };
+        assert_eq!(prompt.editor.text(), "old!!");
+        assert!(matches!(
+            overlay.key(key(KeyCode::Enter)),
+            Outcome::Request(Request::RenameCurrent(title)) if title == "old!!"
+        ));
+    }
+}

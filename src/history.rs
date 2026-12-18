@@ -1,23 +1,25 @@
 //! Provider-neutral conversation history.
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Role {
     User,
     Assistant,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Block {
     Text(String),
     /// A provider reasoning block kept verbatim (Anthropic `thinking` / `redacted_thinking`).
     Thinking(Value),
     ToolUse { id: String, name: String, input: Value },
-    ToolResult { id: String, #[allow(dead_code)] n: u32, content: String, is_error: bool },
+    ToolResult { id: String, n: u32, content: String, is_error: bool },
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Msg {
     pub role: Role,
     pub blocks: Vec<Block>,

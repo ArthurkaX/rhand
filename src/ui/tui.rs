@@ -14,7 +14,9 @@ use tokio::time::MissedTickBehavior;
 
 use crate::agent::Agent;
 use crate::events::Event;
+use crate::session;
 use crate::ui::app::{Action, App, TurnOutcome};
+use crate::ui::overlay::Request;
 use crate::ui::repl::State;
 
 pub async fn run(
@@ -23,9 +25,25 @@ pub async fn run(
     model: String,
     effort: Option<String>,
     window: u64,
+    picker: bool,
 ) -> Result<()> {
     let mut app = App::new(model, effort, window);
     app.announce_idle();
+    // The banner and the resume notice were queued before the app existed.
+    let mut early = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        early.push(event);
+    }
+    for event in early {
+        app.on_event(event);
+    }
+    let snapshot = agent.snapshot();
+    app.attach(&snapshot.dir, &snapshot.meta);
+    app.set_cwd(&snapshot.cwd);
+    app.replay(&snapshot.history);
+    if picker {
+        app.open_picker(true);
+    }
     let mut terminal = enter()?;
     let guard = Guard;
     let mut events = EventStream::new();
@@ -33,6 +51,7 @@ pub async fn run(
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
     let result = event_loop(&mut agent, &mut app, &mut terminal, &mut events, &mut rx, &mut tick).await;
+    agent.discard_if_empty();
     drop(guard);
     result
 }
@@ -59,6 +78,8 @@ async fn event_loop(
             let quit = app.wants_quit();
             app.end_turn(&outcome);
             agent.report_jobs();
+            apply_requests(agent, app);
+            drain(rx, app);
             if quit {
                 return Ok(());
             }
@@ -84,7 +105,59 @@ async fn event_loop(
                 }
                 dirty = true;
             }
+            event = rx.recv() => {
+                if let Some(event) = event {
+                    app.on_event(event);
+                    dirty = true;
+                }
+            }
             _ = tick.tick() => dirty = app.animating(),
+        }
+        apply_requests(agent, app);
+        if drain(rx, app) {
+            dirty = true;
+        }
+        if app.wants_quit() {
+            return Ok(());
+        }
+    }
+}
+
+/// Session commands leave the app as requests: the agent is not the app's.
+fn apply_requests(agent: &mut Agent, app: &mut App) {
+    while let Some(request) = app.next_request() {
+        let result = match request {
+            Request::New => agent.new_session().map(|()| {
+                let snapshot = agent.snapshot();
+                app.set_cwd(&snapshot.cwd);
+                app.load(&snapshot.dir, &snapshot.meta, &snapshot.history);
+                app.notify("new session");
+            }),
+            Request::Fork => agent.fork_session().map(|dir| {
+                let snapshot = agent.snapshot();
+                app.set_cwd(&snapshot.cwd);
+                app.attach(&snapshot.dir, &snapshot.meta);
+                app.notify(format!("forked to {}", session::id_of(&dir)));
+            }),
+            Request::RenameCurrent(title) => {
+                agent.rename(&title);
+                app.set_title(&title);
+                app.notify(format!("renamed to {title}"));
+                Ok(())
+            }
+            Request::Rename(dir, title) => session::rename(&dir, &title)
+                .map(|()| app.notify(format!("renamed to {title}"))),
+            Request::Delete(dir) => {
+                session::trash(&dir).map(|_| app.notify("session moved to the trash"))
+            }
+            Request::Open(dir) => agent.open_session(&dir).map(|()| {
+                let snapshot = agent.snapshot();
+                app.set_cwd(&snapshot.cwd);
+                app.load(&snapshot.dir, &snapshot.meta, &snapshot.history);
+            }),
+        };
+        if let Err(e) = result {
+            app.show_error(format!("{e:#}"));
         }
     }
 }
@@ -136,10 +209,14 @@ async fn run_turn(
     Ok(outcome)
 }
 
-fn drain(rx: &mut UnboundedReceiver<Event>, app: &mut App) {
+/// Applies every queued event; true when there was at least one.
+fn drain(rx: &mut UnboundedReceiver<Event>, app: &mut App) -> bool {
+    let mut any = false;
     while let Ok(event) = rx.try_recv() {
         app.on_event(event);
+        any = true;
     }
+    any
 }
 
 fn draw(terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>, app: &mut App) -> Result<()> {

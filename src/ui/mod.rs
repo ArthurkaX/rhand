@@ -6,5 +6,6 @@ pub mod feed;
 pub mod input;
 pub mod line;
 pub mod markdown;
+pub mod overlay;
 pub mod repl;
 pub mod tui;

@@ -74,6 +74,25 @@ pub const TAB: usize = 8;
 /// columns from tools such as `find -printf '%s\t%p'` stay aligned and
 /// nothing disappears to glue words together. `start` is the display column
 /// the text begins at.
+/// `text` cut to `width` cells with a trailing `…` when something was lost.
+pub fn cut(text: &str, budget: usize) -> String {
+    if width(text) <= budget {
+        return text.to_string();
+    }
+    let mut out = String::new();
+    let mut used = 0;
+    for ch in text.chars() {
+        let w = ch.width().unwrap_or(0);
+        if used + w > budget.saturating_sub(1) {
+            break;
+        }
+        used += w;
+        out.push(ch);
+    }
+    out.push('…');
+    out
+}
+
 pub fn clean(text: &str, start: usize) -> String {
     let mut out = String::with_capacity(text.len());
     let mut col = start;
@@ -270,6 +289,13 @@ mod tests {
         assert_eq!(line.slice(1, 4), "b c");
         assert_eq!(line.slice(0, 100), "ab cd");
         assert_eq!(line.width(), 5);
+    }
+
+    #[test]
+    fn cuts_to_a_cell_budget() {
+        assert_eq!(cut("hello", 10), "hello");
+        assert_eq!(cut("hello", 4), "hel…");
+        assert_eq!(cut("hello", 0), "…");
     }
 
     #[test]

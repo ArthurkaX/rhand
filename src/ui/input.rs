@@ -3,9 +3,13 @@
 
 use std::path::{Path, PathBuf};
 
-pub const COMMANDS: [(&str, &str); 4] = [
+pub const COMMANDS: [(&str, &str); 8] = [
     ("/help", "shortcuts and commands"),
     ("/clear", "clear the feed"),
+    ("/new", "start a fresh session"),
+    ("/resume", "pick an earlier session"),
+    ("/fork", "copy this session and continue there"),
+    ("/rename", "title this session"),
     ("/quit", "leave rh"),
     ("/exit", "leave rh"),
 ];

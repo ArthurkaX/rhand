@@ -81,10 +81,14 @@ pub async fn run(mut agent: Agent, tty: bool) -> Result<()> {
         line.clear();
         if std::io::stdin().read_line(&mut line).context("reading stdin")? == 0 {
             eprintln!();
+            agent.discard_if_empty();
             return Ok(());
         }
         match parse(&line) {
-            Action::Exit => return Ok(()),
+            Action::Exit => {
+                agent.discard_if_empty();
+                return Ok(());
+            }
             Action::Skip => {}
             Action::Task(task) => {
                 status.set(State::Working);

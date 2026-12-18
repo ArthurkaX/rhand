@@ -2,7 +2,7 @@
 
 A coding agent in Rust built on the [Freehand](https://github.com/microsoft/FreeHand) approach: one `bash` tool, a short prompt, a meter after every turn, and the model manages its own context. A few ideas come from [a0lite](https://github.com/agent0ai/a0lite).
 
-Status: MVP steps 1–3 plus the step A interface: a full-screen TUI when run without a task on a terminal. The plan is in [PLAN.md](PLAN.md).
+Status: MVP steps 1–3 plus steps A and B of the interface: a full-screen TUI with sessions. The plan is in [PLAN.md](PLAN.md).
 
 ## Build and run
 
@@ -13,7 +13,7 @@ rh "add a --dry-run flag to the convert command"
 
 The model's text, the commands, short output previews and the meter go to stderr; the final answer goes to stdout. Full command output and detached job logs are kept in `${XDG_STATE_HOME:-~/.local/state}/rhand/sessions/<timestamp>/`.
 
-Options: `-c, --config <path>`, `-p, --provider anthropic|openai`, `-m, --model <id>`.
+Options: `--config <path>`, `-p, --provider anthropic|openai`, `-m, --model <id>`, `-c, --continue` (resume the latest session in this folder), `-r, --resume [id]` (resume a session; without an id a picker opens).
 
 ## Interactive mode
 
@@ -37,12 +37,28 @@ Enter sends; Shift-Enter or Alt-Enter adds a line. ↑/↓ walks the input histo
 completes `/commands` and `@files`, and a message typed while the model works is
 queued for the next step. Ctrl-C interrupts the turn (the running bash command is
 killed and the model gets an interrupted tool result); twice on an empty input,
-or Ctrl-D, leaves rh. `/help`, `/clear` and `/quit` (`/exit`) are the commands.
+or Ctrl-D, leaves rh. `/help`, `/clear`, `/new`, `/resume`, `/fork` (`/branch`),
+`/rename [title]` and `/quit` (`/exit`) are the commands; `/resume` opens a
+picker where ↑/↓ moves, typing filters, Enter resumes, Ctrl+A switches between
+this folder and every folder, Ctrl+R renames and Ctrl+D deletes (the directory
+moves to `sessions/.trash/`).
 
 Without a terminal (`rh` on a pipe, or `rh "task"`) rh stays headless: the model's
 text, the commands, short output previews and the meter go to stderr, the final
 answer to stdout. On a pipe without a task it keeps the old line-based REPL
 (`rh> `, one history across tasks).
+
+## Sessions
+
+Every run works in a session directory `$XDG_STATE_HOME/rhand/sessions/<id>/`
+with `session.json` (folder, title, model, times, turns, context) and
+`transcript.json` (the provider history, so a resumed run continues where it
+stopped). The title is the first task; `/rename` changes it and `/fork` copies
+the conversation into a new session (`… (branch)`), leaving the old one as it
+was. `rh -c` resumes the latest session in the current folder, `rh -r <id>`
+resumes one by id (or opens the picker without an id), and a resumed session
+takes the agent to the folder it was made in. A session that never got a task is
+removed on exit.
 
 The interactive interface reports its state to Herdr with `ESC ] 7501;state=<idle|working|done|error>:app=rhand BEL`: `idle` at start and while waiting for input, `working` during a turn, `done` after a successful turn, `error` after a failed one. `rh "task"` stays headless and sends no reports.
 

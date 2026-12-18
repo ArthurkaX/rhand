@@ -14,7 +14,7 @@ use crate::events::{Event, Meter, Sink, ToolResult};
 use crate::history::{Block, Msg, Role, est_msg_tokens, est_tokens};
 use crate::provider::{self, Progress, Provider, Reply, ToolChoice, Usage};
 use crate::providers;
-use crate::session::{self, Session};
+use crate::session::{self, Meta, Session};
 
 const COMPACT_PROMPT: &str = "Summarize the work so far for a fresh context: the task, what has been done, \
 the current state of the machine and files, and the next steps. Be brief and specific; answer with the \
@@ -44,6 +44,9 @@ pub struct Agent {
     cfg: Config,
     provider: Box<dyn Provider>,
     session: Session,
+    meta: Meta,
+    /// Model replies so far, kept across resumes for the footer.
+    turns_done: u32,
     system: String,
     cwd: PathBuf,
     task: String,
@@ -68,6 +71,32 @@ impl Agent {
         client: reqwest::Client,
         session: Session,
         cwd: PathBuf,
+        sink: Box<dyn Sink>,
+    ) -> Result<Self> {
+        let meta = Meta::fresh(session.id(), &cwd, &cfg.model);
+        Self::build(cfg, client, session, cwd, meta, Vec::new(), sink)
+    }
+
+    /// A session read from disk: its history, title and counters carry over.
+    pub fn resume(
+        cfg: Config,
+        client: reqwest::Client,
+        session: Session,
+        cwd: PathBuf,
+        meta: Meta,
+        history: Vec<Msg>,
+        sink: Box<dyn Sink>,
+    ) -> Result<Self> {
+        Self::build(cfg, client, session, cwd, meta, history, sink)
+    }
+
+    fn build(
+        cfg: Config,
+        client: reqwest::Client,
+        session: Session,
+        cwd: PathBuf,
+        meta: Meta,
+        history: Vec<Msg>,
         mut sink: Box<dyn Sink>,
     ) -> Result<Self> {
         bash::ensure_cwd(&cwd)?;
@@ -79,31 +108,56 @@ impl Agent {
             model: cfg.model.clone(),
             session: session.dir.clone(),
         });
+        if !history.is_empty() {
+            let title = if meta.title.is_empty() {
+                String::new()
+            } else {
+                format!(" \"{}\"", meta.title)
+            };
+            sink.emit(Event::Notice(format!(
+                "resumed session{title} · {} turns",
+                meta.turns
+            )));
+        }
         let provider = providers::build(&cfg, client);
-        Ok(Self {
+        let task = first_task(&history);
+        let calls = max_call(&history);
+        let last_context = meta.context;
+        let measured_at = history.len();
+        let turns_done = meta.turns;
+        let mut agent = Self {
             cfg,
             provider,
             session,
+            meta,
+            turns_done,
             system,
             cwd,
-            task: String::new(),
-            history: Vec::new(),
-            calls: 0,
+            task,
+            history,
+            calls,
             jobs: Vec::new(),
-            last_context: 0,
-            measured_at: 0,
+            last_context,
+            measured_at,
             total: Usage::default(),
             started: Instant::now(),
             cancel: Arc::new(AtomicBool::new(false)),
             sink,
-        })
+        };
+        // Resuming marks the session as the newest and records the model in use.
+        agent.persist();
+        Ok(agent)
     }
 
     pub async fn run(&mut self, task: String) -> Result<String> {
         self.task = task.clone();
+        if self.meta.title.is_empty() {
+            self.meta.title = session::title_from(&task);
+        }
         self.history.push(Msg::user_text(task));
+        self.persist();
 
-        for turn in 1..=self.cfg.max_turns {
+        for _ in 1..=self.cfg.max_turns {
             self.maybe_compact().await?;
 
             let mut retried_thinking = false;
@@ -130,6 +184,7 @@ impl Agent {
                 );
             }
             self.total.plus(reply.usage);
+            self.turns_done += 1;
             if let Some(text) = thinking_text(&reply) {
                 self.sink.emit(Event::Thinking(text));
             }
@@ -146,6 +201,7 @@ impl Agent {
             self.history.push(Msg { role: Role::Assistant, blocks: reply.blocks.clone() });
             self.last_context = reply.usage.context();
             self.measured_at = self.history.len();
+            self.persist();
 
             let meter = Meter {
                 context: self.last_context,
@@ -153,7 +209,7 @@ impl Agent {
                 last: reply.usage,
                 cost: self.cfg.price.as_ref().map(|p| self.total.cost(p)),
                 elapsed: self.started.elapsed(),
-                turn,
+                turn: self.turns_done,
             };
             let meter_line = meter.line();
 
@@ -185,6 +241,7 @@ impl Agent {
             // Append-only: the meter is added to the same message, never rewritten.
             results.push(Block::Text(meter_line));
             self.history.push(Msg { role: Role::User, blocks: results });
+            self.persist();
             self.sink.emit(Event::Meter(meter));
         }
 
@@ -491,6 +548,7 @@ impl Agent {
                     ];
                     self.last_context = 0;
                     self.measured_at = 0;
+                    self.persist();
                     self.sink.emit(Event::Notice(format!(
                         "compaction done: {} chars of summary, history reset to task + summary",
                         summary.len()
@@ -572,7 +630,143 @@ impl Agent {
             })
             .collect();
         self.history.push(Msg { role: Role::User, blocks });
+        self.persist();
     }
+
+    /// What the UI needs after a session change, copied out so the agent's
+    /// state stays its own.
+    pub fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            dir: self.session.dir.clone(),
+            cwd: self.cwd.clone(),
+            meta: self.meta.clone(),
+            history: self.history.clone(),
+        }
+    }
+
+    /// `/new`: a fresh directory, an empty history; the provider stays.
+    pub fn new_session(&mut self) -> Result<()> {
+        let (session, meta) = Session::create(&self.cwd, &self.cfg.model)?;
+        self.session = session;
+        self.meta = meta;
+        self.history.clear();
+        self.calls = 0;
+        self.turns_done = 0;
+        self.last_context = 0;
+        self.measured_at = 0;
+        self.task.clear();
+        self.jobs.clear();
+        self.persist();
+        Ok(())
+    }
+
+    /// `/fork`: this history copied into a new session; the old one stays as it is.
+    pub fn fork_session(&mut self) -> Result<std::path::PathBuf> {
+        let (session, mut meta) = Session::create(&self.cwd, &self.cfg.model)?;
+        meta.title = if self.meta.title.is_empty() {
+            "branch".to_string()
+        } else {
+            format!("{} (branch)", self.meta.title)
+        };
+        meta.turns = self.turns_done;
+        meta.context = self.last_context;
+        session::save_meta(&session.dir, &meta)?;
+        session::save_transcript(&session.dir, &self.history)?;
+        self.session = session;
+        self.meta = meta;
+        self.jobs.clear();
+        Ok(self.session.dir.clone())
+    }
+
+    /// `/resume` and `rh -r`: switch to a session already on disk. A session
+    /// made in another folder takes the agent there, prompt and all.
+    pub fn open_session(&mut self, dir: &std::path::Path) -> Result<()> {
+        let mut meta = session::load_meta(dir)?;
+        let history = session::load_transcript(dir)?;
+        if meta.cwd.is_dir() && meta.cwd != self.cwd {
+            self.cwd = meta.cwd.clone();
+            self.system = provider::system_prompt(&self.cwd.display().to_string(), std::env::consts::OS);
+            self.sink.emit(Event::Notice(format!("working in {}", self.cwd.display())));
+        }
+        self.session = Session { dir: dir.to_path_buf() };
+        self.turns_done = meta.turns;
+        self.last_context = meta.context;
+        self.measured_at = history.len();
+        self.calls = max_call(&history);
+        self.task = first_task(&history);
+        self.history = history;
+        meta.updated = session::now();
+        self.meta = meta;
+        self.jobs.clear();
+        self.persist();
+        Ok(())
+    }
+
+    /// Removes a session directory nothing ever happened in, so quitting a
+    /// fresh `rh` or canceling the startup picker leaves no litter.
+    pub fn discard_if_empty(&mut self) {
+        if self.meta.title.is_empty() && self.turns_done == 0 && self.history.is_empty() {
+            let _ = std::fs::remove_dir_all(&self.session.dir);
+        }
+    }
+
+    pub fn rename(&mut self, title: &str) {
+        self.meta.title = title.trim().to_string();
+        self.persist();
+    }
+
+    fn persist(&mut self) {
+        self.meta.context = self.last_context;
+        self.meta.turns = self.turns_done;
+        self.meta.model = self.cfg.model.clone();
+        self.meta.updated = session::now();
+        let saved = session::save_meta(&self.session.dir, &self.meta)
+            .and_then(|()| session::save_transcript(&self.session.dir, &self.history));
+        if let Err(e) = saved {
+            self.sink.emit(Event::Notice(format!("session not saved: {e:#}")));
+        }
+    }
+}
+
+/// A session as the interface sees it.
+#[derive(Clone, Debug)]
+pub struct Snapshot {
+    pub dir: std::path::PathBuf,
+    pub cwd: std::path::PathBuf,
+    pub meta: Meta,
+    pub history: Vec<Msg>,
+}
+
+/// The first task of a history, which compaction keeps as its anchor.
+fn first_task(history: &[Msg]) -> String {
+    for msg in history {
+        if msg.role != Role::User {
+            continue;
+        }
+        for block in &msg.blocks {
+            if let Block::Text(text) = block
+                && !text.starts_with("[meter] ")
+                && !text.starts_with("Summary of the work so far:")
+                && !text.starts_with("Your last reply was cut off")
+            {
+                return text.clone();
+            }
+        }
+    }
+    String::new()
+}
+
+/// The highest call id in the history, so new calls do not reuse old numbers.
+fn max_call(history: &[Msg]) -> u32 {
+    history
+        .iter()
+        .flat_map(|m| m.blocks.iter())
+        .filter_map(|b| match b {
+            Block::ToolResult { n, .. } => Some(*n),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0)
 }
 
 fn is_thinking_error(e: &anyhow::Error) -> bool {
@@ -619,6 +813,8 @@ mod tests {
             provider: providers::build(&cfg, reqwest::Client::new()),
             cfg,
             session: Session { dir: std::env::temp_dir() },
+            meta: Meta::fresh("test".into(), std::env::temp_dir().as_path(), "test-model"),
+            turns_done: 0,
             system: String::new(),
             cwd: std::env::temp_dir(),
             task: "the task".into(),
@@ -816,6 +1012,73 @@ mod tests {
         assert!(is_length_error(&length));
         assert!(is_length_error(&anyhow::anyhow!("Anthropic returned 400: prompt is too long")));
         assert!(!is_length_error(&anyhow::anyhow!("connection reset")));
+    }
+
+    #[test]
+    fn discards_a_session_nothing_happened_in() {
+        let base = std::env::temp_dir().join(format!("rh-discard-{}", std::process::id()));
+        let dir = base.join("empty");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut a = agent();
+        a.session.dir = dir.clone();
+        a.discard_if_empty();
+        assert!(!dir.exists());
+
+        let dir = base.join("used");
+        std::fs::create_dir_all(&dir).unwrap();
+        a.session.dir = dir.clone();
+        a.history.push(Msg::user_text("a task"));
+        a.discard_if_empty();
+        assert!(dir.exists(), "a session with history stays");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn opening_a_session_loads_its_history_folder_and_counters() {
+        let base = std::env::temp_dir().join(format!("rh-open-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let folder = base.join("elsewhere");
+        std::fs::create_dir_all(&folder).unwrap();
+        let (session, mut meta) = Session::create_in(&base, &folder, "test-model").unwrap();
+        meta.title = "earlier".into();
+        meta.turns = 4;
+        meta.context = 777;
+        session::save_meta(&session.dir, &meta).unwrap();
+        let history = vec![
+            Msg::user_text("the first task"),
+            Msg {
+                role: Role::Assistant,
+                blocks: vec![Block::ToolUse {
+                    id: "tu_1".into(),
+                    name: "bash".into(),
+                    input: serde_json::json!({"command": "ls"}),
+                }],
+            },
+            Msg {
+                role: Role::User,
+                blocks: vec![Block::ToolResult {
+                    id: "tu_1".into(),
+                    n: 7,
+                    content: "#7 exit=0 0.1s".into(),
+                    is_error: false,
+                }],
+            },
+            Msg::user_text("[meter] context 1/2"),
+        ];
+        session::save_transcript(&session.dir, &history).unwrap();
+
+        let mut a = agent();
+        a.open_session(&session.dir).unwrap();
+        let snapshot = a.snapshot();
+        assert_eq!(snapshot.history.len(), 4);
+        assert_eq!(snapshot.meta.title, "earlier");
+        assert_eq!(a.turns_done, 4);
+        assert_eq!(a.last_context, 777);
+        assert_eq!(a.task, "the first task");
+        assert_eq!(a.calls, 7);
+        assert_eq!(snapshot.cwd, folder);
+        assert_eq!(snapshot.dir, session.dir);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

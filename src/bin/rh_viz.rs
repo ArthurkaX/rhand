@@ -230,13 +230,27 @@ fn load_prefs(base: &Path) -> Auto {
 
 fn parse_transcript(bytes: &[u8]) -> Result<Vec<Msg>> {
     let value: Value = serde_json::from_slice(bytes).context("parsing transcript.json")?;
-    let items = match value {
+    let mut items = match value {
         Value::Object(mut object) => object
             .remove("items")
             .context("expected {\"items\": [ ... ]}")?,
         Value::Array(items) => Value::Array(items),
         _ => bail!("expected {{\"items\": [ ... ]}}"),
     };
+    if let Some(array) = items.as_array_mut() {
+        for msg in array {
+            let Some(blocks) = msg.get_mut("blocks").and_then(Value::as_array_mut) else {
+                continue;
+            };
+            for block in blocks {
+                if let Some(image) = block.get_mut("Image").and_then(Value::as_object_mut)
+                    && !image.contains_key("data")
+                {
+                    image.insert("data".into(), Value::String(String::new()));
+                }
+            }
+        }
+    }
     if !items.is_array() {
         bail!("expected {{\"items\": [ ... ]}}");
     }

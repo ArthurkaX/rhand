@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::base64;
 use crate::config::{Autocompact, Choices};
 use crate::history::Msg;
 use crate::llm::provider::Usage;
@@ -282,10 +283,12 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 /// Parses `{"items": [...]}` (current format) or a bare array (older sessions).
-pub fn parse_transcript(bytes: &[u8]) -> Result<Vec<Msg>> {
+/// Image blocks reference files under the session directory; their bytes are
+/// read back and base64-encoded into the in-memory block.
+pub fn parse_transcript(dir: &Path, bytes: &[u8]) -> Result<Vec<Msg>> {
     let value: serde_json::Value =
         serde_json::from_slice(bytes).context("parsing transcript.json")?;
-    let items = match value {
+    let mut items = match value {
         serde_json::Value::Object(mut object) => match object.remove("items") {
             Some(items) => items,
             None => bail!("expected {{\"items\": [ ... ]}}"),
@@ -293,16 +296,112 @@ pub fn parse_transcript(bytes: &[u8]) -> Result<Vec<Msg>> {
         serde_json::Value::Array(items) => serde_json::Value::Array(items),
         _ => bail!("expected {{\"items\": [ ... ]}}"),
     };
-    if !items.is_array() {
+    let Some(array) = items.as_array_mut() else {
         bail!("expected {{\"items\": [ ... ]}}");
+    };
+    for msg in array {
+        let Some(blocks) = msg
+            .get_mut("blocks")
+            .and_then(serde_json::Value::as_array_mut)
+        else {
+            continue;
+        };
+        for block in blocks {
+            let Some(image) = block
+                .get_mut("Image")
+                .and_then(serde_json::Value::as_object_mut)
+            else {
+                continue;
+            };
+            if image.contains_key("data") {
+                continue;
+            }
+            let path = image
+                .get("path")
+                .and_then(serde_json::Value::as_str)
+                .context("image block without data or path")?
+                .to_string();
+            let media_type = image
+                .get("media_type")
+                .and_then(serde_json::Value::as_str)
+                .context("image block without media_type")?
+                .to_string();
+            let rel = Path::new(&path);
+            let safe = !path.is_empty()
+                && !rel.is_absolute()
+                && rel
+                    .components()
+                    .all(|part| matches!(part, std::path::Component::Normal(_)));
+            if !safe {
+                bail!("invalid image path {path:?}");
+            }
+            let full = dir.join(rel);
+            let bytes = std::fs::read(&full)
+                .with_context(|| format!("reading image {}", full.display()))?;
+            *block = serde_json::json!({
+                "Image": {
+                    "media_type": media_type,
+                    "data": base64::encode(&bytes),
+                }
+            });
+        }
     }
     serde_json::from_value(items).context("parsing transcript.json items")
 }
 
+fn image_extension(media_type: &str) -> String {
+    let subtype = media_type.strip_prefix("image/").unwrap_or("img");
+    let cleaned: String = subtype
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    match cleaned.as_str() {
+        "" => "img".into(),
+        "jpeg" => "jpg".into(),
+        other => other.to_string(),
+    }
+}
+
+fn store_image(dir: &Path, media_type: &str, data: &str) -> Result<String> {
+    let bytes = base64::decode(data).context("invalid base64 in an image block")?;
+    let relative = format!(
+        "images/{}.{}",
+        sha256_hex(&bytes),
+        image_extension(media_type)
+    );
+    let full = dir.join(&relative);
+    if !full.is_file() {
+        write_bytes_atomic(&full, &bytes)?;
+    }
+    Ok(relative)
+}
+
+/// The transcript as JSON, with image data stored in files and referenced by
+/// path so the model can edit the transcript without megabytes of base64.
+pub fn serialize_transcript(dir: &Path, history: &[Msg]) -> Result<Vec<u8>> {
+    let mut items = Vec::with_capacity(history.len());
+    for msg in history {
+        let mut blocks = Vec::with_capacity(msg.blocks.len());
+        for block in &msg.blocks {
+            let value = match block {
+                crate::history::Block::Image { media_type, data } => {
+                    let path = store_image(dir, media_type, data)?;
+                    serde_json::json!({
+                        "Image": {"media_type": media_type, "path": path}
+                    })
+                }
+                other => serde_json::to_value(other).context("serializing a block")?,
+            };
+            blocks.push(value);
+        }
+        items.push(serde_json::json!({"role": msg.role, "blocks": blocks}));
+    }
+    serde_json::to_vec(&serde_json::json!({"items": items})).context("serializing the transcript")
+}
+
 pub fn save_transcript(dir: &Path, history: &[Msg]) -> Result<String> {
     let path = dir.join(TRANSCRIPT_FILE);
-    let bytes = serde_json::to_vec(&serde_json::json!({"items": history}))
-        .context("serializing the transcript")?;
+    let bytes = serialize_transcript(dir, history)?;
     write_bytes_atomic(&path, &bytes)?;
     Ok(sha256_hex(&bytes))
 }
@@ -320,14 +419,14 @@ pub fn load_transcript(dir: &Path) -> Result<Vec<Msg>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
     };
-    match parse_transcript(&bytes) {
+    match parse_transcript(dir, &bytes) {
         Ok(history) => Ok(history),
         Err(first) => {
             let good = last_good_path(dir);
             if good.is_file() {
                 let bytes =
                     std::fs::read(&good).with_context(|| format!("reading {}", good.display()))?;
-                parse_transcript(&bytes).with_context(|| format!("parsing {}", good.display()))
+                parse_transcript(dir, &bytes).with_context(|| format!("parsing {}", good.display()))
             } else {
                 Err(first)
             }
@@ -932,6 +1031,80 @@ mod tests {
             read_pid(&session.dir),
             Some(1),
             "another process's marker stays"
+        );
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn images_are_stored_as_files_and_reloaded() {
+        use crate::history::Block;
+        let base = temp();
+        let (session, _) = Session::create_in(&base, Path::new("/work"), "m").unwrap();
+        let bytes = b"\x89PNG\r\n\x1a\nabc";
+        let data = base64::encode(bytes);
+        let history = vec![Msg {
+            role: Role::User,
+            blocks: vec![
+                Block::Text("look: ".into()),
+                Block::Image {
+                    media_type: "image/png".into(),
+                    data: data.clone(),
+                },
+            ],
+        }];
+        save_transcript(&session.dir, &history).unwrap();
+        let raw = std::fs::read_to_string(session.transcript_path()).unwrap();
+        assert!(raw.contains("\"path\":\"images/"), "{raw}");
+        assert!(!raw.contains(&data), "the transcript must not hold base64");
+        let files: Vec<_> = std::fs::read_dir(session.dir.join("images"))
+            .unwrap()
+            .flatten()
+            .collect();
+        assert_eq!(files.len(), 1);
+        assert_eq!(std::fs::read(files[0].path()).unwrap(), bytes);
+        let loaded = load_transcript(&session.dir).unwrap();
+        match &loaded[0].blocks[1] {
+            Block::Image { media_type, data } => {
+                assert_eq!(media_type, "image/png");
+                assert_eq!(data, &base64::encode(bytes));
+            }
+            other => panic!("unexpected block: {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn image_file_reference_becomes_base64_in_a_request() {
+        use crate::llm::provider::{RequestOptions, ToolChoice};
+        let base = temp();
+        let (session, _) = Session::create_in(&base, Path::new("/work"), "m").unwrap();
+        std::fs::create_dir_all(session.dir.join("images")).unwrap();
+        let bytes = b"PNGDATA";
+        std::fs::write(session.dir.join("images/1.png"), bytes).unwrap();
+        let transcript = serde_json::json!({"items": [{
+            "role": "user",
+            "blocks": [{"Image": {"media_type": "image/png", "path": "images/1.png"}}]
+        }]});
+        std::fs::write(
+            session.transcript_path(),
+            serde_json::to_vec(&transcript).unwrap(),
+        )
+        .unwrap();
+        let loaded = load_transcript(&session.dir).unwrap();
+        let cfg = crate::config::test_config();
+        let body = crate::llm::openai::build_body(
+            &cfg,
+            "sys",
+            "tool",
+            &loaded,
+            RequestOptions::normal(ToolChoice::Auto),
+        );
+        let url = body["messages"][1]["content"][0]["image_url"]["url"]
+            .as_str()
+            .unwrap();
+        assert_eq!(
+            url,
+            format!("data:image/png;base64,{}", base64::encode(bytes))
         );
         let _ = std::fs::remove_dir_all(base);
     }

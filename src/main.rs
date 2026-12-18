@@ -1,6 +1,7 @@
 //! `rh` — headless coding agent.
 
 mod agent;
+mod base64;
 mod bash;
 mod clipboard;
 mod compaction;

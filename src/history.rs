@@ -93,3 +93,20 @@ pub fn est_msg_tokens(m: &Msg) -> u64 {
         })
         .sum()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_image_costs_a_constant_number_of_tokens() {
+        let msg = Msg {
+            role: Role::User,
+            blocks: vec![Block::Image {
+                media_type: "image/png".into(),
+                data: "x".repeat(100_000),
+            }],
+        };
+        assert_eq!(est_msg_tokens(&msg), IMAGE_TOKENS);
+    }
+}

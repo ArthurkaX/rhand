@@ -1674,8 +1674,7 @@ impl Agent {
             }
             n += 1;
         };
-        let bytes = serde_json::to_vec(&serde_json::json!({"items": self.history}))
-            .context("serializing the old history")?;
+        let bytes = session::serialize_transcript(&self.session.dir, &self.history)?;
         std::fs::write(&path, bytes).with_context(|| format!("writing {}", path.display()))?;
         Ok(path)
     }
@@ -2147,7 +2146,7 @@ impl Agent {
             .get(self.saved_len..)
             .map(<[Msg]>::to_vec)
             .unwrap_or_default();
-        let mut edited = match session::parse_transcript(&raw) {
+        let mut edited = match session::parse_transcript(&self.session.dir, &raw) {
             Ok(items) => items,
             Err(e) => {
                 let error = format!("{e:#}");
@@ -2197,7 +2196,7 @@ impl Agent {
         let Ok(raw) = std::fs::read(&path) else {
             return false;
         };
-        let Ok(history) = session::parse_transcript(&raw) else {
+        let Ok(history) = session::parse_transcript(&self.session.dir, &raw) else {
             return false;
         };
         let Some((reason, detail)) = provider::transcript_rejection(error) else {

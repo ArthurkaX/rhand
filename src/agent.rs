@@ -348,7 +348,10 @@ impl Agent {
                 }
             }
         }
-        self.drop_thinking();
+        // Only a real edit to history invalidates preserved thinking.
+        if !replaced.is_empty() {
+            self.drop_thinking();
+        }
         let missing: Vec<u32> = ids.iter().filter(|n| !replaced.contains(n)).copied().collect();
         let mut report = if replaced.is_empty() {
             // A note without ids has no result to land in; keep it as this call's result.
@@ -576,6 +579,41 @@ mod tests {
         a.forget(&[1, 2], Some("kept: builds pass"));
         assert_eq!(content_of(&a, 1).as_deref(), Some("kept: builds pass"));
         assert_eq!(content_of(&a, 2).as_deref(), Some("[#2 forgotten]"));
+    }
+
+    fn has_thinking(a: &Agent) -> bool {
+        a.history
+            .iter()
+            .any(|m| m.blocks.iter().any(|b| matches!(b, Block::Thinking(_))))
+    }
+
+    fn with_thinking(mut a: Agent) -> Agent {
+        a.history.insert(
+            0,
+            Msg {
+                role: Role::Assistant,
+                blocks: vec![
+                    Block::Thinking(serde_json::json!({"type": "thinking", "signature": "s"})),
+                    Block::Text("ok".into()),
+                ],
+            },
+        );
+        a.history.push(Msg { role: Role::User, blocks: vec![result(1, "one")] });
+        a
+    }
+
+    #[test]
+    fn keeps_thinking_when_nothing_was_replaced() {
+        let mut a = with_thinking(agent());
+        let report = a.forget(&[], Some("just a note"));
+        assert_eq!(report, "note: just a note");
+        assert!(has_thinking(&a), "thinking must survive a no-op prune");
+        assert_eq!(content_of(&a, 1).as_deref(), Some("one"));
+
+        let mut a = with_thinking(agent());
+        let report = a.forget(&[7], None);
+        assert!(report.contains("nothing forgotten"), "{report}");
+        assert!(has_thinking(&a), "thinking must survive unknown ids");
     }
 
     #[test]

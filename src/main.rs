@@ -4,15 +4,16 @@ mod agent;
 mod anthropic;
 mod bash;
 mod config;
+mod events;
 mod history;
 mod meter;
 mod openai;
 mod provider;
-mod repl;
 mod providers;
 mod session;
 mod sse;
 mod text;
+mod ui;
 
 use anyhow::{Context, Result, bail};
 use lexopt::prelude::*;
@@ -96,16 +97,36 @@ async fn real_main() -> Result<()> {
 
     let cwd = std::env::current_dir().context("current directory")?;
     let session = session::Session::create()?;
+    let info = (cfg.model.clone(), cfg.effort.clone(), cfg.context_window);
     let client = reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(30))
         .build()
         .context("building HTTP client")?;
 
-    let mut agent = agent::Agent::new(cfg, client, session, cwd)?;
     let task = args.task.join(" ");
+    let interactive =
+        task.is_empty() && std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    let (sink, events): (Box<dyn events::Sink>, _) = if interactive {
+        let (sink, rx) = events::channel();
+        (sink, Some(rx))
+    } else {
+        (Box::new(events::Headless::default()), None)
+    };
+    let mut agent = agent::Agent::new(cfg, client, session, cwd, sink)?;
+    if interactive {
+        let (model, effort, window) = info;
+        return ui::tui::run(
+            agent,
+            events.expect("the channel of the interactive run"),
+            model,
+            effort,
+            window,
+        )
+        .await;
+    }
     if task.is_empty() {
-        // No task: a line-based REPL that keeps one history across tasks.
-        return repl::run(agent, std::io::stdout().is_terminal()).await;
+        // A pipe or a file: the line-based REPL, one history across tasks.
+        return ui::repl::run(agent, std::io::stdout().is_terminal()).await;
     }
     let result = agent.run(task).await;
     agent.report_jobs();

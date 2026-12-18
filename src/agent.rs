@@ -10,9 +10,9 @@ use std::time::{Duration, Instant};
 
 use crate::bash::{self, Detached, RunOutcome};
 use crate::config::Config;
+use crate::events::{Event, Meter, Sink, ToolResult};
 use crate::history::{Block, Msg, Role, est_msg_tokens, est_tokens};
-use crate::meter;
-use crate::provider::{self, Provider, ToolChoice, Usage};
+use crate::provider::{self, Progress, Provider, Reply, ToolChoice, Usage};
 use crate::providers;
 use crate::session::{self, Session};
 
@@ -58,19 +58,27 @@ pub struct Agent {
     started: Instant,
     /// Set to stop the command of the current turn (Ctrl-C).
     cancel: Arc<AtomicBool>,
+    /// Where turn events go: stderr when headless, the feed in the TUI.
+    sink: Box<dyn Sink>,
 }
 
 impl Agent {
-    pub fn new(cfg: Config, client: reqwest::Client, session: Session, cwd: PathBuf) -> Result<Self> {
+    pub fn new(
+        cfg: Config,
+        client: reqwest::Client,
+        session: Session,
+        cwd: PathBuf,
+        mut sink: Box<dyn Sink>,
+    ) -> Result<Self> {
         bash::ensure_cwd(&cwd)?;
         let system = provider::system_prompt(&cwd.display().to_string(), std::env::consts::OS);
         let schema = format!("{}{}", provider::tool_description(), provider::tool_parameters());
         let size = est_tokens(&system) + est_tokens(&schema);
-        eprintln!(
-            "[rh] prompt + tool schema ≈ {size} tokens · model {} · session {}",
-            cfg.model,
-            session.dir.display()
-        );
+        sink.emit(Event::Startup {
+            tokens: size,
+            model: cfg.model.clone(),
+            session: session.dir.clone(),
+        });
         let provider = providers::build(&cfg, client);
         Ok(Self {
             cfg,
@@ -87,6 +95,7 @@ impl Agent {
             total: Usage::default(),
             started: Instant::now(),
             cancel: Arc::new(AtomicBool::new(false)),
+            sink,
         })
     }
 
@@ -97,30 +106,21 @@ impl Agent {
         for turn in 1..=self.cfg.max_turns {
             self.maybe_compact().await?;
 
-            let mut printed = false;
-            let mut on_text = |t: &str| {
-                printed = true;
-                eprint!("{t}");
-            };
             let mut retried_thinking = false;
             let reply = loop {
-                match self
-                    .provider
-                    .complete(&self.system, &self.history, ToolChoice::Auto, &mut on_text)
-                    .await
-                {
+                match self.complete(ToolChoice::Auto).await {
                     Ok(r) => break r,
                     Err(e) if !retried_thinking && is_thinking_error(&e) => {
-                        eprintln!("[rh] thinking signature rejected: dropping all thinking blocks and retrying");
+                        self.sink.emit(Event::Notice(
+                            "thinking signature rejected: dropping all thinking blocks and retrying"
+                                .into(),
+                        ));
                         self.drop_thinking();
                         retried_thinking = true;
                     }
                     Err(e) => return Err(e),
                 }
             };
-            if printed {
-                eprintln!();
-            }
 
             if reply.stop_reason.as_deref() == Some("refusal") {
                 let text = reply.text();
@@ -130,6 +130,9 @@ impl Agent {
                 );
             }
             self.total.plus(reply.usage);
+            if let Some(text) = thinking_text(&reply) {
+                self.sink.emit(Event::Thinking(text));
+            }
             let truncated = reply.stop_reason.as_deref() == Some("max_tokens");
             let tool_uses: Vec<(String, Value)> = reply
                 .blocks
@@ -144,14 +147,15 @@ impl Agent {
             self.last_context = reply.usage.context();
             self.measured_at = self.history.len();
 
-            let meter_line = meter::line(
-                self.last_context,
-                self.cfg.context_window,
-                reply.usage,
-                self.cfg.price.as_ref().map(|p| self.total.cost(p)),
-                self.started.elapsed(),
+            let meter = Meter {
+                context: self.last_context,
+                window: self.cfg.context_window,
+                last: reply.usage,
+                cost: self.cfg.price.as_ref().map(|p| self.total.cost(p)),
+                elapsed: self.started.elapsed(),
                 turn,
-            );
+            };
+            let meter_line = meter.line();
 
             if tool_uses.is_empty() {
                 if truncated {
@@ -160,7 +164,7 @@ impl Agent {
                     ));
                     continue;
                 }
-                eprintln!("{meter_line}");
+                self.sink.emit(Event::Meter(meter));
                 let text = reply.text();
                 if text.trim().is_empty() {
                     bail!("model returned an empty reply without calling bash");
@@ -179,36 +183,45 @@ impl Agent {
                 ));
             }
             // Append-only: the meter is added to the same message, never rewritten.
-            results.push(Block::Text(meter_line.clone()));
+            results.push(Block::Text(meter_line));
             self.history.push(Msg { role: Role::User, blocks: results });
-            eprintln!("{meter_line}");
+            self.sink.emit(Event::Meter(meter));
         }
 
         bail!("no final answer after {} turns", self.cfg.max_turns)
     }
 
+    /// One provider request, streaming the reply's text to the sink.
+    async fn complete(&mut self, tools: ToolChoice) -> Result<Reply> {
+        let mut printed = false;
+        let sink = &mut self.sink;
+        let provider: &dyn Provider = &*self.provider;
+        // Disjoint field borrows: provider/system/history immutable beside the sink.
+        let result = provider
+            .complete(&self.system, &self.history, tools, &mut |event: Progress<'_>| match event {
+                Progress::Text(text) => {
+                    printed = true;
+                    sink.emit(Event::Text(text.to_string()));
+                }
+                Progress::Notice(notice) => sink.emit(Event::Notice(notice.to_string())),
+            })
+            .await;
+        if printed {
+            sink.emit(Event::TextEnd);
+        }
+        result
+    }
+
     async fn run_tool(&mut self, id: &str, input: Value) -> Block {
         let parsed: BashInput = match serde_json::from_value(input) {
             Ok(p) => p,
-            Err(e) => {
-                return Block::ToolResult {
-                    id: id.to_string(),
-                    n: self.calls + 1,
-                    content: format!("invalid bash input: {e}"),
-                    is_error: true,
-                };
-            }
+            Err(e) => return self.failed(id, self.calls + 1, format!("invalid bash input: {e}")),
         };
         let forget = parsed.forget.clone();
         let note = parsed.note.clone();
         let prune_only = parsed.command.trim().is_empty() && (!forget.is_empty() || note.is_some());
         if parsed.command.trim().is_empty() && !prune_only {
-            return Block::ToolResult {
-                id: id.to_string(),
-                n: self.calls + 1,
-                content: "command is empty".into(),
-                is_error: true,
-            };
+            return self.failed(id, self.calls + 1, "command is empty".into());
         }
         self.calls += 1;
         let n = self.calls;
@@ -216,7 +229,7 @@ impl Agent {
 
         if prune_only {
             let report = self.forget(&forget, note.as_deref());
-            eprintln!("#{n} prune: {report}");
+            self.sink.emit(Event::Prune { n, report: report.clone() });
             return Block::ToolResult {
                 id: id.to_string(),
                 n,
@@ -225,20 +238,47 @@ impl Agent {
             };
         }
 
-        let mut block = self.run_command(id, n, parsed).await;
+        let (mut block, mut result) = self.run_command(id, n, parsed).await;
         if pruning
             && let Block::ToolResult { content, .. } = &mut block
         {
             let report = self.forget(&forget, note.as_deref());
-            eprintln!("#{n} prune: {report}");
             content.push_str(&format!("\n{report}"));
+            if let Some(tool) = &mut result {
+                tool.forget = Some(report);
+            }
+        }
+        if let Some(tool) = result {
+            self.sink.emit(Event::ToolDone(tool));
         }
         block
     }
 
-    async fn run_command(&mut self, id: &str, n: u32, parsed: BashInput) -> Block {
+    /// A call that never ran: the model gets the reason, the feed a failed tool line.
+    fn failed(&mut self, id: &str, n: u32, message: String) -> Block {
+        let head = format!("#{n} {message}");
+        self.sink.emit(Event::ToolDone(ToolResult {
+            n,
+            head: head.clone(),
+            exit: None,
+            timed_out: false,
+            cancelled: false,
+            elapsed: Duration::ZERO,
+            output: String::new(),
+            full: None,
+            error: Some(message),
+            forget: None,
+        }));
+        Block::ToolResult { id: id.to_string(), n, content: head, is_error: true }
+    }
+
+    async fn run_command(&mut self, id: &str, n: u32, parsed: BashInput) -> (Block, Option<ToolResult>) {
         if parsed.detach.unwrap_or(false) {
-            eprintln!("#{n} $ {} [detach]", parsed.command);
+            self.sink.emit(Event::ToolStart {
+                n,
+                command: parsed.command.clone(),
+                detach: true,
+            });
             let job_id = self.jobs.len() as u32 + 1;
             let log = self.session.job_log(job_id);
             let command = parsed.command.clone();
@@ -249,37 +289,36 @@ impl Agent {
             let det = match spawned {
                 Ok(Ok(d)) => d,
                 Ok(Err(e)) => {
-                    return Block::ToolResult {
-                        id: id.to_string(),
-                        n,
-                        content: format!("#{n} detach failed: {e:#}"),
-                        is_error: true,
-                    };
+                    return (self.failed(id, n, format!("detach failed: {e:#}")), None);
                 }
                 Err(e) => {
-                    return Block::ToolResult {
-                        id: id.to_string(),
-                        n,
-                        content: format!("#{n} detach failed: {e}"),
-                        is_error: true,
-                    };
+                    return (self.failed(id, n, format!("detach failed: {e}")), None);
                 }
             };
-            eprintln!("#{n} detached job {job_id} pid {} log {}", det.pid, det.log.display());
+            self.sink.emit(Event::Detached {
+                n,
+                job: job_id,
+                pid: det.pid,
+                log: det.log.clone(),
+            });
             let content = format!(
                 "#{n} detached job={job_id} pid={} log={}",
                 det.pid,
                 det.log.display()
             );
             self.jobs.push(Job { id: job_id, det, finished: None });
-            return Block::ToolResult { id: id.to_string(), n, content, is_error: false };
+            return (Block::ToolResult { id: id.to_string(), n, content, is_error: false }, None);
         }
 
+        self.sink.emit(Event::ToolStart {
+            n,
+            command: parsed.command.clone(),
+            detach: false,
+        });
         let timeout = match parsed.timeout {
             Some(0) | None => self.cfg.default_timeout,
             Some(t) => t,
         };
-        eprintln!("#{n} $ {}", parsed.command);
         let command = parsed.command.clone();
         let cwd = self.cwd.clone();
         let limit = self.cfg.output_limit;
@@ -295,20 +334,10 @@ impl Agent {
         {
             Ok(Ok(o)) => o,
             Ok(Err(e)) => {
-                return Block::ToolResult {
-                    id: id.to_string(),
-                    n,
-                    content: format!("#{n} failed to run: {e:#}"),
-                    is_error: true,
-                };
+                return (self.failed(id, n, format!("failed to run: {e:#}")), None);
             }
             Err(e) => {
-                return Block::ToolResult {
-                    id: id.to_string(),
-                    n,
-                    content: format!("#{n} failed to run: {e}"),
-                    is_error: true,
-                };
+                return (self.failed(id, n, format!("failed to run: {e}")), None);
             }
         };
 
@@ -317,14 +346,16 @@ impl Agent {
         content.push_str(&head);
         content.push('\n');
         let truncated = outcome.output.chars().count() < outcome.full_chars;
+        let mut full = None;
         if truncated {
             // The full text is kept for the session; history only sees head+tail.
             content.push_str(&outcome.output);
             content.push('\n');
             content.push_str(&format!("full output: {}", full_path.display()));
             if let Err(e) = session::write_full(&full_path, &outcome.full) {
-                eprintln!("[rh] warning: {e:#}");
+                self.sink.emit(Event::Notice(format!("warning: {e:#}")));
             }
+            full = Some(full_path);
         } else {
             content.push_str(&outcome.output);
         }
@@ -335,10 +366,21 @@ impl Agent {
             content.push_str("\n[killed by the user]");
         }
 
-        preview(&head, &outcome.output);
         self.reap_jobs();
 
-        Block::ToolResult { id: id.to_string(), n, content, is_error: false }
+        let tool = ToolResult {
+            n,
+            head,
+            exit: outcome.exit_code,
+            timed_out: outcome.timed_out,
+            cancelled: outcome.cancelled,
+            elapsed: outcome.elapsed,
+            output: outcome.output,
+            full,
+            error: None,
+            forget: None,
+        };
+        (Block::ToolResult { id: id.to_string(), n, content, is_error: false }, Some(tool))
     }
 
     /// Replaces the contents of the given results and drops every thinking block
@@ -417,20 +459,25 @@ impl Agent {
         if estimated <= limit {
             return Ok(());
         }
-        eprintln!(
-            "[rh] compaction: estimated context {estimated} > {limit} ({:.0}% of {})",
+        self.sink.emit(Event::Notice(format!(
+            "compaction: estimated context {estimated} > {limit} ({:.0}% of {})",
             self.cfg.compact_at * 100.0,
             self.cfg.context_window
-        );
+        )));
 
         let mut retried = false;
         loop {
             let mut probe = self.history.clone();
             probe.push(Msg::user_text(COMPACT_PROMPT));
-            let mut sink = |_: &str| {};
+            let sink = &mut self.sink;
             match self
                 .provider
-                .complete(&self.system, &probe, ToolChoice::None, &mut sink)
+                .complete(&self.system, &probe, ToolChoice::None, &mut |event: Progress<'_>| {
+                    // Compaction shows no text, but retries must still be reported.
+                    if let Progress::Notice(notice) = event {
+                        sink.emit(Event::Notice(notice.to_string()));
+                    }
+                })
                 .await
             {
                 Ok(reply) => {
@@ -444,16 +491,18 @@ impl Agent {
                     ];
                     self.last_context = 0;
                     self.measured_at = 0;
-                    eprintln!(
-                        "[rh] compaction done: {} chars of summary, history reset to task + summary",
+                    self.sink.emit(Event::Notice(format!(
+                        "compaction done: {} chars of summary, history reset to task + summary",
                         summary.len()
-                    );
+                    )));
                     return Ok(());
                 }
                 Err(e) if !retried && is_length_error(&e) => {
-                    eprintln!("[rh] compaction request is too long: forgetting older outputs");
+                    self.sink.emit(Event::Notice(
+                        "compaction request is too long: forgetting older outputs".into(),
+                    ));
                     let report = self.forget_older_half();
-                    eprintln!("[rh] {report}");
+                    self.sink.emit(Event::Notice(report));
                     retried = true;
                 }
                 Err(e) => return Err(e),
@@ -468,7 +517,7 @@ impl Agent {
             }
             if let Some(code) = job.det.try_finish() {
                 job.finished = Some(code);
-                eprintln!("[rh] job {} finished with exit {code}", job.id);
+                self.sink.emit(Event::Notice(format!("job {} finished with exit {code}", job.id)));
             }
         }
     }
@@ -480,12 +529,12 @@ impl Agent {
                 continue;
             }
             if job.det.try_finish().is_none() {
-                eprintln!(
-                    "[rh] job {} is still running: pid {} log {}",
+                self.sink.emit(Event::Notice(format!(
+                    "job {} is still running: pid {} log {}",
                     job.id,
                     job.det.pid,
                     job.det.log.display()
-                );
+                )));
             }
         }
     }
@@ -544,16 +593,18 @@ fn is_length_error(e: &anyhow::Error) -> bool {
     .any(|needle| text.contains(needle))
 }
 
-fn preview(head: &str, output: &str) {
-    eprintln!("{head}");
-    for (shown, line) in output.lines().enumerate() {
-        if shown == 3 {
-            eprintln!("  …");
-            break;
+/// The text of the reply's thinking blocks, if the provider sent any.
+fn thinking_text(reply: &Reply) -> Option<String> {
+    let mut parts = Vec::new();
+    for block in &reply.blocks {
+        if let Block::Thinking(value) = block
+            && let Some(text) = value.get("thinking").and_then(Value::as_str)
+            && !text.trim().is_empty()
+        {
+            parts.push(text.trim().to_string());
         }
-        let short: String = line.chars().take(160).collect();
-        eprintln!("  {short}");
     }
+    (!parts.is_empty()).then(|| parts.join("\n\n"))
 }
 
 #[cfg(test)]
@@ -579,6 +630,7 @@ mod tests {
             total: Usage::default(),
             started: Instant::now(),
             cancel: Arc::new(AtomicBool::new(false)),
+            sink: Box::new(crate::events::Null),
         }
     }
 

@@ -67,6 +67,13 @@ impl Usage {
     }
 }
 
+/// What a request tells the user while it runs: streamed text and notices
+/// (retries, protocol surprises) that both consumers show in their own way.
+pub enum Progress<'a> {
+    Text(&'a str),
+    Notice(&'a str),
+}
+
 /// Whether the model may call tools on this request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolChoice {
@@ -99,7 +106,7 @@ pub trait Provider: Send + Sync {
         system: &'a str,
         history: &'a [Msg],
         tools: ToolChoice,
-        on_text: &'a mut dyn FnMut(&str),
+        progress: &'a mut dyn FnMut(Progress<'_>),
     ) -> Pin<Box<dyn Future<Output = Result<Reply>> + 'a>>;
 }
 
@@ -156,6 +163,7 @@ pub async fn send_with_retries(
     headers: HeaderMap,
     payload: &[u8],
     label: &str,
+    progress: &mut dyn FnMut(Progress<'_>),
 ) -> Result<reqwest::Response> {
     let mut attempt = 0u32;
     loop {
@@ -181,7 +189,10 @@ pub async fn send_with_retries(
         let retryable = status.as_u16() == 429 || status.is_server_error() || status.as_u16() == 529;
         if retryable && attempt < 5 {
             let backoff = Duration::from_secs(retry_after.unwrap_or(2u64.pow(attempt)).min(60));
-            eprintln!("[rh] {label}: {status}, retry {attempt}/5 in {}s", backoff.as_secs());
+            progress(Progress::Notice(&format!(
+                "{label}: {status}, retry {attempt}/5 in {}s",
+                backoff.as_secs()
+            )));
             tokio::time::sleep(backoff).await;
             continue;
         }

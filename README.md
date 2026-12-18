@@ -2,7 +2,7 @@
 
 A coding agent in Rust built on the [Freehand](https://github.com/microsoft/FreeHand) approach: one `bash` tool, a short prompt, a meter after every turn, and the model manages its own context. A few ideas come from [a0lite](https://github.com/agent0ai/a0lite).
 
-Status: MVP steps 1–3, headless plus a line-based REPL. The plan is in [PLAN.md](PLAN.md).
+Status: MVP steps 1–3 plus the step A interface: a full-screen TUI when run without a task on a terminal. The plan is in [PLAN.md](PLAN.md).
 
 ## Build and run
 
@@ -17,19 +17,34 @@ Options: `-c, --config <path>`, `-p, --provider anthropic|openai`, `-m, --model 
 
 ## Interactive mode
 
-`rh` without a task reads tasks line by line from stdin and keeps one history across them:
+`rh` without a task on a terminal opens a full-screen TUI:
 
 ```
-$ rh
-rh> fix the failing test
-...the turn runs, the answer goes to stdout...
-rh> now run the whole suite
-rh> /exit
+ feed: your task, the model's Markdown answer, compact tool calls with the tail
+ of their output, dim thinking summaries and prune notes (wheel or PgUp/PgDn,
+ drag to select and copy)
+
+ ⠹ Running $ cargo test 8s · ctrl-c to interrupt
+ ↳ a message typed during the turn · queued
+──────────────────────────────────────────────────────────────────────────────
+❯ fix the failing test
+──────────────────────────────────────────────────────────────────────────────
+ claude-opus-5-5 · high              context 23.4k/1M ▕███░░░░░░░░▏ 2% · turn 5
 ```
 
-`/exit` or Ctrl-D (EOF) leaves the REPL. Ctrl-C during a turn cancels that turn (the running bash command is killed), reports it to the model as an interrupted tool result, and keeps the session alive.
+Enter sends; Shift-Enter or Alt-Enter adds a line. ↑/↓ walks the input history
+(kept in `${XDG_STATE_HOME:-~/.local/state}/rhand/input_history`), Tab or Enter
+completes `/commands` and `@files`, and a message typed while the model works is
+queued for the next step. Ctrl-C interrupts the turn (the running bash command is
+killed and the model gets an interrupted tool result); twice on an empty input,
+or Ctrl-D, leaves rh. `/help`, `/clear` and `/quit` (`/exit`) are the commands.
 
-When stdout is a terminal, the REPL reports its state to Herdr with `ESC ] 7501;state=<idle|working|done|error>:app=rhand BEL`: `idle` at start and while waiting for input, `working` during a turn, `done` after a successful turn, `error` after a failed one. `rh "task"` stays headless and sends no reports.
+Without a terminal (`rh` on a pipe, or `rh "task"`) rh stays headless: the model's
+text, the commands, short output previews and the meter go to stderr, the final
+answer to stdout. On a pipe without a task it keeps the old line-based REPL
+(`rh> `, one history across tasks).
+
+The interactive interface reports its state to Herdr with `ESC ] 7501;state=<idle|working|done|error>:app=rhand BEL`: `idle` at start and while waiting for input, `working` during a turn, `done` after a successful turn, `error` after a failed one. `rh "task"` stays headless and sends no reports.
 
 ## Configuration
 

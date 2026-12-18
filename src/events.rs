@@ -1,0 +1,185 @@
+//! Turn events: everything the agent tells the user goes through a `Sink`, so the
+//! headless log and the TUI consume the same stream.
+
+use std::path::PathBuf;
+use std::time::Duration;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+
+use crate::meter;
+use crate::provider::Usage;
+
+/// What the footer shows after a reply.
+#[derive(Clone, Copy, Debug)]
+pub struct Meter {
+    pub context: u64,
+    pub window: u64,
+    pub last: Usage,
+    pub cost: Option<f64>,
+    pub elapsed: Duration,
+    pub turn: u32,
+}
+
+impl Meter {
+    /// The one-line meter appended to the tool results and echoed to stderr.
+    pub fn line(&self) -> String {
+        meter::line(self.context, self.window, self.last, self.cost, self.elapsed, self.turn)
+    }
+}
+
+/// The outcome of one `bash` call, as the feed needs it.
+#[derive(Clone, Debug)]
+pub struct ToolResult {
+    pub n: u32,
+    /// `#3 exit=0 1.2s`, or `#3 failed to run: …`.
+    pub head: String,
+    pub exit: Option<i32>,
+    pub timed_out: bool,
+    pub cancelled: bool,
+    pub elapsed: Duration,
+    /// Stripped output, possibly cut in the middle by the output limit.
+    pub output: String,
+    /// The file with the whole output when `output` was truncated.
+    pub full: Option<PathBuf>,
+    /// The call never ran (bad input, spawn failure): `head` says why.
+    pub error: Option<String>,
+    /// The prune report appended to this result.
+    pub forget: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub enum Event {
+    /// Once per session, before the first request.
+    Startup { tokens: u64, model: String, session: PathBuf },
+    /// A streamed piece of the model's text.
+    Text(String),
+    /// The text of one reply ended (a newline is due).
+    TextEnd,
+    /// The model's reasoning, shown dim.
+    Thinking(String),
+    ToolStart { n: u32, command: String, detach: bool },
+    ToolDone(ToolResult),
+    /// A detached job was started.
+    Detached { n: u32, job: u32, pid: u32, log: PathBuf },
+    /// A prune-only call: nothing ran.
+    Prune { n: u32, report: String },
+    Meter(Meter),
+    /// Anything worth a line of its own: retries, compaction, job exits.
+    Notice(String),
+}
+
+pub trait Sink: Send {
+    fn emit(&mut self, event: Event);
+}
+
+#[cfg(test)]
+pub struct Null;
+
+#[cfg(test)]
+impl Sink for Null {
+    fn emit(&mut self, _: Event) {}
+}
+
+/// Sends events to the TUI loop; `emit` never blocks.
+pub struct Channel(UnboundedSender<Event>);
+
+impl Sink for Channel {
+    fn emit(&mut self, event: Event) {
+        let _ = self.0.send(event);
+    }
+}
+
+pub fn channel() -> (Box<dyn Sink>, UnboundedReceiver<Event>) {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    (Box::new(Channel(tx)), rx)
+}
+
+/// Writes the same lines the headless agent always wrote to stderr.
+#[derive(Default)]
+pub struct Headless {
+    streaming: bool,
+}
+
+impl Sink for Headless {
+    fn emit(&mut self, event: Event) {
+        match event {
+            Event::Startup { tokens, model, session } => eprintln!(
+                "[rh] prompt + tool schema ≈ {tokens} tokens · model {model} · session {}",
+                session.display()
+            ),
+            Event::Text(text) => {
+                self.streaming = true;
+                eprint!("{text}");
+            }
+            Event::TextEnd => {
+                if self.streaming {
+                    eprintln!();
+                    self.streaming = false;
+                }
+            }
+            // Headless never showed the reasoning; keep it that way.
+            Event::Thinking(_) => {}
+            Event::ToolStart { n, command, detach } => {
+                eprintln!("#{n} $ {command}{}", if detach { " [detach]" } else { "" });
+            }
+            Event::ToolDone(t) => {
+                eprintln!("{}", t.head);
+                if t.error.is_none() {
+                    for line in preview(&t.output) {
+                        eprintln!("  {line}");
+                    }
+                }
+                if let Some(report) = t.forget {
+                    eprintln!("#{} prune: {report}", t.n);
+                }
+            }
+            Event::Detached { n, job, pid, log } => {
+                eprintln!("#{n} detached job {job} pid {pid} log {}", log.display());
+            }
+            Event::Prune { n, report } => eprintln!("#{n} prune: {report}"),
+            Event::Meter(m) => eprintln!("{}", m.line()),
+            Event::Notice(text) => {
+                if self.streaming {
+                    // Do not glue a notice to half a streamed line.
+                    eprintln!();
+                    self.streaming = false;
+                }
+                eprintln!("[rh] {text}");
+            }
+        }
+    }
+}
+
+/// The first three lines of a tool result, plus a marker when there are more.
+pub fn preview(output: &str) -> Vec<String> {
+    let mut lines = Vec::new();
+    for (shown, line) in output.lines().enumerate() {
+        if shown == 3 {
+            lines.push("…".to_string());
+            break;
+        }
+        lines.push(line.chars().take(160).collect());
+    }
+    lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_keeps_the_first_lines_and_marks_the_rest() {
+        assert_eq!(preview("a\nb"), ["a", "b"]);
+        assert_eq!(preview("1\n2\n3\n4\n5"), ["1", "2", "3", "…"]);
+        let long = "x".repeat(300);
+        assert_eq!(preview(&long)[0].chars().count(), 160);
+    }
+
+    #[test]
+    fn a_channel_sink_is_immediate() {
+        let (mut sink, mut rx) = channel();
+        sink.emit(Event::Text("hi".into()));
+        sink.emit(Event::TextEnd);
+        assert!(matches!(rx.try_recv(), Ok(Event::Text(t)) if t == "hi"));
+        assert!(matches!(rx.try_recv(), Ok(Event::TextEnd)));
+    }
+}

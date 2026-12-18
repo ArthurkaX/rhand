@@ -27,9 +27,9 @@ impl Provider for Anthropic {
         system: &'a str,
         history: &'a [Msg],
         tools: ToolChoice,
-        on_text: &'a mut dyn FnMut(&str),
+        progress: &'a mut dyn FnMut(provider::Progress<'_>),
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Reply>> + 'a>> {
-        Box::pin(self.complete_inner(system, history, tools, on_text))
+        Box::pin(self.complete_inner(system, history, tools, progress))
     }
 }
 
@@ -39,14 +39,14 @@ impl Anthropic {
         system: &str,
         history: &[Msg],
         tools: ToolChoice,
-        on_text: &mut dyn FnMut(&str),
+        progress: &mut dyn FnMut(provider::Progress<'_>),
     ) -> Result<Reply> {
         let url = format!("{}/v1/messages", self.cfg.base_url);
         let body = build_body(&self.cfg, system, history, tools);
         let payload = serde_json::to_vec(&body).context("serializing request")?;
         let hdrs = headers(&self.cfg)?;
-        let resp = provider::send_with_retries(&self.client, &url, hdrs, &payload, "Anthropic").await?;
-        read_stream(resp, on_text).await
+        let resp = provider::send_with_retries(&self.client, &url, hdrs, &payload, "Anthropic", progress).await?;
+        read_stream(resp, progress).await
     }
 }
 
@@ -180,7 +180,7 @@ enum Acc {
     ToolUse { id: String, name: String, json: String },
 }
 
-async fn read_stream(resp: reqwest::Response, on_text: &mut dyn FnMut(&str)) -> Result<Reply> {
+async fn read_stream(resp: reqwest::Response, progress: &mut dyn FnMut(provider::Progress<'_>)) -> Result<Reply> {
     let mut stream = resp.bytes_stream();
     let mut parser = SseParser::new();
     let mut accs: Vec<Option<Acc>> = Vec::new();
@@ -190,11 +190,11 @@ async fn read_stream(resp: reqwest::Response, on_text: &mut dyn FnMut(&str)) -> 
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.context("reading response stream")?;
         for ev in parser.push(&chunk) {
-            handle_event(&ev.event, &ev.data, &mut accs, &mut usage, &mut stop_reason, on_text)?;
+            handle_event(&ev.event, &ev.data, &mut accs, &mut usage, &mut stop_reason, progress)?;
         }
     }
     for ev in parser.finish() {
-        handle_event(&ev.event, &ev.data, &mut accs, &mut usage, &mut stop_reason, on_text)?;
+        handle_event(&ev.event, &ev.data, &mut accs, &mut usage, &mut stop_reason, progress)?;
     }
 
     let blocks = accs.into_iter().flatten().filter_map(finish_block).collect::<Vec<_>>();
@@ -228,7 +228,7 @@ fn handle_event(
     accs: &mut Vec<Option<Acc>>,
     usage: &mut Usage,
     stop_reason: &mut Option<String>,
-    on_text: &mut dyn FnMut(&str),
+    progress: &mut dyn FnMut(provider::Progress<'_>),
 ) -> Result<()> {
     let v: Value = match serde_json::from_str(data) {
         Ok(v) => v,
@@ -253,7 +253,7 @@ fn handle_event(
                 "text" => {
                     let t = block.get("text").and_then(Value::as_str).unwrap_or("");
                     if !t.is_empty() {
-                        on_text(t);
+                        progress(provider::Progress::Text(t));
                     }
                     Acc::Text(t.to_string())
                 }
@@ -264,7 +264,7 @@ fn handle_event(
                     json: String::new(),
                 },
                 other => {
-                    eprintln!("[rh] ignoring content block type {other:?}");
+                    progress(provider::Progress::Notice(&format!("ignoring content block type {other:?}")));
                     if accs.len() <= idx {
                         accs.resize_with(idx + 1, || None);
                     }
@@ -283,7 +283,7 @@ fn handle_event(
             match accs.get_mut(idx).and_then(Option::as_mut) {
                 Some(Acc::Text(t)) if ty == "text_delta" => {
                     let piece = delta.get("text").and_then(Value::as_str).unwrap_or("");
-                    on_text(piece);
+                    progress(provider::Progress::Text(piece));
                     t.push_str(piece);
                 }
                 Some(Acc::Thinking(val)) => {
@@ -441,7 +441,11 @@ mod tests {
         let mut usage = Usage::default();
         let mut stop = None;
         let mut text = String::new();
-        let mut on_text = |t: &str| text.push_str(t);
+        let mut progress = |event: provider::Progress<'_>| {
+            if let provider::Progress::Text(t) = event {
+                text.push_str(t);
+            }
+        };
         let evs = [
             ("message_start", r#"{"message":{"usage":{"input_tokens":10,"cache_read_input_tokens":4}}}"#),
             ("content_block_start", r#"{"index":0,"content_block":{"type":"thinking","thinking":""}}"#),
@@ -458,7 +462,7 @@ mod tests {
             ("message_delta", r#"{"delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":7}}"#),
         ];
         for (e, d) in evs {
-            handle_event(e, d, &mut accs, &mut usage, &mut stop, &mut on_text).unwrap();
+            handle_event(e, d, &mut accs, &mut usage, &mut stop, &mut progress).unwrap();
         }
         let reply = Reply {
             blocks: accs.into_iter().flatten().filter_map(finish_block).collect(),

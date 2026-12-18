@@ -27,9 +27,9 @@ impl Provider for OpenAi {
         system: &'a str,
         history: &'a [Msg],
         tools: ToolChoice,
-        on_text: &'a mut dyn FnMut(&str),
+        progress: &'a mut dyn FnMut(provider::Progress<'_>),
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Reply>> + 'a>> {
-        Box::pin(self.complete_inner(system, history, tools, on_text))
+        Box::pin(self.complete_inner(system, history, tools, progress))
     }
 }
 
@@ -39,7 +39,7 @@ impl OpenAi {
         system: &str,
         history: &[Msg],
         tools: ToolChoice,
-        on_text: &mut dyn FnMut(&str),
+        progress: &mut dyn FnMut(provider::Progress<'_>),
     ) -> Result<Reply> {
         let url = format!("{}/chat/completions", self.cfg.base_url);
         let body = build_body(&self.cfg, system, history, tools);
@@ -49,8 +49,8 @@ impl OpenAi {
             .context("API key is not a valid header value")?;
         hdrs.insert(AUTHORIZATION, key);
         hdrs.insert("content-type", HeaderValue::from_static("application/json"));
-        let resp = provider::send_with_retries(&self.client, &url, hdrs, &payload, "OpenAI").await?;
-        read_stream(resp, on_text).await
+        let resp = provider::send_with_retries(&self.client, &url, hdrs, &payload, "OpenAI", progress).await?;
+        read_stream(resp, progress).await
     }
 }
 
@@ -167,7 +167,7 @@ struct ToolAcc {
     args: String,
 }
 
-async fn read_stream(resp: reqwest::Response, on_text: &mut dyn FnMut(&str)) -> Result<Reply> {
+async fn read_stream(resp: reqwest::Response, progress: &mut dyn FnMut(provider::Progress<'_>)) -> Result<Reply> {
     let mut stream = resp.bytes_stream();
     let mut parser = SseParser::new();
     let mut text = String::new();
@@ -178,11 +178,11 @@ async fn read_stream(resp: reqwest::Response, on_text: &mut dyn FnMut(&str)) -> 
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.context("reading response stream")?;
         for ev in parser.push(&chunk) {
-            handle_chunk(&ev.data, &mut text, &mut tools, &mut usage, &mut finish, on_text)?;
+            handle_chunk(&ev.data, &mut text, &mut tools, &mut usage, &mut finish, progress)?;
         }
     }
     for ev in parser.finish() {
-        handle_chunk(&ev.data, &mut text, &mut tools, &mut usage, &mut finish, on_text)?;
+        handle_chunk(&ev.data, &mut text, &mut tools, &mut usage, &mut finish, progress)?;
     }
 
     let mut blocks = Vec::new();
@@ -209,7 +209,7 @@ fn handle_chunk(
     tools: &mut Vec<Option<ToolAcc>>,
     usage: &mut Usage,
     finish: &mut Option<String>,
-    on_text: &mut dyn FnMut(&str),
+    progress: &mut dyn FnMut(provider::Progress<'_>),
 ) -> Result<()> {
     let data = data.trim();
     if data.is_empty() || data == "[DONE]" {
@@ -235,7 +235,7 @@ fn handle_chunk(
     if let Some(piece) = delta.get("content").and_then(Value::as_str)
         && !piece.is_empty()
     {
-        on_text(piece);
+        progress(provider::Progress::Text(piece));
         text.push_str(piece);
     }
     if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
@@ -353,9 +353,13 @@ mod tests {
         let mut usage = Usage::default();
         let mut finish = None;
         let mut streamed = String::new();
-        let mut on_text = |t: &str| streamed.push_str(t);
+        let mut progress = |event: provider::Progress<'_>| {
+            if let provider::Progress::Text(t) = event {
+                streamed.push_str(t);
+            }
+        };
         for c in chunks {
-            handle_chunk(c, &mut text, &mut tools, &mut usage, &mut finish, &mut on_text).unwrap();
+            handle_chunk(c, &mut text, &mut tools, &mut usage, &mut finish, &mut progress).unwrap();
         }
         let mut blocks = Vec::new();
         if !text.is_empty() {
@@ -410,10 +414,10 @@ mod tests {
         let mut tools: Vec<Option<ToolAcc>> = Vec::new();
         let mut usage = Usage::default();
         let mut finish = None;
-        let mut on_text = |_: &str| {};
-        handle_chunk("[DONE]", &mut text, &mut tools, &mut usage, &mut finish, &mut on_text).unwrap();
-        handle_chunk("", &mut text, &mut tools, &mut usage, &mut finish, &mut on_text).unwrap();
-        handle_chunk("{}", &mut text, &mut tools, &mut usage, &mut finish, &mut on_text).unwrap();
+        let mut progress = |_: provider::Progress<'_>| {};
+        handle_chunk("[DONE]", &mut text, &mut tools, &mut usage, &mut finish, &mut progress).unwrap();
+        handle_chunk("", &mut text, &mut tools, &mut usage, &mut finish, &mut progress).unwrap();
+        handle_chunk("{}", &mut text, &mut tools, &mut usage, &mut finish, &mut progress).unwrap();
         assert!(text.is_empty() && tools.is_empty() && finish.is_none());
     }
 }

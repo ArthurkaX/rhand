@@ -267,6 +267,49 @@ fn handle_chunk(
     Ok(())
 }
 
+/// Lists the models an OpenAI-compatible service advertises at `GET /models`.
+#[allow(dead_code)] // wired to `/model` in the next step
+pub async fn list_models(client: &reqwest::Client, base_url: &str, api_key: &str) -> Result<Vec<String>> {
+    let url = format!("{}/models", base_url.trim_end_matches('/'));
+    let mut request = client.get(&url).timeout(std::time::Duration::from_secs(10));
+    if !api_key.is_empty() {
+        request = request.bearer_auth(api_key);
+    }
+    let response = request.send().await.with_context(|| format!("GET {url}"))?;
+    let status = response.status();
+    if !status.is_success() {
+        let body = response.text().await.unwrap_or_default();
+        let detail = body.trim();
+        if detail.is_empty() {
+            bail!("GET {url}: HTTP {status}");
+        }
+        bail!("GET {url}: HTTP {status}: {detail}");
+    }
+    let value: Value = response.json().await.context("parsing the /models response")?;
+    parse_models(&value)
+}
+
+fn parse_models(value: &Value) -> Result<Vec<String>> {
+    if let Some(data) = value.get("data").and_then(Value::as_array) {
+        return Ok(data
+            .iter()
+            .filter_map(|model| model.get("id").and_then(Value::as_str))
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
+            .collect());
+    }
+    if let Some(models) = value.get("models").and_then(Value::as_array) {
+        return Ok(models
+            .iter()
+            .filter(|model| model.get("visibility").and_then(Value::as_str).unwrap_or("list") == "list")
+            .filter_map(|model| model.get("slug").or_else(|| model.get("id")).and_then(Value::as_str))
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
+            .collect());
+    }
+    bail!("unexpected /models response: expected a `data` array")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -419,5 +462,73 @@ mod tests {
         handle_chunk("", &mut text, &mut tools, &mut usage, &mut finish, &mut progress).unwrap();
         handle_chunk("{}", &mut text, &mut tools, &mut usage, &mut finish, &mut progress).unwrap();
         assert!(text.is_empty() && tools.is_empty() && finish.is_none());
+    }
+
+    fn one_http_response(status: &str, body: &str) -> (String, std::thread::JoinHandle<String>) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let response = format!(
+            "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut head = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = stream.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                head.extend_from_slice(&buf[..n]);
+            }
+            stream.write_all(response.as_bytes()).unwrap();
+            String::from_utf8_lossy(&head).into_owned()
+        });
+        (format!("http://{addr}/v1"), server)
+    }
+
+    #[test]
+    fn parses_openai_and_plan_model_lists() {
+        let list = parse_models(&json!({
+            "object": "list",
+            "data": [{"id": "gpt-b"}, {"id": ""}, {"missing": true}, {"id": "gpt-a"}]
+        }))
+        .unwrap();
+        assert_eq!(list, ["gpt-b", "gpt-a"]);
+        let list = parse_models(&json!({
+            "models": [
+                {"slug": "m1", "visibility": "list"},
+                {"slug": "hidden", "visibility": "hidden"},
+                {"id": "m2"}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(list, ["m1", "m2"]);
+        assert!(parse_models(&json!({"error": "no models"})).is_err());
+    }
+
+    #[tokio::test]
+    async fn lists_models_from_the_service() {
+        let (base, server) = one_http_response("200 OK", r#"{"object":"list","data":[{"id":"gpt-a"},{"id":"gpt-b"}]}"#);
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let models = list_models(&client, &base, "sk-test").await.unwrap();
+        assert_eq!(models, ["gpt-a", "gpt-b"]);
+        let request = server.join().unwrap();
+        assert!(request.starts_with("GET /v1/models HTTP/1.1"), "{request}");
+        assert!(request.to_ascii_lowercase().contains("authorization: bearer sk-test"), "{request}");
+    }
+
+    #[tokio::test]
+    async fn reports_http_errors_from_models() {
+        let (base, server) = one_http_response("401 Unauthorized", r#"{"error":{"message":"bad key"}}"#);
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let err = list_models(&client, &base, "wrong").await.unwrap_err().to_string();
+        assert!(err.contains("401") && err.contains("bad key"), "{err}");
+        let _ = server.join().unwrap();
     }
 }

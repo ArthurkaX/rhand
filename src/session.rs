@@ -840,6 +840,57 @@ mod tests {
     }
 
     #[test]
+    fn transcript_survives_an_edit_tool_roundtrip() {
+        let base = temp();
+        let (session, _) = Session::create_in(&base, Path::new("/work"), "m").unwrap();
+        let history = vec![
+            Msg::user_text("change it"),
+            Msg {
+                role: Role::Assistant,
+                blocks: vec![Block::ToolUse {
+                    id: "tu_edit".into(),
+                    name: "edit".into(),
+                    input: json!({"path": "src/a.rs", "old": "let x = 1;", "new": "let x = 2;"}),
+                }],
+            },
+            Msg {
+                role: Role::User,
+                blocks: vec![Block::ToolResult {
+                    id: "tu_edit".into(),
+                    n: 3,
+                    content: "edited src/a.rs: lines 4-4\n4: let x = 2;".into(),
+                    is_error: false,
+                }],
+            },
+        ];
+        save_transcript(&session.dir, &history).unwrap();
+        let loaded = load_transcript(&session.dir).unwrap();
+        assert_eq!(loaded.len(), 3);
+        match &loaded[1].blocks[0] {
+            Block::ToolUse { id, name, input } => {
+                assert_eq!((id.as_str(), name.as_str()), ("tu_edit", "edit"));
+                assert_eq!(input["path"], "src/a.rs");
+                assert_eq!(input["old"], "let x = 1;");
+                assert_eq!(input["new"], "let x = 2;");
+            }
+            other => panic!("unexpected block: {other:?}"),
+        }
+        match &loaded[2].blocks[0] {
+            Block::ToolResult {
+                id,
+                n,
+                content,
+                is_error,
+            } => {
+                assert_eq!((id.as_str(), *n, is_error), ("tu_edit", 3, &false));
+                assert!(content.starts_with("edited src/a.rs: lines 4-4"));
+            }
+            other => panic!("unexpected block: {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
     fn lists_by_folder_newest_first_and_hides_empty_sessions() {
         let base = temp();
         let a = meta_with(&base, "20260101-100000", "/one", "first", 10);

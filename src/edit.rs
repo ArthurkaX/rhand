@@ -24,6 +24,35 @@ pub struct Outcome {
     pub content: String,
 }
 
+/// A compact line diff of a replacement: `-` for lines gone, `+` for lines
+/// added, with the unchanged prefix and suffix left out.
+pub fn diff_lines(old: &str, new: &str) -> Vec<(char, String)> {
+    let old_lines: Vec<&str> = old.lines().collect();
+    let new_lines: Vec<&str> = new.lines().collect();
+    let mut prefix = 0;
+    while prefix < old_lines.len()
+        && prefix < new_lines.len()
+        && old_lines[prefix] == new_lines[prefix]
+    {
+        prefix += 1;
+    }
+    let mut suffix = 0;
+    while prefix + suffix < old_lines.len()
+        && prefix + suffix < new_lines.len()
+        && old_lines[old_lines.len() - 1 - suffix] == new_lines[new_lines.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    let mut out = Vec::new();
+    for line in &old_lines[prefix..old_lines.len() - suffix] {
+        out.push(('-', (*line).to_string()));
+    }
+    for line in &new_lines[prefix..new_lines.len() - suffix] {
+        out.push(('+', (*line).to_string()));
+    }
+    out
+}
+
 /// Applies `old` -> `new` in `path` (relative to `cwd`); an empty `old`
 /// creates a new file with `new` as its contents.
 pub fn apply(cwd: &Path, path: &str, old: &str, new: &str) -> Result<Outcome> {
@@ -126,10 +155,7 @@ fn temp_path(full: &Path) -> PathBuf {
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "file".to_string());
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    dir.join(format!(
-        ".{name}.rh-edit-{}-{n}",
-        std::process::id()
-    ))
+    dir.join(format!(".{name}.rh-edit-{}-{n}", std::process::id()))
 }
 
 fn write_atomic(full: &Path, bytes: &[u8], permissions: Option<fs::Permissions>) -> Result<()> {
@@ -166,14 +192,26 @@ mod tests {
 
     fn temp_dir(name: &str) -> PathBuf {
         let n = DIR_COUNTER.fetch_add(1, Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!(
-            "rh-edit-{}-{}-{name}",
-            std::process::id(),
-            n
-        ));
+        let dir = std::env::temp_dir().join(format!("rh-edit-{}-{}-{name}", std::process::id(), n));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn diff_keeps_only_changed_lines() {
+        assert_eq!(
+            diff_lines("a\nb\nc", "a\nB\nc"),
+            [('-', "b".to_string()), ('+', "B".to_string())]
+        );
+        assert_eq!(
+            diff_lines("old", "new"),
+            [('-', "old".to_string()), ('+', "new".to_string())]
+        );
+        assert_eq!(
+            diff_lines("", "a\nb"),
+            [('+', "a".to_string()), ('+', "b".to_string())]
+        );
     }
 
     #[test]
@@ -233,7 +271,10 @@ mod tests {
         let dir = temp_dir("existing");
         fs::write(dir.join("a.txt"), "keep").unwrap();
         let err = apply(&dir, "a.txt", "", "new").unwrap_err();
-        assert_eq!(err.to_string(), "a.txt exists; use a non-empty old to edit it");
+        assert_eq!(
+            err.to_string(),
+            "a.txt exists; use a non-empty old to edit it"
+        );
         assert_eq!(fs::read_to_string(dir.join("a.txt")).unwrap(), "keep");
         let _ = fs::remove_dir_all(dir);
     }

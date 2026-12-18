@@ -132,7 +132,7 @@ model = "gpt-5"
 api_key_env = "OPENAI_API_KEY"     # or api_key = "..."
 ```
 
-Other keys: `theme = "auto" | "dark" | "light"` (the terminal background decides when it is `auto`), `api_key_file = "~/.config/rhand/key"` (the key is read from the file and trimmed; priority is `api_key` > `api_key_file` > `api_key_env`), `context_window`, `autocompact = 300000` (or `"off"`; the old `compact_at` is ignored with a warning), `max_turns` (300), `output_limit` (40000 chars), `default_timeout` (120 s), `price = { input = 4.0, output = 20.0, cache_read = 0.2, cache_write = 5.0 }` in USD per million tokens.
+Other keys: `theme = "auto" | "dark" | "light"` (the terminal background decides when it is `auto`), `api_key_file = "~/.config/rhand/key"` (the key is read from the file and trimmed; priority is `api_key` > `api_key_file` > `api_key_env`), `context_window`, `autocompact = 300000` (or `"off"`; the old `compact_at` is ignored with a warning), `max_turns` (300), `output_limit` (40000 chars), `check_interval` (60 s; how often bash returns control), `price = { input = 4.0, output = 20.0, cache_read = 0.2, cache_write = 5.0 }` in USD per million tokens. The old `default_timeout` is parsed for compatibility and ignored.
 
 `[headers]` is a table of arbitrary HTTP headers sent by every provider with every request, including `GET /models` (for example custom session headers):
 
@@ -144,4 +144,4 @@ x-custom-session-2 = "ses_example_12345"
 
 ## The tool
 
-`bash` with `command`, `description` (shown to the person instead of the command), `timeout_s` (default `default_timeout`), `check_s` (default 60) and `job`. Every call is a fresh `bash -lc` in a PTY, so shell state does not persist; a command still running after `check_s` keeps running in the background (output in `jobs/jobN.log`) and is waited on with `job=N`. The result ends with `[exit N, X.Xs]`, and after each turn a `[harness]` line gives the turn, context size, tokens, cost and time. The model manages its context by editing `transcript.json` itself; autocompaction is the fallback.
+`bash` with `command`, `description` (shown to the person instead of the command) and `job`. Every call is a fresh `bash -lc` in a PTY, so shell state does not persist; a command still running after `check_interval` seconds keeps running in the background (output in `jobs/jobN.log`) and is returned as `job=N`; `job=N` waits up to another `check_interval`. Old `check_s` and `timeout_s` arguments are ignored. The result ends with `[exit N, X.Xs]`, and after each turn a `[harness]` line gives the turn, context size, tokens, cost and time. The model manages its context by editing `transcript.json` itself; autocompaction is the fallback.

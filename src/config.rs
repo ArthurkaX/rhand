@@ -179,10 +179,8 @@ pub fn load(
         api_key,
         auth_bearer,
         max_tokens: file.max_tokens.unwrap_or(32_000),
-        effort: file.effort.or(match provider {
-            ProviderKind::Anthropic => Some("high".into()),
-            ProviderKind::Openai => None,
-        }),
+        // As in freehand: reasoning effort `high` unless the config says otherwise.
+        effort: file.effort.or(Some("high".into())),
         theme,
         context_window,
         compact_at: file.compact_at.unwrap_or(0.8),

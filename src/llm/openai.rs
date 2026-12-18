@@ -6,7 +6,7 @@ use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 use serde_json::{Value, json};
 
 use crate::config::Config;
-use crate::history::{Block, Msg, Role};
+use crate::history::{self, Block, Msg, Role};
 use crate::llm::provider::{self, Provider, Reply, ToolChoice, Usage};
 use crate::llm::sse::SseParser;
 
@@ -74,9 +74,125 @@ fn join_text(blocks: &[Block]) -> String {
     parts.join("\n")
 }
 
+/// Whether earlier `reasoning_content` goes back to the model, and whether an assistant
+/// tool-call message without any gets an empty one.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Reasoning {
+    send: bool,
+    fill_empty: bool,
+}
+
+/// The model name without a gateway prefix or account suffix, lowercased:
+/// `ollama/deepseek-v4.1-flash:1214` -> `deepseek-v4.1-flash:1214`.
+fn model_slug(model: &str) -> String {
+    let lower = model.to_lowercase();
+    let last = lower.rsplit('/').next().unwrap_or("");
+    last.split('@').next().unwrap_or("").to_string()
+}
+
+fn host(base_url: &str) -> String {
+    let rest = base_url.split("://").nth(1).unwrap_or(base_url);
+    let authority = rest.split('/').next().unwrap_or("");
+    authority.split(':').next().unwrap_or("").to_lowercase()
+}
+
+/// `prefix` followed by a digit in `lo..=hi`.
+fn starts_with_digit(slug: &str, prefix: &str, lo: char, hi: char) -> bool {
+    slug.strip_prefix(prefix)
+        .and_then(|rest| rest.chars().next())
+        .is_some_and(|c| (lo..=hi).contains(&c))
+}
+
+/// DeepSeek, Kimi, GLM, MiniMax and Qwen think between tool calls and expect their earlier
+/// `reasoning_content` back during a tool-call turn; without it they plan from scratch on
+/// every call. DeepSeek and Kimi also reject a tool-call message that lacks the field.
+fn reasoning_policy(base_url: &str, model: &str) -> Reasoning {
+    let host = host(base_url);
+    let slug = model_slug(model);
+    let s = slug.as_str();
+    let on_host = |hosts: &[&str]| hosts.iter().any(|h| host.ends_with(h));
+    let strict_host = on_host(&[
+        "deepseek.com",
+        "moonshot.ai",
+        "moonshot.cn",
+        "kimi.ai",
+        "kimi.com",
+        "bigmodel.cn",
+        "z.ai",
+    ]);
+    let deepseek = s.starts_with("deepseek-reasoner")
+        || starts_with_digit(s, "deepseek-r", '0', '9')
+        || starts_with_digit(s, "deepseek-v", '4', '9');
+    let kimi = starts_with_digit(s, "kimi-k", '2', '9');
+    let interleaved = strict_host
+        || on_host(&[
+            "minimax.io",
+            "minimax.cn",
+            "minimaxi.com",
+            "aliyuncs.com",
+            "qwencloud.com",
+        ])
+        || deepseek
+        || kimi
+        || s.starts_with("deepseek-v3.2")
+        || s.starts_with("deepseek-flash")
+        || starts_with_digit(s, "glm-4.", '5', '9')
+        || starts_with_digit(s, "glm-", '5', '9')
+        || starts_with_digit(s, "minimax-m", '2', '9')
+        || starts_with_digit(s, "qwen", '3', '9')
+        || s.starts_with("qwq");
+    Reasoning {
+        send: interleaved,
+        fill_empty: interleaved && (strict_host || deepseek || kimi || s.starts_with("glm-")),
+    }
+}
+
+/// Request fields for the reasoning effort. DeepSeek models switch thinking on with
+/// `thinking`; V4 also takes `reasoning_effort`. `none`/`off` turns thinking off.
+fn effort_fields(base_url: &str, model: &str, effort: &str) -> Value {
+    let slug = model_slug(model);
+    let off = matches!(effort, "none" | "off");
+    let deepseek = host(base_url).ends_with("deepseek.com")
+        || [
+            "deepseek-reasoner",
+            "deepseek-v3.2",
+            "deepseek-v4",
+            "deepseek-flash",
+        ]
+        .iter()
+        .any(|p| slug.starts_with(p));
+    if deepseek {
+        if off {
+            return json!({"thinking": {"type": "disabled"}});
+        }
+        let mut out = json!({"thinking": {"type": "enabled"}});
+        if slug.starts_with("deepseek-v4") || slug.starts_with("deepseek-flash") {
+            out["reasoning_effort"] = json!(effort);
+        }
+        return out;
+    }
+    json!({"reasoning_effort": effort})
+}
+
+/// The text of the message's `reasoning_content` blocks.
+fn reasoning_text(blocks: &[Block]) -> Option<String> {
+    let parts: Vec<&str> = blocks
+        .iter()
+        .filter_map(|b| match b {
+            Block::Thinking(v)
+                if v.get("type").and_then(Value::as_str) == Some(history::REASONING_CONTENT) =>
+            {
+                v.get("thinking").and_then(Value::as_str)
+            }
+            _ => None,
+        })
+        .collect();
+    (!parts.is_empty()).then(|| parts.join("\n"))
+}
+
 /// Converts neutral history into OpenAI `messages`.
 /// Tool results become `role: "tool"` messages; user text follows them as a separate message.
-fn messages_json(history: &[Msg]) -> Vec<Value> {
+fn messages_json(history: &[Msg], reasoning: Reasoning) -> Vec<Value> {
     let mut out = Vec::new();
     for msg in history {
         match msg.role {
@@ -105,16 +221,29 @@ fn messages_json(history: &[Msg]) -> Vec<Value> {
                     })
                     .collect();
                 let text = join_text(&msg.blocks);
-                if !tool_calls.is_empty() {
-                    out.push(json!({
+                let thought = reasoning
+                    .send
+                    .then(|| reasoning_text(&msg.blocks))
+                    .flatten();
+                let mut m = if !tool_calls.is_empty() {
+                    json!({
                         "role": "assistant",
                         "content": if text.is_empty() { Value::Null } else { Value::String(text) },
                         "tool_calls": tool_calls,
-                    }));
+                    })
                 } else if !text.is_empty() {
-                    out.push(json!({"role": "assistant", "content": text}));
+                    json!({"role": "assistant", "content": text})
+                } else {
+                    continue;
+                };
+                match thought {
+                    Some(t) => m["reasoning_content"] = json!(t),
+                    None if reasoning.fill_empty && m.get("tool_calls").is_some() => {
+                        m["reasoning_content"] = json!("");
+                    }
+                    None => {}
                 }
-                // Thinking blocks are provider-specific and are never sent here.
+                out.push(m);
             }
         }
     }
@@ -123,7 +252,10 @@ fn messages_json(history: &[Msg]) -> Vec<Value> {
 
 pub fn build_body(cfg: &Config, system: &str, history: &[Msg], tools: ToolChoice) -> Value {
     let mut messages = vec![json!({"role": "system", "content": system})];
-    messages.extend(messages_json(history));
+    messages.extend(messages_json(
+        history,
+        reasoning_policy(&cfg.base_url, &cfg.model),
+    ));
     let mut body = json!({
         "model": cfg.model,
         "messages": messages,
@@ -140,8 +272,11 @@ pub fn build_body(cfg: &Config, system: &str, history: &[Msg], tools: ToolChoice
     });
     if let Some(effort) = &cfg.effort
         && !effort.is_empty()
+        && let Value::Object(fields) = effort_fields(&cfg.base_url, &cfg.model, effort)
     {
-        body["reasoning_effort"] = json!(effort);
+        for (k, v) in fields {
+            body[k] = v;
+        }
     }
     if tools == ToolChoice::None {
         body["tool_choice"] = json!("none");
@@ -190,6 +325,7 @@ async fn read_stream(
     let mut stream = resp.bytes_stream();
     let mut parser = SseParser::new();
     let mut text = String::new();
+    let mut reasoning = String::new();
     let mut tools: Vec<Option<ToolAcc>> = Vec::new();
     let mut usage = Usage::default();
     let mut finish: Option<String> = None;
@@ -200,6 +336,7 @@ async fn read_stream(
             handle_chunk(
                 &ev.data,
                 &mut text,
+                &mut reasoning,
                 &mut tools,
                 &mut usage,
                 &mut finish,
@@ -211,6 +348,7 @@ async fn read_stream(
         handle_chunk(
             &ev.data,
             &mut text,
+            &mut reasoning,
             &mut tools,
             &mut usage,
             &mut finish,
@@ -219,6 +357,9 @@ async fn read_stream(
     }
 
     let mut blocks = Vec::new();
+    if !reasoning.is_empty() {
+        blocks.push(history::reasoning_block(reasoning));
+    }
     if !text.is_empty() {
         blocks.push(Block::Text(text));
     }
@@ -247,6 +388,7 @@ async fn read_stream(
 fn handle_chunk(
     data: &str,
     text: &mut String,
+    reasoning: &mut String,
     tools: &mut Vec<Option<ToolAcc>>,
     usage: &mut Usage,
     finish: &mut Option<String>,
@@ -273,6 +415,13 @@ fn handle_chunk(
         *finish = Some(reason.to_string());
     }
     let delta = &choice["delta"];
+    if let Some(piece) = delta
+        .get("reasoning_content")
+        .or_else(|| delta.get("reasoning"))
+        .and_then(Value::as_str)
+    {
+        reasoning.push_str(piece);
+    }
     if let Some(piece) = delta.get("content").and_then(Value::as_str)
         && !piece.is_empty()
     {
@@ -412,7 +561,7 @@ mod tests {
 
     #[test]
     fn converts_history_to_openai_messages() {
-        let msgs = messages_json(&sample_history());
+        let msgs = messages_json(&sample_history(), Reasoning::default());
         assert_eq!(msgs.len(), 4);
         assert_eq!(msgs[0], json!({"role": "user", "content": "do it"}));
         assert_eq!(msgs[1]["role"], "assistant");
@@ -428,6 +577,7 @@ mod tests {
             msgs[1].to_string().find("secret").is_none(),
             "thinking must not be sent"
         );
+        assert!(msgs[1].get("reasoning_content").is_none());
         assert_eq!(msgs[2]["role"], "tool");
         assert_eq!(msgs[2]["tool_call_id"], "call_1");
         assert_eq!(
@@ -497,6 +647,7 @@ mod tests {
             "[DONE]",
         ];
         let mut text = String::new();
+        let mut reasoning = String::new();
         let mut tools: Vec<Option<ToolAcc>> = Vec::new();
         let mut usage = Usage::default();
         let mut finish = None;
@@ -510,6 +661,7 @@ mod tests {
             handle_chunk(
                 c,
                 &mut text,
+                &mut reasoning,
                 &mut tools,
                 &mut usage,
                 &mut finish,
@@ -576,6 +728,7 @@ mod tests {
     #[test]
     fn ignores_done_and_empty_chunks() {
         let mut text = String::new();
+        let mut reasoning = String::new();
         let mut tools: Vec<Option<ToolAcc>> = Vec::new();
         let mut usage = Usage::default();
         let mut finish = None;
@@ -583,6 +736,7 @@ mod tests {
         handle_chunk(
             "[DONE]",
             &mut text,
+            &mut reasoning,
             &mut tools,
             &mut usage,
             &mut finish,
@@ -592,6 +746,7 @@ mod tests {
         handle_chunk(
             "",
             &mut text,
+            &mut reasoning,
             &mut tools,
             &mut usage,
             &mut finish,
@@ -601,6 +756,7 @@ mod tests {
         handle_chunk(
             "{}",
             &mut text,
+            &mut reasoning,
             &mut tools,
             &mut usage,
             &mut finish,
@@ -700,5 +856,114 @@ mod tests {
             .to_string();
         assert!(err.contains("401") && err.contains("bad key"), "{err}");
         let _ = server.join().unwrap();
+    }
+
+    fn deepseek_history() -> Vec<Msg> {
+        vec![
+            Msg::user_text("do it"),
+            Msg {
+                role: Role::Assistant,
+                blocks: vec![
+                    history::reasoning_block("plan: run ls"),
+                    Block::ToolUse {
+                        id: "call_1".into(),
+                        name: "bash".into(),
+                        input: json!({"command": "ls"}),
+                    },
+                ],
+            },
+            Msg {
+                role: Role::User,
+                blocks: vec![Block::ToolResult {
+                    id: "call_1".into(),
+                    n: 1,
+                    content: "file".into(),
+                    is_error: false,
+                }],
+            },
+            Msg {
+                role: Role::Assistant,
+                blocks: vec![Block::ToolUse {
+                    id: "call_2".into(),
+                    name: "bash".into(),
+                    input: json!({"command": "pwd"}),
+                }],
+            },
+        ]
+    }
+
+    #[test]
+    fn deepseek_gets_its_reasoning_back() {
+        let policy = reasoning_policy(
+            "http://127.0.0.1:8080/v1",
+            "ollama/deepseek-v4.1-flash:1214",
+        );
+        assert_eq!(
+            policy,
+            Reasoning {
+                send: true,
+                fill_empty: true
+            }
+        );
+        let msgs = messages_json(&deepseek_history(), policy);
+        assert_eq!(msgs[1]["reasoning_content"], "plan: run ls");
+        // A tool-call message without reasoning still carries the field.
+        assert_eq!(msgs[3]["reasoning_content"], "");
+    }
+
+    #[test]
+    fn other_models_get_no_reasoning_fields() {
+        let policy = reasoning_policy("https://api.openai.com/v1", "gpt-5");
+        assert_eq!(policy, Reasoning::default());
+        let msgs = messages_json(&deepseek_history(), policy);
+        assert!(msgs.iter().all(|m| m.get("reasoning_content").is_none()));
+    }
+
+    #[test]
+    fn deepseek_effort_turns_thinking_on() {
+        let url = "http://h:8080/v1";
+        assert_eq!(
+            effort_fields(url, "ollama/deepseek-v4.1-flash", "medium"),
+            json!({"thinking": {"type": "enabled"}, "reasoning_effort": "medium"})
+        );
+        assert_eq!(
+            effort_fields(url, "deepseek-v4.1-flash", "none"),
+            json!({"thinking": {"type": "disabled"}})
+        );
+        assert_eq!(
+            effort_fields(url, "deepseek-reasoner", "high"),
+            json!({"thinking": {"type": "enabled"}})
+        );
+        assert_eq!(
+            effort_fields(url, "gpt-5", "low"),
+            json!({"reasoning_effort": "low"})
+        );
+    }
+
+    #[test]
+    fn streamed_reasoning_becomes_a_thinking_block() {
+        let mut text = String::new();
+        let mut reasoning = String::new();
+        let mut tools: Vec<Option<ToolAcc>> = Vec::new();
+        let mut usage = Usage::default();
+        let mut finish = None;
+        let mut progress = |_: provider::Progress<'_>| {};
+        for c in [
+            r#"{"choices":[{"delta":{"reasoning_content":"think "}}]}"#,
+            r#"{"choices":[{"delta":{"reasoning_content":"more"}}]}"#,
+        ] {
+            handle_chunk(
+                c,
+                &mut text,
+                &mut reasoning,
+                &mut tools,
+                &mut usage,
+                &mut finish,
+                &mut progress,
+            )
+            .unwrap();
+        }
+        assert_eq!(reasoning, "think more");
+        assert!(text.is_empty());
     }
 }

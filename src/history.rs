@@ -28,6 +28,23 @@ pub enum Block {
     },
 }
 
+/// `type` of a thinking block holding `reasoning_content` from an OpenAI-compatible API.
+/// It carries no signature, so editing the history around it does not invalidate it.
+pub const REASONING_CONTENT: &str = "reasoning_content";
+
+/// A thinking block from an OpenAI-compatible API: `{"type": "reasoning_content", "thinking": text}`.
+pub fn reasoning_block(text: impl Into<String>) -> Block {
+    Block::Thinking(serde_json::json!({"type": REASONING_CONTENT, "thinking": text.into()}))
+}
+
+impl Block {
+    /// A thinking block that only verifies with the provider that signed it (Anthropic).
+    pub fn is_signed_thinking(&self) -> bool {
+        matches!(self, Block::Thinking(v)
+            if v.get("type").and_then(Value::as_str) != Some(REASONING_CONTENT))
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Msg {
     pub role: Role,

@@ -96,7 +96,9 @@ fn messages_json(history: &[Msg]) -> Vec<Value> {
                         content.push(json!({"type": "text", "text": t}));
                     }
                 }
-                Block::Thinking(v) => content.push(v.clone()),
+                // Reasoning from an OpenAI-compatible API means nothing to Anthropic.
+                b @ Block::Thinking(v) if b.is_signed_thinking() => content.push(v.clone()),
+                Block::Thinking(_) => {}
                 Block::ToolUse { id, name, input } => {
                     content
                         .push(json!({"type": "tool_use", "id": id, "name": name, "input": input}));

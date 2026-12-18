@@ -585,7 +585,7 @@ impl Agent {
 
     fn drop_thinking(&mut self) {
         for msg in &mut self.history {
-            msg.blocks.retain(|b| !matches!(b, Block::Thinking(_)));
+            msg.blocks.retain(|b| !b.is_signed_thinking());
         }
         self.history.retain(|m| !m.blocks.is_empty());
     }
@@ -1051,8 +1051,7 @@ fn strip_thinking(history: Vec<Msg>) -> (Vec<Msg>, usize) {
     let mut out = Vec::with_capacity(history.len());
     for mut msg in history {
         let before = msg.blocks.len();
-        msg.blocks
-            .retain(|block| !matches!(block, Block::Thinking(_)));
+        msg.blocks.retain(|block| !block.is_signed_thinking());
         dropped += before - msg.blocks.len();
         if !msg.blocks.is_empty() {
             out.push(msg);

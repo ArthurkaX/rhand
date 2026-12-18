@@ -9,7 +9,7 @@ use crate::llm::provider::Usage;
 use crate::meter;
 
 /// What the footer shows after a reply.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Meter {
     /// Context size after the reply, for the footer and the stored session.
     pub context: u64,
@@ -20,19 +20,26 @@ pub struct Meter {
     pub cost: Option<f64>,
     pub elapsed: Duration,
     pub turn: u32,
+    /// Short status of still-running background jobs, e.g. `jobs: 3 running 12m (2m over)`.
+    pub jobs: Option<String>,
 }
 
 impl Meter {
     /// The one-line status appended to the tool results and echoed to stderr.
     pub fn line(&self) -> String {
-        meter::line(
+        let mut line = meter::line(
             self.prompt,
             self.window,
             self.total,
             self.cost,
             self.elapsed,
             self.turn,
-        )
+        );
+        if let Some(jobs) = &self.jobs {
+            line.push_str(" | ");
+            line.push_str(jobs);
+        }
+        line
     }
 }
 

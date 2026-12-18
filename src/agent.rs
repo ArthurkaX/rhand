@@ -42,7 +42,6 @@ struct BashInput {
 #[derive(Clone, Copy, Debug)]
 struct JobFinish {
     exit: Option<i32>,
-    timed_out: bool,
     elapsed: Duration,
 }
 
@@ -50,7 +49,6 @@ struct ToolOutput {
     text: String,
     tail: String,
     exit: Option<i32>,
-    timed_out: bool,
     cancelled: bool,
     elapsed: Duration,
     job: Option<u32>,
@@ -66,7 +64,7 @@ struct Job {
     kind: JobKind,
     log: PathBuf,
     started: Instant,
-    timeout_s: u64,
+    expected_s: u64,
     /// Output bytes already returned to the model (for `job=N` waits).
     offset: usize,
     finished: Option<JobFinish>,
@@ -85,12 +83,10 @@ impl Job {
         let finish = match &mut self.kind {
             JobKind::Legacy(det) => det.try_finish().map(|code| JobFinish {
                 exit: Some(code),
-                timed_out: false,
                 elapsed: self.started.elapsed(),
             }),
             JobKind::Pty(pty) => pty.finish_info().map(|info| JobFinish {
                 exit: info.exit_code,
-                timed_out: pty.timed_out(),
                 elapsed: info.elapsed,
             }),
         };
@@ -371,6 +367,7 @@ impl Agent {
             self.last_context = reply_context;
             self.measured_at = self.history.len();
 
+            let jobs = self.running_jobs_summary();
             let meter = Meter {
                 context: reply_context,
                 prompt: reply.usage.prompt(),
@@ -379,6 +376,7 @@ impl Agent {
                 cost: self.cfg.price.as_ref().map(|p| self.total.cost(p)),
                 elapsed: self.started.elapsed(),
                 turn: self.turns_done,
+                jobs,
             };
             let meter_line = meter.line();
 
@@ -641,7 +639,7 @@ impl Agent {
                 kind: JobKind::Legacy(det),
                 log,
                 started,
-                timeout_s: 0,
+                expected_s: 0,
                 offset: 0,
                 finished: None,
                 model_reported: true,
@@ -664,7 +662,7 @@ impl Agent {
             description: parsed.description.clone(),
             detach: false,
         });
-        let timeout_s = match parsed.timeout_s.or(parsed.timeout) {
+        let expected_s = match parsed.timeout_s.or(parsed.timeout) {
             Some(0) | None => self.cfg.default_timeout,
             Some(t) => t,
         };
@@ -677,19 +675,16 @@ impl Agent {
         // A fresh flag per command: an interrupted turn can only stop its own command.
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel = cancel.clone();
-        let pty = match tokio::task::spawn_blocking(move || {
-            bash::PtyRun::start(&command, &cwd, Duration::from_secs(timeout_s))
-        })
-        .await
-        {
-            Ok(Ok(pty)) => pty,
-            Ok(Err(e)) => {
-                return (self.failed(id, n, format!("failed to run: {e:#}")), None);
-            }
-            Err(e) => {
-                return (self.failed(id, n, format!("failed to run: {e}")), None);
-            }
-        };
+        let pty =
+            match tokio::task::spawn_blocking(move || bash::PtyRun::start(&command, &cwd)).await {
+                Ok(Ok(pty)) => pty,
+                Ok(Err(e)) => {
+                    return (self.failed(id, n, format!("failed to run: {e:#}")), None);
+                }
+                Err(e) => {
+                    return (self.failed(id, n, format!("failed to run: {e}")), None);
+                }
+            };
         let live = Arc::clone(&self.sink);
         let wait_pty = pty.clone();
         let until = pty.started + Duration::from_secs(check_s);
@@ -714,7 +709,7 @@ impl Agent {
             }
         };
 
-        if outcome.running && !outcome.cancelled && !outcome.timed_out {
+        if outcome.running && !outcome.cancelled {
             let job_id = self.next_job_id();
             let log = self.session.job_log(job_id);
             if let Err(e) = pty.enable_log(&log) {
@@ -729,13 +724,13 @@ impl Agent {
                 kind: JobKind::Pty(pty.clone()),
                 log,
                 started: pty.started,
-                timeout_s,
+                expected_s,
                 offset: outcome.end_offset,
                 finished: None,
                 model_reported: false,
                 ui_noticed: false,
             });
-            let tail = running_line(job_id, pty.pid, outcome.elapsed);
+            let tail = running_line(job_id, pty.pid, outcome.elapsed, expected_s);
             return self.tool_result_from_output(
                 id,
                 n,
@@ -743,7 +738,6 @@ impl Agent {
                     text: outcome.output,
                     tail,
                     exit: None,
-                    timed_out: false,
                     cancelled: false,
                     elapsed: outcome.elapsed,
                     job: Some(job_id),
@@ -753,8 +747,6 @@ impl Agent {
 
         let tail = if outcome.cancelled {
             "[killed by the user]".to_string()
-        } else if outcome.timed_out {
-            format!("[killed after {timeout_s}s timeout]")
         } else {
             let code = outcome
                 .exit_code
@@ -769,7 +761,6 @@ impl Agent {
                 text: outcome.output,
                 tail,
                 exit: outcome.exit_code,
-                timed_out: outcome.timed_out,
                 cancelled: outcome.cancelled,
                 elapsed: outcome.elapsed,
                 job: None,
@@ -787,11 +778,11 @@ impl Agent {
         let Some(index) = self.jobs.iter().position(|job| job.id == job_id) else {
             return (self.failed(id, n, format!("job {job_id} not found")), None);
         };
-        let (pty, from, timeout_s) = match &self.jobs[index].kind {
+        let (pty, from, expected_s) = match &self.jobs[index].kind {
             JobKind::Pty(pty) => (
                 pty.clone(),
                 self.jobs[index].offset,
-                self.jobs[index].timeout_s,
+                self.jobs[index].expected_s,
             ),
             JobKind::Legacy(_) => {
                 return (
@@ -839,7 +830,6 @@ impl Agent {
         if !outcome.running {
             let finish = JobFinish {
                 exit: outcome.exit_code,
-                timed_out: outcome.timed_out,
                 elapsed: outcome.elapsed,
             };
             job.finished = Some(finish);
@@ -857,7 +847,7 @@ impl Agent {
             let tail = if outcome.cancelled {
                 format!("[wait cancelled by the user; job {job_id} is still running]")
             } else {
-                running_line(job_id, pty.pid, outcome.elapsed)
+                running_line(job_id, pty.pid, outcome.elapsed, expected_s)
             };
             return self.tool_result_from_output(
                 id,
@@ -866,7 +856,6 @@ impl Agent {
                     text: outcome.output,
                     tail,
                     exit: None,
-                    timed_out: false,
                     cancelled: outcome.cancelled,
                     elapsed: outcome.elapsed,
                     job: Some(job_id),
@@ -875,8 +864,6 @@ impl Agent {
         }
         let tail = if outcome.cancelled {
             "[killed by the user]".to_string()
-        } else if outcome.timed_out {
-            format!("[killed after {timeout_s}s timeout]")
         } else {
             let code = outcome
                 .exit_code
@@ -891,7 +878,6 @@ impl Agent {
                 text: outcome.output,
                 tail,
                 exit: outcome.exit_code,
-                timed_out: outcome.timed_out,
                 cancelled: outcome.cancelled,
                 elapsed: outcome.elapsed,
                 job: None,
@@ -909,7 +895,6 @@ impl Agent {
             text: full_text,
             tail,
             exit,
-            timed_out,
             cancelled,
             elapsed,
             job,
@@ -942,7 +927,7 @@ impl Agent {
             n,
             head: tail,
             exit,
-            timed_out,
+            timed_out: false,
             cancelled,
             elapsed,
             output: display_output,
@@ -960,6 +945,20 @@ impl Agent {
             },
             Some(tool),
         )
+    }
+
+    /// Short status of still-running background jobs for the `[harness]` line.
+    fn running_jobs_summary(&mut self) -> Option<String> {
+        let mut items = Vec::new();
+        for job in &mut self.jobs {
+            if job.poll_finish().is_some() {
+                continue;
+            }
+            if matches!(job.kind, JobKind::Pty(_)) {
+                items.push((job.id, job.started.elapsed(), job.expected_s));
+            }
+        }
+        (!items.is_empty()).then(|| jobs_summary_text(&items))
     }
 
     fn next_job_id(&self) -> u32 {
@@ -992,7 +991,7 @@ impl Agent {
             if !job.model_reported && Some(job.id) != exclude_model {
                 job.model_reported = true;
                 if !legacy {
-                    model_notes.push(harness_job_note(job.id, &finish, &job.log));
+                    model_notes.push(harness_job_note(job.id, &finish, &job.log, job.expected_s));
                 }
             }
         }
@@ -1910,11 +1909,74 @@ fn format_elapsed(d: Duration) -> String {
     }
 }
 
-fn running_line(job: u32, pid: u32, elapsed: Duration) -> String {
+fn format_expected(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        if secs.is_multiple_of(60) {
+            format!("{}m", secs / 60)
+        } else {
+            format!("{}m{:02}s", secs / 60, secs % 60)
+        }
+    } else if secs.is_multiple_of(3600) {
+        format!("{}h", secs / 3600)
+    } else if secs.is_multiple_of(60) {
+        format!("{}h{:02}m", secs / 3600, (secs % 3600) / 60)
+    } else {
+        format!(
+            "{}h{:02}m{:02}s",
+            secs / 3600,
+            (secs % 3600) / 60,
+            secs % 60
+        )
+    }
+}
+
+fn format_short(d: Duration) -> String {
+    let s = d.as_secs();
+    if s < 60 {
+        format!("{s}s")
+    } else if s < 3600 {
+        format!("{}m", s / 60)
+    } else if s.is_multiple_of(3600) {
+        format!("{}h", s / 3600)
+    } else {
+        format!("{}h{}m", s / 3600, (s % 3600) / 60)
+    }
+}
+
+fn overdue(elapsed: Duration, expected_s: u64) -> Option<Duration> {
+    if expected_s == 0 {
+        return None;
+    }
+    let expected = Duration::from_secs(expected_s);
+    (elapsed > expected).then(|| elapsed - expected)
+}
+
+fn running_line(job: u32, pid: u32, elapsed: Duration, expected_s: u64) -> String {
+    let mut timing = format!(
+        "{} of expected {}",
+        format_elapsed(elapsed),
+        format_expected(expected_s)
+    );
+    if let Some(over) = overdue(elapsed, expected_s) {
+        timing.push_str(&format!(", {} over", format_elapsed(over)));
+    }
     format!(
-        "[running {}, job {job}, pgid {pid}; still running — call bash with job={job} to wait, or kill -- -{pid}]",
-        format_elapsed(elapsed)
+        "[running {timing}; job {job}, pgid {pid}; call bash with job={job} to wait, or kill -- -{pid}]"
     )
+}
+
+fn jobs_summary_text(items: &[(u32, Duration, u64)]) -> String {
+    let mut parts = Vec::new();
+    for (id, elapsed, expected_s) in items {
+        let mut part = format!("{id} running {}", format_short(*elapsed));
+        if let Some(over) = overdue(*elapsed, *expected_s) {
+            part.push_str(&format!(" ({} over)", format_short(over)));
+        }
+        parts.push(part);
+    }
+    format!("jobs: {}", parts.join(", "))
 }
 
 fn job_notice(id: u32, finish: &JobFinish) -> String {
@@ -1922,17 +1984,13 @@ fn job_notice(id: u32, finish: &JobFinish) -> String {
         .exit
         .map(|code| code.to_string())
         .unwrap_or_else(|| "?".to_string());
-    let mut text = format!(
+    format!(
         "job {id} exit {code} after {}",
         format_elapsed(finish.elapsed)
-    );
-    if finish.timed_out {
-        text.push_str(" (timeout)");
-    }
-    text
+    )
 }
 
-fn harness_job_note(id: u32, finish: &JobFinish, log: &std::path::Path) -> String {
+fn harness_job_note(id: u32, finish: &JobFinish, log: &std::path::Path, expected_s: u64) -> String {
     let code = finish
         .exit
         .map(|code| code.to_string())
@@ -1941,6 +1999,9 @@ fn harness_job_note(id: u32, finish: &JobFinish, log: &std::path::Path) -> Strin
         "[harness] job {id} exit {code} after {}",
         format_elapsed(finish.elapsed)
     );
+    if overdue(finish.elapsed, expected_s).is_some() {
+        text.push_str(&format!(" (expected {})", format_expected(expected_s)));
+    }
     let tail = job_log_tail(log, 20);
     if !tail.is_empty() {
         text.push('\n');
@@ -3399,37 +3460,114 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn timeout_s_kills_a_background_job_group() {
-        let (mut a, root) = temp_agent("bg-timeout");
+    async fn timeout_s_does_not_kill_a_background_job() {
+        let (mut a, root) = temp_agent("bg-no-kill");
         let started = Instant::now();
         let (content, _) = bash_call(
             &mut a,
             1,
             serde_json::json!({
-                "command": "echo before-timeout; sleep 30 & echo child=$!; wait",
-                "timeout_s": 2,
+                "command": "echo start; sleep 2; echo done",
+                "timeout_s": 1,
                 "check_s": 1,
-                "description": "run past its timeout"
+                "description": "run past expected duration"
             }),
         )
         .await;
         assert!(content.contains("[running "), "{content}");
-        let pgid = digits_after(&content, "pgid ").expect("pgid in running line");
-        let child = digits_after(&content, "child=").expect("child pid in output");
+        assert!(content.contains("of expected 1s"), "{content}");
+        assert!(content.contains("job 1"), "{content}");
         let (content2, err2) = bash_call(
             &mut a,
             2,
-            serde_json::json!({"job": 1, "check_s": 10, "description": "wait for timeout"}),
+            serde_json::json!({"job": 1, "check_s": 10, "description": "wait for completion"}),
         )
         .await;
         assert!(!err2, "{content2}");
-        assert!(content2.contains("[killed after 2s timeout]"), "{content2}");
-        assert!(started.elapsed() < Duration::from_secs(5));
-        assert!(
-            gone(child).await,
-            "background child {child} should be killed"
+        assert!(content2.contains("done"), "{content2}");
+        assert!(content2.contains("[exit 0,"), "{content2}");
+        assert!(started.elapsed() >= Duration::from_secs(2));
+        drop(a);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn running_line_shows_expected_duration_and_overdue() {
+        let line = running_line(3, 12345, Duration::from_secs(12 * 60 + 3), 600);
+        assert_eq!(
+            line,
+            "[running 12m03s of expected 10m, 2m03s over; job 3, pgid 12345; call bash with job=3 to wait, or kill -- -12345]"
         );
-        assert!(gone(pgid).await, "job leader {pgid} should be killed");
+        let line = running_line(3, 12345, Duration::from_secs(40), 600);
+        assert_eq!(
+            line,
+            "[running 40s of expected 10m; job 3, pgid 12345; call bash with job=3 to wait, or kill -- -12345]"
+        );
+    }
+
+    #[test]
+    fn jobs_summary_lists_running_and_overdue() {
+        let summary = jobs_summary_text(&[
+            (3, Duration::from_secs(12 * 60 + 3), 600),
+            (5, Duration::from_secs(40), 600),
+        ]);
+        assert_eq!(summary, "jobs: 3 running 12m (2m over), 5 running 40s");
+    }
+
+    #[tokio::test]
+    async fn meter_line_lists_running_background_jobs() {
+        let (mut a, root) = temp_agent("bg-meter");
+        let (content, _) = bash_call(
+            &mut a,
+            1,
+            serde_json::json!({"command": "sleep 30", "check_s": 1, "description": "background"}),
+        )
+        .await;
+        assert!(content.contains("[running "), "{content}");
+        let (provider, _calls) = ScriptedProvider::new(vec![text_reply("answer")]);
+        a.provider = Box::new(provider);
+        assert_eq!(a.run("say hi".into()).await.unwrap(), "answer");
+        let found = a.history.iter().flat_map(|m| &m.blocks).any(|block| {
+            matches!(
+                block,
+                Block::Text(text)
+                    if text.starts_with("[harness] turn") && text.contains("jobs: 1 running")
+            )
+        });
+        assert!(found, "{:?}", a.history);
+        a.shutdown_jobs();
+        drop(a);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn finished_job_note_marks_when_expected_duration_was_exceeded() {
+        let (mut a, root) = temp_agent("bg-expected");
+        let (content, _) = bash_call(
+            &mut a,
+            1,
+            serde_json::json!({
+                "command": "echo done; sleep 1.3",
+                "timeout_s": 1,
+                "check_s": 1,
+                "description": "run past expected duration"
+            }),
+        )
+        .await;
+        assert!(content.contains("[running "), "{content}");
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let (content2, _) = bash_call(
+            &mut a,
+            2,
+            serde_json::json!({"command": "echo next", "check_s": 5, "description": "next"}),
+        )
+        .await;
+        assert!(
+            content2.starts_with("[harness] job 1 exit 0 after "),
+            "{content2}"
+        );
+        assert!(content2.contains("(expected 1s)"), "{content2}");
+        assert!(content2.contains("done"), "{content2}");
         drop(a);
         let _ = std::fs::remove_dir_all(root);
     }

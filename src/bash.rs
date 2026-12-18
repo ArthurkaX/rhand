@@ -209,8 +209,7 @@ pub fn kill_group(pid: u32) {
 /// A command running in a PTY that outlives the first `check_s` wait.
 ///
 /// The reader thread keeps draining the PTY, appends output to an optional
-/// job log, enforces the hard timeout from the command's start and reaps the
-/// child. `PtyRun` is a cheap handle to that shared state.
+/// job log and reaps the child. `PtyRun` is a cheap handle to that shared state.
 #[derive(Clone)]
 pub struct PtyRun {
     inner: Arc<SharedJob>,
@@ -226,7 +225,6 @@ struct SharedJob {
 struct PtyState {
     output: Vec<u8>,
     finished: Option<FinishInfo>,
-    timed_out: bool,
     log_file: Option<std::fs::File>,
 }
 
@@ -243,7 +241,6 @@ pub struct WaitOutcome {
     /// Byte offset of the end of `output` in the job's cumulative raw output.
     pub end_offset: usize,
     pub exit_code: Option<i32>,
-    pub timed_out: bool,
     pub cancelled: bool,
     pub elapsed: Duration,
     /// True when control returned because of `until` (or cancellation) while
@@ -252,9 +249,9 @@ pub struct WaitOutcome {
 }
 
 impl PtyRun {
-    /// Starts `command` in a fresh PTY-backed `bash -lc`. The hard timeout runs
-    /// from this instant, whether or not the caller stays around to wait.
-    pub fn start(command: &str, cwd: &Path, timeout: Duration) -> Result<PtyRun> {
+    /// Starts `command` in a fresh PTY-backed `bash -lc`; it runs until it
+    /// finishes or someone kills its process group.
+    pub fn start(command: &str, cwd: &Path) -> Result<PtyRun> {
         let pty =
             openpty(Some(&WINSIZE), None::<&nix::sys::termios::Termios>).context("openpty")?;
         let master = pty.master;
@@ -286,15 +283,13 @@ impl PtyRun {
             state: Mutex::new(PtyState {
                 output: Vec::new(),
                 finished: None,
-                timed_out: false,
                 log_file: None,
             }),
             cv: Condvar::new(),
         });
         let thread_inner = Arc::clone(&inner);
-        let deadline = started + timeout;
         std::thread::spawn(move || {
-            reader_loop(child, master, thread_inner, pid, started, deadline);
+            reader_loop(child, master, thread_inner, pid, started);
         });
         Ok(PtyRun {
             inner,
@@ -328,10 +323,6 @@ impl PtyRun {
 
     pub fn finish_info(&self) -> Option<FinishInfo> {
         self.lock().finished
-    }
-
-    pub fn timed_out(&self) -> bool {
-        self.lock().timed_out
     }
 
     pub fn kill(&self) {
@@ -380,13 +371,11 @@ impl PtyRun {
             if let Some(finished) = state.finished {
                 let end = state.output.len();
                 let raw = state.output[from.min(end)..end].to_vec();
-                let timed_out = state.timed_out;
                 drop(state);
                 return WaitOutcome {
                     output: strip_ansi(&String::from_utf8_lossy(&raw)),
                     end_offset: end,
                     exit_code: finished.exit_code,
-                    timed_out,
                     cancelled: saw_cancel,
                     elapsed: finished.elapsed,
                     running: false,
@@ -400,14 +389,12 @@ impl PtyRun {
                 } else {
                     let end = state.output.len();
                     let raw = state.output[from.min(end)..end].to_vec();
-                    let timed_out = state.timed_out;
                     let elapsed = self.started.elapsed();
                     drop(state);
                     return WaitOutcome {
                         output: strip_ansi(&String::from_utf8_lossy(&raw)),
                         end_offset: end,
                         exit_code: None,
-                        timed_out,
                         cancelled: true,
                         elapsed,
                         running: true,
@@ -420,14 +407,12 @@ impl PtyRun {
             {
                 let end = state.output.len();
                 let raw = state.output[from.min(end)..end].to_vec();
-                let timed_out = state.timed_out;
                 let elapsed = self.started.elapsed();
                 drop(state);
                 return WaitOutcome {
                     output: strip_ansi(&String::from_utf8_lossy(&raw)),
                     end_offset: end,
                     exit_code: None,
-                    timed_out,
                     cancelled: true,
                     elapsed,
                     running: true,
@@ -436,14 +421,12 @@ impl PtyRun {
             if now >= until {
                 let end = state.output.len();
                 let raw = state.output[from.min(end)..end].to_vec();
-                let timed_out = state.timed_out;
                 let elapsed = self.started.elapsed();
                 drop(state);
                 return WaitOutcome {
                     output: strip_ansi(&String::from_utf8_lossy(&raw)),
                     end_offset: end,
                     exit_code: None,
-                    timed_out,
                     cancelled: saw_cancel,
                     elapsed,
                     running: true,
@@ -470,13 +453,11 @@ fn reader_loop(
     mut child: Child,
     master: std::fs::File,
     inner: Arc<SharedJob>,
-    pid: u32,
+    _pid: u32,
     started: Instant,
-    deadline: Instant,
 ) {
     let mut buf = [0u8; 16 * 1024];
     let mut status: Option<ExitStatus> = None;
-    let mut timed_out = false;
     let mut drain_until: Option<Instant> = None;
     let mut eof = false;
     let lock = || {
@@ -494,16 +475,6 @@ fn reader_loop(
             drain_until.get_or_insert_with(|| Instant::now() + Duration::from_millis(250));
         }
         let now = Instant::now();
-        if status.is_none() && !timed_out && now >= deadline {
-            kill_group(pid);
-            timed_out = true;
-            {
-                let mut state = lock();
-                state.timed_out = true;
-            }
-            inner.cv.notify_all();
-            drain_until = Some(now + Duration::from_millis(400));
-        }
         if let Some(until) = drain_until
             && now >= until
         {
@@ -516,10 +487,7 @@ fn reader_loop(
                 .as_millis()
                 .clamp(1, 50) as u16
         } else {
-            deadline
-                .saturating_duration_since(now)
-                .as_millis()
-                .clamp(1, 100) as u16
+            100
         };
 
         if eof {
@@ -573,9 +541,6 @@ fn reader_loop(
         .or_else(|| status.and_then(|s| s.signal().map(|sig| 128 + sig)));
     let mut state = lock();
     state.finished = Some(FinishInfo { exit_code, elapsed });
-    if timed_out {
-        state.timed_out = true;
-    }
     drop(state);
     inner.cv.notify_all();
 }
@@ -763,7 +728,7 @@ mod tests {
 
     #[test]
     fn pty_wait_cancel_kills_a_foreground_command() {
-        let pty = PtyRun::start("echo before; sleep 30", dir(), Duration::from_secs(60)).unwrap();
+        let pty = PtyRun::start("echo before; sleep 30", dir()).unwrap();
         let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let setter = flag.clone();
         std::thread::spawn(move || {
@@ -786,7 +751,7 @@ mod tests {
 
     #[test]
     fn pty_wait_cancel_leaves_a_background_job_running() {
-        let pty = PtyRun::start("echo up; sleep 30", dir(), Duration::from_secs(60)).unwrap();
+        let pty = PtyRun::start("echo up; sleep 30", dir()).unwrap();
         let first = pty.wait(
             0,
             Instant::now() + Duration::from_millis(400),

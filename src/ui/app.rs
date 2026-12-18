@@ -134,6 +134,7 @@ pub struct App {
     model: String,
     effort: Option<String>,
     autocompact: Option<u64>,
+    check_interval: u64,
     provider: String,
     window: u64,
     context: u64,
@@ -203,6 +204,7 @@ impl App {
             model,
             effort,
             autocompact: None,
+            check_interval: 60,
             provider: String::new(),
             window,
             context: 0,
@@ -436,6 +438,10 @@ impl App {
 
     pub(super) fn set_autocompact(&mut self, threshold: Option<u64>) {
         self.autocompact = threshold;
+    }
+
+    pub(super) fn set_check_interval(&mut self, seconds: u64) {
+        self.check_interval = seconds;
     }
 
     pub(super) fn session_dir(&self) -> &Path {
@@ -1968,12 +1974,16 @@ impl App {
                 Phase::Running { started, .. } => started.elapsed(),
                 _ => Duration::ZERO,
             };
+            let check_in = self.check_interval.saturating_sub(started.as_secs());
             let first = command.lines().next().unwrap_or("");
             let line = TextLine::from(vec![
                 TextSpan::styled(" │  ", line::rule()),
                 TextSpan::styled("$ ", line::shell()),
                 TextSpan::styled(line::cut(first, width.saturating_sub(12)), Style::default()),
-                TextSpan::styled(format!(" · {}", duration(started)), line::dim()),
+                TextSpan::styled(
+                    format!(" · {} · check in {check_in}s", duration(started)),
+                    line::dim(),
+                ),
             ]);
             lines.push(line);
             for text in self.live_lines() {

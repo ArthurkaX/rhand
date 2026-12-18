@@ -175,6 +175,7 @@ async fn real_main() -> Result<()> {
         cfg.autocompact,
         cfg.context_window,
         cfg.theme.clone(),
+        cfg.check_interval,
     );
     let host = reqwest::Url::parse(&cfg.base_url)
         .ok()
@@ -231,7 +232,7 @@ async fn real_main() -> Result<()> {
     };
     agent.set_config_source(source);
     if interactive {
-        let (model, effort, autocompact, window, theme) = info;
+        let (model, effort, autocompact, window, theme, check_interval) = info;
         ui::theme::install(ui::theme::detect(theme.as_deref()));
         return ui::tui::run(
             agent,
@@ -242,6 +243,7 @@ async fn real_main() -> Result<()> {
                 autocompact,
                 window,
                 host,
+                check_interval,
             },
             picker,
         )

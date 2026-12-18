@@ -31,6 +31,7 @@ pub struct UiSettings {
     pub autocompact: Option<u64>,
     pub window: u64,
     pub host: String,
+    pub check_interval: u64,
 }
 
 pub async fn run(
@@ -45,9 +46,11 @@ pub async fn run(
         autocompact,
         window,
         host,
+        check_interval,
     } = settings;
     let mut app = App::new(model, effort, window, host);
     app.set_autocompact(autocompact);
+    app.set_check_interval(check_interval);
     app.set_provider(agent.provider_name());
     app.announce_idle();
     // The banner and the resume notice were queued before the app existed.

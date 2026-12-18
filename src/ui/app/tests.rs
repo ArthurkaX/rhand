@@ -821,3 +821,42 @@ fn tool_start_clears_the_live_tail() {
     });
     assert!(app.live_tail.is_empty(), "{}", app.live_tail);
 }
+
+#[test]
+fn the_running_command_shows_the_countdown_to_the_next_check() {
+    let mut app = App::new("m".into(), None, 1000, String::new());
+    app.set_check_interval(60);
+    app.phase = Phase::Running {
+        command: "echo hello".into(),
+        started: Instant::now() - Duration::from_secs(24),
+    };
+    let text: String = app
+        .activity(80)
+        .iter()
+        .map(|line| {
+            line.spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(text.contains("check in 36s"), "{text}");
+
+    app.phase = Phase::Running {
+        command: "echo hello".into(),
+        started: Instant::now() - Duration::from_secs(90),
+    };
+    let text: String = app
+        .activity(80)
+        .iter()
+        .map(|line| {
+            line.spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(text.contains("check in 0s"), "{text}");
+}

@@ -1,9 +1,0 @@
-# Architecture notes judged to be the design, not debt.
-# Run
-#   deslop-please --allow .deslop-please.allow
-# and fix a new error from first principles; add it here only with a reason beside it.
-
-# Шаг C spec-tui.md требует два новых корневых модуля — src/snapshots.rs и
-# src/clipboard.rs (пути закреплены в задании). С ними в src/ 17 записей при
-# пороге 15; выносить их в подкаталог нельзя без нарушения заданной структуры.
-wide-directory src/

@@ -1,6 +1,6 @@
 //! The per-turn meter: shown in stderr and appended to the tool-result message.
 
-use crate::provider::Usage;
+use crate::llm::provider::Usage;
 use std::time::Duration;
 
 /// `[meter] context 23.4k/1M (2%) · last: in 1.2k (cached 95%) out 340 · total $0.0123 · 1m12s · turn 5`

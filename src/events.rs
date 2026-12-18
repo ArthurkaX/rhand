@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
+use crate::llm::provider::Usage;
 use crate::meter;
-use crate::provider::Usage;
 
 /// What the footer shows after a reply.
 #[derive(Clone, Copy, Debug)]

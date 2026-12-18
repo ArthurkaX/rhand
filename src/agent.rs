@@ -12,8 +12,8 @@ use crate::bash::{self, Detached, RunOutcome};
 use crate::config::Config;
 use crate::events::{Event, Meter, Sink, ToolResult};
 use crate::history::{Block, Msg, Role, est_msg_tokens, est_tokens};
-use crate::provider::{self, Progress, Provider, Reply, ToolChoice, Usage};
-use crate::providers;
+use crate::llm::provider::{self, Progress, Provider, Reply, ToolChoice, Usage};
+use crate::llm::providers;
 use crate::session::{self, Meta, Session};
 
 const COMPACT_PROMPT: &str = "Summarize the work so far for a fresh context: the task, what has been done, \

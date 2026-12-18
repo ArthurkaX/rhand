@@ -7,8 +7,8 @@ use serde_json::{Value, json};
 
 use crate::config::Config;
 use crate::history::{Block, Msg, Role};
-use crate::provider::{self, Provider, Reply, ToolChoice, Usage};
-use crate::sse::SseParser;
+use crate::llm::provider::{self, Provider, Reply, ToolChoice, Usage};
+use crate::llm::sse::SseParser;
 
 pub struct OpenAi {
     client: reqwest::Client,

@@ -1,19 +1,15 @@
 //! `rh` — headless coding agent.
 
 mod agent;
-mod anthropic;
 mod bash;
 mod clipboard;
 mod config;
 mod events;
 mod history;
+mod llm;
 mod meter;
-mod openai;
-mod provider;
-mod providers;
 mod session;
 mod snapshots;
-mod sse;
 mod text;
 mod ui;
 

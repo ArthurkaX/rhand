@@ -11,6 +11,7 @@ use crate::config::Config;
 use crate::history::{Block, Msg, Role, est_msg_tokens, est_tokens};
 use crate::meter;
 use crate::provider::{self, Provider, ToolChoice, Usage};
+use crate::providers;
 use crate::session::{self, Session};
 
 const COMPACT_PROMPT: &str = "Summarize the work so far for a fresh context: the task, what has been done, \
@@ -66,7 +67,7 @@ impl Agent {
             cfg.model,
             session.dir.display()
         );
-        let provider = provider::build(&cfg, client);
+        let provider = providers::build(&cfg, client);
         Ok(Self {
             cfg,
             provider,
@@ -517,7 +518,7 @@ mod tests {
         rustls::crypto::ring::default_provider().install_default().ok();
         let cfg = crate::config::test_config();
         Agent {
-            provider: provider::build(&cfg, reqwest::Client::new()),
+            provider: providers::build(&cfg, reqwest::Client::new()),
             cfg,
             session: Session { dir: std::env::temp_dir() },
             system: String::new(),

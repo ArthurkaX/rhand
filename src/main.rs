@@ -8,6 +8,7 @@ mod history;
 mod meter;
 mod openai;
 mod provider;
+mod providers;
 mod session;
 mod sse;
 mod text;

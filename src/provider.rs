@@ -8,7 +8,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
-use crate::config::{Config, Price, ProviderKind};
+use crate::config::Price;
 use crate::history::{Block, Msg};
 
 /// Token usage normalized to disjoint buckets: `input` never includes cached tokens,
@@ -101,13 +101,6 @@ pub trait Provider: Send + Sync {
         tools: ToolChoice,
         on_text: &'a mut dyn FnMut(&str),
     ) -> Pin<Box<dyn Future<Output = Result<Reply>> + 'a>>;
-}
-
-pub fn build(cfg: &Config, client: reqwest::Client) -> Box<dyn Provider> {
-    match cfg.provider {
-        ProviderKind::Anthropic => Box::new(crate::anthropic::Anthropic::new(client, cfg.clone())),
-        ProviderKind::Openai => Box::new(crate::openai::OpenAi::new(client, cfg.clone())),
-    }
 }
 
 pub fn tool_description() -> &'static str {

@@ -798,3 +798,26 @@ fn diff_and_undo_without_a_checkpoint_say_so() {
     app.submit();
     assert!(flat(&mut app).contains("Nothing to undo in this session."));
 }
+
+#[test]
+fn tool_start_clears_the_live_tail() {
+    let mut app = App::new("m".into(), None, 1000, String::new());
+    app.on_event(Event::ToolStart {
+        n: 1,
+        command: "echo old".into(),
+        description: None,
+        detach: false,
+    });
+    app.on_event(Event::ToolOutput {
+        n: 1,
+        output: "old output".into(),
+    });
+    assert_eq!(app.live_tail, "old output");
+    app.on_event(Event::ToolStart {
+        n: 2,
+        command: "echo new".into(),
+        description: None,
+        detach: false,
+    });
+    assert!(app.live_tail.is_empty(), "{}", app.live_tail);
+}

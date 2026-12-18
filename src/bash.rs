@@ -157,14 +157,7 @@ pub fn run_in_pty(
                     if last_live.elapsed() >= Duration::from_millis(120) {
                         last_live = Instant::now();
                         // The tail of what has been printed so far, escapes and all.
-                        let tail: String = out
-                            .iter()
-                            .rev()
-                            .take(4096)
-                            .rev()
-                            .map(|b| char::from(*b))
-                            .collect();
-                        on_output(&strip_ansi(&tail));
+                        on_output(&strip_ansi(&lossy_tail(&out)));
                     }
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break,
@@ -354,15 +347,7 @@ impl PtyRun {
                 last_len = len;
                 if on_output_allowed(&last_live) {
                     last_live = Instant::now();
-                    let tail: String = state
-                        .output
-                        .iter()
-                        .rev()
-                        .take(4096)
-                        .rev()
-                        .map(|b| char::from(*b))
-                        .collect();
-                    let tail = strip_ansi(&tail);
+                    let tail = strip_ansi(&lossy_tail(&state.output));
                     drop(state);
                     on_output(&tail);
                     continue;
@@ -447,6 +432,16 @@ impl PtyRun {
 
 fn on_output_allowed(last_live: &Instant) -> bool {
     last_live.elapsed() >= Duration::from_millis(120)
+}
+
+/// The last ~4096 bytes of `bytes` as UTF-8, skipping continuation bytes at
+/// the cut so a split character does not turn into U+FFFD.
+fn lossy_tail(bytes: &[u8]) -> String {
+    let mut start = bytes.len().saturating_sub(4096);
+    while start < bytes.len() && (bytes[start] & 0b1100_0000) == 0b1000_0000 {
+        start += 1;
+    }
+    String::from_utf8_lossy(&bytes[start..]).into_owned()
 }
 
 fn reader_loop(
@@ -692,6 +687,14 @@ mod tests {
         assert!(!out.timed_out);
         assert!(start.elapsed() < Duration::from_secs(5));
         assert!(out.output.contains("before"));
+    }
+
+    #[test]
+    fn live_tail_keeps_cyrillic_whole_when_cut_mid_character() {
+        let input = format!("{}€", "а".repeat(3000));
+        let tail = lossy_tail(input.as_bytes());
+        assert!(!tail.contains('\u{FFFD}'), "{tail}");
+        assert_eq!(tail, format!("{}€", "а".repeat(2046)));
     }
 
     #[test]

@@ -762,6 +762,7 @@ impl App {
                 description,
                 detach,
             } => {
+                self.live_tail.clear();
                 self.phase = Phase::Running {
                     command: command.clone(),
                     started: Instant::now(),

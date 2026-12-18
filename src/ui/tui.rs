@@ -176,7 +176,10 @@ async fn event_loop(
             event = events.next() => {
                 match event {
                     Some(Ok(event)) => match app.on_term(event) {
-                        Action::Task(task) => next = pending_turn(agent, Some(task)),
+                        Action::Task(task) => {
+                            agent.poll_jobs();
+                            next = pending_turn(agent, Some(task));
+                        }
                         Action::Shell(command) => {
                             run_shell(app, terminal, events, tick, &command).await?;
                             next = pending_turn(agent, app.next_queued());

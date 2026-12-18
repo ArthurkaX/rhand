@@ -182,6 +182,18 @@ fn a_large_paste_becomes_a_placeholder_and_expands_on_submit() {
 }
 
 #[test]
+fn bracketed_paste_with_binary_data_is_skipped() {
+    let mut app = App::new("m".into(), None, 1000, String::new());
+    app.on_term(TermEvent::Paste("ok\ntext".into()));
+    assert_eq!(app.input.text(), "ok\ntext");
+    app.on_term(TermEvent::Paste("bad\0data".into()));
+    assert_eq!(app.input.text(), "ok\ntext");
+    assert!(app.flash.is_some());
+    app.on_term(TermEvent::Paste("\u{1}\u{2}\u{3}\u{4}abc".into()));
+    assert_eq!(app.input.text(), "ok\ntext");
+}
+
+#[test]
 fn question_mark_opens_only_the_keys_and_pages_them() {
     let mut app = App::new("m".into(), None, 1000, String::new());
     assert_eq!(app.on_key(press(KeyCode::Char('?'))), Action::None);

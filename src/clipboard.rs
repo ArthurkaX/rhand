@@ -11,9 +11,17 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 const TOOLS: [&[&str]; 2] = [&["wl-copy"], &["xclip", "-selection", "clipboard"]];
-const PASTE_TOOLS: [&[&str]; 2] = [
-    &["wl-paste", "--no-newline"],
-    &["xclip", "-o", "-selection", "clipboard"],
+const PASTE_TOOLS: [&[&str]; 3] = [
+    &["wl-paste", "--no-newline", "--type", "text"],
+    &[
+        "xclip",
+        "-o",
+        "-selection",
+        "clipboard",
+        "-t",
+        "UTF8_STRING",
+    ],
+    &["xclip", "-o", "-selection", "clipboard", "-t", "STRING"],
 ];
 const TOOL_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -47,6 +55,30 @@ fn paste_with(skip_tools: bool, path: Option<&OsStr>) -> Option<String> {
 }
 
 fn read_tool(argv: &[&str], path: Option<&OsStr>) -> Option<String> {
+    let bytes = read_tool_bytes(argv, path)?;
+    let text = String::from_utf8(bytes).ok()?;
+    (!text.contains('\0')).then_some(text)
+}
+
+/// Whether a bracketed paste looks like text rather than binary garbage:
+/// NUL bytes are rejected, and control characters (other than line breaks and
+/// tabs) must stay a small share of the text.
+pub fn pasteable_text(text: &str) -> bool {
+    if text.contains('\0') {
+        return false;
+    }
+    let total = text.chars().count();
+    if total == 0 {
+        return true;
+    }
+    let controls = text
+        .chars()
+        .filter(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+        .count();
+    controls * 10 <= total
+}
+
+fn read_tool_bytes(argv: &[&str], path: Option<&OsStr>) -> Option<Vec<u8>> {
     let mut cmd = Command::new(argv[0]);
     cmd.args(&argv[1..])
         .stdin(Stdio::null())
@@ -60,10 +92,7 @@ fn read_tool(argv: &[&str], path: Option<&OsStr>) -> Option<String> {
     loop {
         match child.try_wait() {
             Ok(Some(status)) if status.success() => {
-                return child
-                    .wait_with_output()
-                    .ok()
-                    .map(|out| String::from_utf8_lossy(&out.stdout).to_string());
+                return child.wait_with_output().ok().map(|out| out.stdout);
             }
             Ok(Some(_)) => return None,
             Ok(None) if started.elapsed() < TOOL_TIMEOUT => {
@@ -250,6 +279,57 @@ mod tests {
         assert_eq!(copy_with("hi", false, Some(bin.path())), Some(osc52("hi")));
         bin.script("wl-copy", "exit 1");
         assert_eq!(copy_with("hi", false, Some(bin.path())), Some(osc52("hi")));
+    }
+
+    #[test]
+    fn paste_asks_for_text_explicitly() {
+        let bin = TempBin::new("paste-text");
+        let args = bin.dir.join("args");
+        bin.script(
+            "wl-paste",
+            &format!("printf '%s\\n' \"$@\" > {}; printf 'hello'", q(&args)),
+        );
+        assert_eq!(paste_with(false, Some(bin.path())), Some("hello".into()));
+        assert_eq!(bin.read("args"), "--no-newline\n--type\ntext\n");
+    }
+
+    #[test]
+    fn xclip_falls_back_from_utf8_string_to_string() {
+        let bin = TempBin::new("paste-xclip");
+        bin.script("wl-paste", "exit 1");
+        let args = bin.dir.join("args");
+        bin.script(
+            "xclip",
+            &format!(
+                "printf '%s\\n' \"$@\" >> {}; case \" $* \" in *' UTF8_STRING '*) exit 1;; esac; printf 'via string'",
+                q(&args)
+            ),
+        );
+        assert_eq!(
+            paste_with(false, Some(bin.path())),
+            Some("via string".into())
+        );
+        assert_eq!(
+            bin.read("args"),
+            "-o\n-selection\nclipboard\n-t\nUTF8_STRING\n-o\n-selection\nclipboard\n-t\nSTRING\n"
+        );
+    }
+
+    #[test]
+    fn invalid_utf8_and_nul_are_not_text() {
+        let bin = TempBin::new("paste-binary");
+        bin.script("wl-paste", "printf '\\211PNG\\r\\n\\032'");
+        assert_eq!(paste_with(false, Some(bin.path())), None);
+        bin.script("wl-paste", "printf 'a\\000b'");
+        assert_eq!(paste_with(false, Some(bin.path())), None);
+    }
+
+    #[test]
+    fn pasteable_text_rejects_binary_garbage() {
+        assert!(pasteable_text("hello\nworld\t!"));
+        assert!(!pasteable_text("hello\0world"));
+        assert!(!pasteable_text("\u{1}\u{2}\u{3}\u{4}abc"));
+        assert!(pasteable_text("a\u{1}bcdefghij"));
     }
 
     #[test]

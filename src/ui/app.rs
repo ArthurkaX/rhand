@@ -898,7 +898,11 @@ impl App {
                 Action::None
             }
             TermEvent::Paste(text) => {
-                self.paste_text(&text);
+                if crate::clipboard::pasteable_text(&text) {
+                    self.paste_text(&text);
+                } else {
+                    self.flash("Pasted data is not text; skipped");
+                }
                 Action::None
             }
             _ => Action::None,

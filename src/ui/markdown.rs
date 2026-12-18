@@ -15,6 +15,8 @@ pub fn render(text: &str, width: usize) -> Vec<LogLine> {
         fmt: Fmt::default(),
         quote: 0,
         lists: Vec::new(),
+        lasts: Vec::new(),
+        at: 0,
         item: None,
         heading: None,
         code: None,
@@ -25,49 +27,37 @@ pub fn render(text: &str, width: usize) -> Vec<LogLine> {
     options.insert(Options::ENABLE_STRIKETHROUGH);
     options.insert(Options::ENABLE_TASKLISTS);
     options.insert(Options::ENABLE_TABLES);
-    for event in Parser::new_ext(text, options) {
+    let events: Vec<Event<'_>> = Parser::new_ext(text, options).collect();
+    let lasts = list_lasts(&events);
+    r.lasts = lasts;
+    for (at, event) in events.into_iter().enumerate() {
+        r.at = at;
         r.event(event);
     }
-    let mut out = r.finish();
-    align_numbers(&mut out);
-    out
+    r.finish()
 }
 
-/// Ordered lists line their numbers up on the width of the last one.
-fn align_numbers(lines: &mut [LogLine]) {
-    use std::collections::HashMap;
-    let mut widths: HashMap<usize, usize> = HashMap::new();
-    for line in lines.iter() {
-        if let Some((_, indent, number)) = numbered_marker(line) {
-            let digits = number.to_string().len();
-            widths
-                .entry(indent)
-                .and_modify(|width| *width = (*width).max(digits))
-                .or_insert(digits);
+/// The last number of every ordered list, keyed by the index of its start event.
+fn list_lasts(events: &[Event<'_>]) -> Vec<Option<u64>> {
+    let mut lasts = vec![None; events.len()];
+    let mut open: Vec<(usize, u64, u64)> = Vec::new();
+    for (at, event) in events.iter().enumerate() {
+        match event {
+            Event::Start(Tag::List(start)) => open.push((at, start.unwrap_or(1), 0)),
+            Event::Start(Tag::Item) => {
+                if let Some((_, _, count)) = open.last_mut() {
+                    *count += 1;
+                }
+            }
+            Event::End(TagEnd::List(_)) => {
+                if let Some((index, start, count)) = open.pop() {
+                    lasts[index] = Some(start + count.saturating_sub(1));
+                }
+            }
+            _ => {}
         }
     }
-    for line in lines.iter_mut() {
-        if let Some((span, indent, number)) = numbered_marker(line) {
-            let width = widths.get(&indent).copied().unwrap_or(1);
-            line.spans[span].text = format!("{number:>width$}. ");
-        }
-    }
-}
-
-fn numbered_marker(line: &LogLine) -> Option<(usize, usize, u64)> {
-    let mut indent = 0;
-    for (index, span) in line.spans.iter().enumerate() {
-        if span.style == line::dim()
-            && let Some(digits) = span.text.strip_suffix(". ")
-            && !digits.is_empty()
-            && digits.chars().all(|c| c.is_ascii_digit())
-            && let Ok(number) = digits.parse()
-        {
-            return Some((index, indent, number));
-        }
-        indent += unicode_width::UnicodeWidthStr::width(span.text.as_str());
-    }
-    None
+    lasts
 }
 
 #[derive(Clone, Copy, Default)]
@@ -76,6 +66,12 @@ struct Fmt {
     emphasis: bool,
     strike: bool,
     link: bool,
+}
+
+/// An ordered list: the next number and the number its marker width is taken from.
+struct ListState {
+    next: u64,
+    last: u64,
 }
 
 /// An open list item: its indentation and its marker.
@@ -101,7 +97,10 @@ struct Renderer {
     fmt: Fmt,
     quote: usize,
     /// One counter per open list; `None` for a bullet list.
-    lists: Vec<Option<u64>>,
+    lists: Vec<Option<ListState>>,
+    /// The last number of every ordered list, by the start event's index.
+    lasts: Vec<Option<u64>>,
+    at: usize,
     item: Option<Item>,
     heading: Option<HeadingLevel>,
     /// Language of the open fenced code block (empty when there is none).
@@ -164,16 +163,18 @@ impl Renderer {
             }
             Tag::List(start) => {
                 self.flush_paragraph();
-                self.lists.push(start);
+                let last = self.lasts.get(self.at).copied().flatten().unwrap_or(start.unwrap_or(1));
+                self.lists.push(start.map(|next| ListState { next, last }));
             }
             Tag::Item => {
                 self.flush_paragraph();
                 let depth = self.lists.len().saturating_sub(1);
                 let marker = match self.lists.last_mut() {
-                    Some(Some(n)) => {
-                        let m = format!("{n}. ");
-                        *n += 1;
-                        m
+                    Some(Some(list)) => {
+                        let number = list.next;
+                        list.next += 1;
+                        let width = list.last.to_string().len() + 2;
+                        format!("{:<width$}", format!("{number}."))
                     }
                     _ => "- ".to_string(),
                 };
@@ -780,7 +781,7 @@ mod tests {
     #[test]
     fn numbered_lists_line_up_their_numbers() {
         let text = plain(&render("8. eight\n9. nine\n10. ten\n11. eleven", 40));
-        assert_eq!(text, [" 8. eight", " 9. nine", "10. ten", "11. eleven"]);
+        assert_eq!(text, ["8.  eight", "9.  nine", "10. ten", "11. eleven"]);
         let nested = plain(&render("1. one\n   1. inner", 40));
         assert_eq!(nested, ["1. one", "  1. inner"]);
     }
@@ -813,6 +814,22 @@ mod tests {
         assert!(text.iter().any(|l| l == "- two"), "{text:?}");
         assert!(text.iter().any(|l| l.contains("quoted")), "{text:?}");
         assert!(text.iter().any(|l| l.starts_with("▌ quoted")), "{text:?}");
+    }
+
+    #[test]
+    fn ordered_numbers_align_to_the_last_one() {
+        let text = (1..=10).map(|n| format!("{n}. item")).collect::<Vec<_>>().join("\n");
+        let lines = render(&text, 40);
+        let shown = plain(&lines);
+        assert_eq!(shown[0], "1.  item");
+        assert_eq!(shown[9], "10. item");
+        let second = (1..=2).map(|n| format!("{n}. next")).collect::<Vec<_>>().join("\n");
+        let lines = render(&format!("{text}\n\nbetween\n\n{second}"), 40);
+        let shown = plain(&lines);
+        let first = shown.iter().find(|l| l.contains("item")).unwrap();
+        assert_eq!(first, "1.  item");
+        let next = shown.iter().find(|l| l.contains("next")).unwrap();
+        assert_eq!(next, "1. next");
     }
 
     #[test]

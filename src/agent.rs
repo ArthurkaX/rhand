@@ -192,6 +192,9 @@ impl Agent {
             &cwd,
             cfg.check_interval,
             cfg.watch,
+            cfg.react,
+            cfg.stall,
+            cfg.watch_max,
         );
         let schema = format!("{}{}", tool_description, provider::tool_parameters());
         let size = est_tokens(&system) + est_tokens(&schema);
@@ -460,6 +463,9 @@ impl Agent {
             &self.cwd,
             self.cfg.check_interval,
             self.cfg.watch,
+            self.cfg.react,
+            self.cfg.stall,
+            self.cfg.watch_max,
         );
         let provider: &dyn Provider = &*self.provider;
         let result = provider
@@ -1427,6 +1433,9 @@ impl Agent {
                 &self.cwd,
                 self.cfg.check_interval,
                 self.cfg.watch,
+                self.cfg.react,
+                self.cfg.stall,
+                self.cfg.watch_max,
             );
             let schema = format!("{}{}", tool_description, provider::tool_parameters());
             est_tokens(&self.system)

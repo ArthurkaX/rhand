@@ -54,10 +54,51 @@ pub fn paste_with(skip_tools: bool, path: Option<&OsStr>) -> Option<Content> {
     if skip_tools {
         return None;
     }
+    if let Some((media_type, data)) = preferred_image(path) {
+        return Some(Content::Image { media_type, data });
+    }
     if let Some(text) = paste_text(path) {
         return Some(Content::Text(text));
     }
     paste_image(path).map(|(media_type, data)| Content::Image { media_type, data })
+}
+
+/// An image wins over text when the clipboard offers one and no plain-text
+/// target: browsers also offer `text/html` next to `image/png`.
+fn preferred_image(path: Option<&OsStr>) -> Option<(String, Vec<u8>)> {
+    if let Some(types) = read_tool(&["wl-paste", "--list-types"], path)
+        && image_over_text(&types)
+        && let Some(media_type) = pick_image_type(&types)
+    {
+        let argv = ["wl-paste", "--type", media_type];
+        if let Some(data) = read_tool_bytes(&argv, path).filter(|data| !data.is_empty()) {
+            return Some((media_type.to_string(), data));
+        }
+    }
+    let targets = ["xclip", "-selection", "clipboard", "-t", "TARGETS", "-o"];
+    if let Some(types) = read_tool(&targets, path)
+        && image_over_text(&types)
+        && let Some(media_type) = pick_image_type(&types)
+    {
+        let argv = ["xclip", "-selection", "clipboard", "-t", media_type, "-o"];
+        if let Some(data) = read_tool_bytes(&argv, path).filter(|data| !data.is_empty()) {
+            return Some((media_type.to_string(), data));
+        }
+    }
+    None
+}
+
+fn image_over_text(types: &str) -> bool {
+    pick_image_type(types).is_some() && !types.lines().any(is_plain_text_type)
+}
+
+fn is_plain_text_type(line: &str) -> bool {
+    let lower = line.trim().to_ascii_lowercase();
+    let compact: String = lower.chars().filter(|c| !c.is_whitespace()).collect();
+    compact == "text/plain"
+        || compact == "text/plain;charset=utf-8"
+        || compact == "utf8_string"
+        || compact == "string"
 }
 
 fn paste_text(path: Option<&OsStr>) -> Option<String> {
@@ -336,7 +377,7 @@ mod tests {
         );
         assert_eq!(
             bin.read("args"),
-            "-o\n-selection\nclipboard\n-t\nUTF8_STRING\n-o\n-selection\nclipboard\n-t\nSTRING\n"
+            "-selection\nclipboard\n-t\nTARGETS\n-o\n-o\n-selection\nclipboard\n-t\nUTF8_STRING\n-o\n-selection\nclipboard\n-t\nSTRING\n"
         );
     }
 
@@ -374,6 +415,45 @@ mod tests {
                 media_type: "image/png".into(),
                 data: b"\x89PNG\r\n\x1a\n".to_vec(),
             })
+        );
+    }
+
+    #[test]
+    fn browser_image_beats_html_text() {
+        let bin = TempBin::new("browser-image");
+        bin.script(
+            "wl-paste",
+            "case \" $* \" in\n\
+             *' --list-types '*) printf 'text/html\\nimage/png\\n' ;;\n\
+             *' --type image/png '*) printf 'PNG' ;;\n\
+             *' --type text '*) printf '<html>fallback</html>' ;;\n\
+             *) exit 1 ;;\n\
+             esac",
+        );
+        assert_eq!(
+            paste_with(false, Some(bin.path())),
+            Some(Content::Image {
+                media_type: "image/png".into(),
+                data: b"PNG".to_vec(),
+            })
+        );
+    }
+
+    #[test]
+    fn plain_text_still_beats_an_image_when_offered() {
+        let bin = TempBin::new("plain-text-image");
+        bin.script(
+            "wl-paste",
+            "case \" $* \" in\n\
+             *' --list-types '*) printf 'text/plain;charset=utf-8\\nimage/png\\n' ;;\n\
+             *' --type text '*) printf 'caption' ;;\n\
+             *' --type image/png '*) printf 'PNG' ;;\n\
+             *) exit 1 ;;\n\
+             esac",
+        );
+        assert_eq!(
+            paste_with(false, Some(bin.path())),
+            Some(Content::Text("caption".into()))
         );
     }
 

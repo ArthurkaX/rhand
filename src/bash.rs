@@ -76,6 +76,7 @@ pub fn run_in_pty(
         });
     }
     let mut child = cmd.spawn().context("spawning bash")?;
+    drop(cmd);
     drop(slave);
 
     // Wrap the master fd in a File so it gets `Read` and is closed on drop.
@@ -1022,27 +1023,34 @@ mod tests {
         assert!(out.output.trim_end().ends_with("20000"));
     }
 
-    fn kill_pid_file(path: &Path) {
-        if let Ok(text) = std::fs::read_to_string(path)
-            && let Ok(pid) = text.trim().parse::<i32>()
-        {
-            let _ = kill(Pid::from_raw(pid), Signal::SIGKILL);
+    fn read_and_kill_alive_holder(path: &Path) -> bool {
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        let pid = text.trim().parse::<i32>().ok().map(Pid::from_raw);
+        let alive = pid.is_some_and(|p| kill(p, None).is_ok());
+        if let Some(p) = pid {
+            let _ = kill(p, Signal::SIGKILL);
         }
         let _ = std::fs::remove_file(path);
+        alive
     }
 
     #[test]
     fn foreground_returns_when_child_holds_pty_open() {
-        let pid_file = PathBuf::from("/tmp/rhand-fg-holder.pid");
+        let pid_file = PathBuf::from(format!("/tmp/rhand-fg-holder-{}.pid", std::process::id()));
         let _ = std::fs::remove_file(&pid_file);
         let cmd = format!(
-            "(trap '' HUP; sleep 10) & echo $! > {}; echo started; exit 0",
-            pid_file.display()
+            "(trap '' HUP; echo $BASHPID > {f}; exec sleep 10) & \
+             while [ ! -s {f} ]; do sleep 0.01; done; echo started; exit 0",
+            f = pid_file.display()
         );
         let start = Instant::now();
         let out = run_in_pty(&cmd, dir(), Duration::from_secs(10), &never, &quiet).unwrap();
         let elapsed = start.elapsed();
-        kill_pid_file(&pid_file);
+        let alive = read_and_kill_alive_holder(&pid_file);
+        assert!(
+            alive,
+            "holder process should still be alive when run_in_pty returns"
+        );
         assert_eq!(out.exit_code, Some(0));
         assert!(out.output.contains("started"), "{}", out.output);
         assert!(elapsed < Duration::from_secs(3), "took {elapsed:?}");
@@ -1050,11 +1058,12 @@ mod tests {
 
     #[test]
     fn pty_returns_when_child_holds_pty_open() {
-        let pid_file = PathBuf::from("/tmp/rhand-pty-holder.pid");
+        let pid_file = PathBuf::from(format!("/tmp/rhand-pty-holder-{}.pid", std::process::id()));
         let _ = std::fs::remove_file(&pid_file);
         let cmd = format!(
-            "(trap '' HUP; sleep 10) & echo $! > {}; echo started; exit 0",
-            pid_file.display()
+            "(trap '' HUP; echo $BASHPID > {f}; exec sleep 10) & \
+             while [ ! -s {f} ]; do sleep 0.01; done; echo started; exit 0",
+            f = pid_file.display()
         );
         let start = Instant::now();
         let pty = PtyRun::start(&cmd, dir()).unwrap();
@@ -1066,7 +1075,11 @@ mod tests {
             &quiet,
         );
         let elapsed = start.elapsed();
-        kill_pid_file(&pid_file);
+        let alive = read_and_kill_alive_holder(&pid_file);
+        assert!(
+            alive,
+            "holder process should still be alive when PtyRun returns"
+        );
         assert!(!out.running);
         assert_eq!(out.exit_code, Some(0));
         assert!(out.output.contains("started"), "{}", out.output);
@@ -1074,8 +1087,8 @@ mod tests {
     }
 
     #[test]
-    fn fast_command_does_not_sleep_after_eof() {
-        let best_fg = (0..5)
+    fn foreground_fast_command_does_not_sleep_after_eof() {
+        let best = (0..5)
             .map(|_| {
                 let start = Instant::now();
                 let out =
@@ -1086,11 +1099,14 @@ mod tests {
             .min()
             .unwrap();
         assert!(
-            best_fg < Duration::from_millis(200),
-            "run_in_pty best elapsed {best_fg:?} >= 200ms"
+            best < Duration::from_millis(200),
+            "run_in_pty best elapsed {best:?} >= 200ms"
         );
+    }
 
-        let best_pty = (0..5)
+    #[test]
+    fn pty_fast_command_does_not_sleep_after_eof() {
+        let best = (0..5)
             .map(|_| {
                 let start = Instant::now();
                 let pty = PtyRun::start("echo ok", dir()).unwrap();
@@ -1108,8 +1124,8 @@ mod tests {
             .min()
             .unwrap();
         assert!(
-            best_pty < Duration::from_millis(200),
-            "PtyRun best elapsed {best_pty:?} >= 200ms"
+            best < Duration::from_millis(200),
+            "PtyRun best elapsed {best:?} >= 200ms"
         );
     }
 }

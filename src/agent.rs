@@ -17,6 +17,7 @@ use crate::llm::provider::{self, Progress, Provider, Reply, RequestOptions, Tool
 use crate::llm::providers;
 use crate::session::{self, Meta, Session};
 use crate::snapshots::Snapshots;
+use crate::telemetry::{self, DeltaKind, StreamMetrics};
 use crate::text;
 use crate::watch;
 
@@ -230,6 +231,8 @@ pub struct Agent {
     saved_len: usize,
     /// Whether an edited transcript has not yet been accepted by the API.
     edited_pending: bool,
+    /// Last sequence number written to `telemetry.jsonl`.
+    telemetry_seq: u32,
     #[cfg(test)]
     test_events_after_turn: u32,
 }
@@ -321,6 +324,7 @@ impl Agent {
         };
         let saved_len = history.len();
         let edited_pending = meta.transcript_edit_pending;
+        let telemetry_seq = telemetry::count(&session.dir);
         let mut agent = Self {
             cfg,
             source: None,
@@ -347,6 +351,7 @@ impl Agent {
             transcript_sha,
             saved_len,
             edited_pending,
+            telemetry_seq,
             #[cfg(test)]
             test_events_after_turn: 0,
         };
@@ -421,57 +426,79 @@ impl Agent {
             }
 
             let mut retried_thinking = false;
-            let reply = loop {
+            let (reply, metrics) = loop {
                 self.prepare_request();
-                match self
+                let (result, metrics) = self
                     .complete(RequestOptions::normal(ToolChoice::Auto))
-                    .await
-                {
+                    .await;
+                match result {
                     Ok(r) => {
                         self.edited_pending = false;
-                        break r;
+                        break (r, metrics);
                     }
-                    Err(e)
+                    Err(e) => {
+                        self.record_telemetry(
+                            "step",
+                            self.turns_done + 1,
+                            &metrics,
+                            Usage::default(),
+                            false,
+                            None,
+                            0,
+                            Some(short_error(&e)),
+                        );
                         if self.edited_pending
                             && provider::rejects_transcript_edit(&e)
-                            && self.restore_last_good(&e) =>
-                    {
-                        continue;
-                    }
-                    Err(e) if !retried_thinking && is_thinking_error(&e) => {
-                        self.emit(Event::Notice(
-                            "thinking signature rejected: dropping all thinking blocks and retrying"
-                                .into(),
-                        ));
-                        self.drop_thinking();
-                        retried_thinking = true;
-                        self.persist();
-                    }
-                    Err(e) if provider::image_rejection(&e) => {
-                        return Err(e.context(
-                            "the model or endpoint rejected an image; edit transcript.json with /context or rewind to a message without images (nothing was removed automatically)",
-                        ));
-                    }
-                    Err(e) if compaction::overflow(&e) => {
-                        if !overflow_compacted && self.compact_context(true).await? {
-                            overflow_compacted = true;
+                            && self.restore_last_good(&e)
+                        {
                             continue;
                         }
-                        let window = if self.cfg.context_window > 0 {
-                            format!(" of {} tokens", self.cfg.context_window)
-                        } else {
-                            String::new()
-                        };
-                        return Err(e.context(format!(
-                            "the context no longer fits the model's window{window}"
-                        )));
+                        if !retried_thinking && is_thinking_error(&e) {
+                            self.emit(Event::Notice(
+                                "thinking signature rejected: dropping all thinking blocks and retrying"
+                                    .into(),
+                            ));
+                            self.drop_thinking();
+                            retried_thinking = true;
+                            self.persist();
+                            continue;
+                        }
+                        if provider::image_rejection(&e) {
+                            return Err(e.context(
+                                "the model or endpoint rejected an image; edit transcript.json with /context or rewind to a message without images (nothing was removed automatically)",
+                            ));
+                        }
+                        if compaction::overflow(&e) {
+                            if !overflow_compacted && self.compact_context(true).await? {
+                                overflow_compacted = true;
+                                continue;
+                            }
+                            let window = if self.cfg.context_window > 0 {
+                                format!(" of {} tokens", self.cfg.context_window)
+                            } else {
+                                String::new()
+                            };
+                            return Err(e.context(format!(
+                                "the context no longer fits the model's window{window}"
+                            )));
+                        }
+                        return Err(e);
                     }
-                    Err(e) => return Err(e),
                 }
             };
             overflow_compacted = false;
 
             if reply.stop_reason.as_deref() == Some("refusal") {
+                self.record_telemetry(
+                    "step",
+                    self.turns_done + 1,
+                    &metrics,
+                    reply.usage,
+                    true,
+                    None,
+                    0,
+                    Some("model refused".into()),
+                );
                 let text = reply.text();
                 bail!(
                     "model refused to continue{}",
@@ -496,6 +523,7 @@ impl Agent {
                     _ => None,
                 })
                 .collect();
+            let tool_calls = tool_uses.len() as u32;
 
             let reply_context = reply.usage.context();
             self.history.push(Msg {
@@ -534,6 +562,16 @@ impl Agent {
                     blocks,
                 });
                 self.persist();
+                self.record_telemetry(
+                    "step",
+                    self.turns_done,
+                    &metrics,
+                    reply.usage,
+                    true,
+                    None,
+                    0,
+                    None,
+                );
                 accumulated.push_str(&reply.text());
                 if truncated {
                     continue;
@@ -547,10 +585,12 @@ impl Agent {
             }
 
             accumulated.clear();
+            let tools_started = Instant::now();
             let mut results = Vec::new();
             for (id, input) in tool_uses {
                 results.push(self.run_tool(&id, input).await);
             }
+            let bash_ms = Some(tools_started.elapsed().as_millis() as u64);
             if truncated {
                 results.push(Block::Text(
                     "Your last reply was cut off by max_tokens; part of it may be missing. Continue the task."
@@ -573,6 +613,16 @@ impl Agent {
                 self.history.push(Msg::user_text(meter_line));
             }
             self.persist();
+            self.record_telemetry(
+                "step",
+                self.turns_done,
+                &metrics,
+                reply.usage,
+                true,
+                bash_ms,
+                tool_calls,
+                None,
+            );
             self.emit(Event::Meter(meter));
         }
 
@@ -588,7 +638,7 @@ impl Agent {
     }
 
     /// One provider request, streaming the reply's text to the sink.
-    async fn complete(&mut self, options: RequestOptions) -> Result<Reply> {
+    async fn complete(&mut self, options: RequestOptions) -> (Result<Reply>, StreamMetrics) {
         let mut printed = false;
         let sink = Arc::clone(&self.sink);
         let tool_description = provider::tool_description(
@@ -601,6 +651,8 @@ impl Agent {
             self.cfg.watch_max,
         );
         let provider: &dyn Provider = &*self.provider;
+        let started = Instant::now();
+        let mut recorder = telemetry::Recorder::new(started);
         let result = provider
             .complete(
                 &self.system,
@@ -614,8 +666,19 @@ impl Agent {
                     };
                     match event {
                         Progress::Text(text) => {
+                            if !text.is_empty() {
+                                recorder.observe(DeltaKind::Output, Instant::now());
+                            }
                             printed = true;
                             sink.emit(Event::Text(text.to_string()));
+                        }
+                        Progress::Reasoning(piece) => {
+                            if !piece.is_empty() {
+                                recorder.observe(DeltaKind::Reasoning, Instant::now());
+                            }
+                        }
+                        Progress::ToolCall => {
+                            recorder.observe(DeltaKind::Output, Instant::now());
                         }
                         Progress::Notice(notice) => sink.emit(Event::Notice(notice.to_string())),
                         Progress::Retry { seconds, text } => sink.emit(Event::Retry {
@@ -629,7 +692,44 @@ impl Agent {
         if printed {
             self.emit(Event::TextEnd);
         }
-        result
+        let metrics = recorder.finish(Instant::now());
+        (result, metrics)
+    }
+
+    /// Appends one telemetry record; a failure is reported as a notice only.
+    #[allow(clippy::too_many_arguments)]
+    fn record_telemetry(
+        &mut self,
+        kind: &str,
+        turn: u32,
+        metrics: &StreamMetrics,
+        usage: Usage,
+        ok: bool,
+        bash_ms: Option<u64>,
+        tool_calls: u32,
+        error: Option<String>,
+    ) {
+        self.telemetry_seq += 1;
+        let step = telemetry::Step {
+            seq: self.telemetry_seq,
+            turn,
+            kind: kind.to_string(),
+            time: session::now(),
+            total_ms: metrics.request_ms + bash_ms.unwrap_or(0),
+            request_ms: metrics.request_ms,
+            first_delta_ms: metrics.first_delta_ms,
+            reasoning_ms: metrics.reasoning_ms,
+            generation_ms: metrics.generation_ms,
+            bash_ms,
+            cache_share: telemetry::cache_share(&usage),
+            usage,
+            tool_calls,
+            ok,
+            error,
+        };
+        if let Err(e) = telemetry::append(&self.session.dir, &step) {
+            self.emit(Event::Notice(format!("telemetry not saved: {e:#}")));
+        }
     }
 
     async fn run_tool(&mut self, id: &str, input: Value) -> Block {
@@ -1785,6 +1885,8 @@ impl Agent {
                 return Ok(false);
             };
             let sink = Arc::clone(&self.sink);
+            let started = Instant::now();
+            let mut recorder = telemetry::Recorder::new(started);
             let reply = self
                 .provider
                 .complete(
@@ -1799,7 +1901,17 @@ impl Agent {
                         };
                         // The summary itself is not streamed into the feed.
                         match event {
-                            Progress::Text(_) => {}
+                            Progress::Text(_) => {
+                                recorder.observe(DeltaKind::Output, Instant::now());
+                            }
+                            Progress::Reasoning(piece) => {
+                                if !piece.is_empty() {
+                                    recorder.observe(DeltaKind::Reasoning, Instant::now());
+                                }
+                            }
+                            Progress::ToolCall => {
+                                recorder.observe(DeltaKind::Output, Instant::now());
+                            }
                             Progress::Notice(notice) => {
                                 sink.emit(Event::Notice(notice.to_string()))
                             }
@@ -1811,6 +1923,29 @@ impl Agent {
                     },
                 )
                 .await;
+            let metrics = recorder.finish(Instant::now());
+            match &reply {
+                Ok(reply) => self.record_telemetry(
+                    "compaction",
+                    self.turns_done,
+                    &metrics,
+                    reply.usage,
+                    true,
+                    None,
+                    0,
+                    None,
+                ),
+                Err(e) => self.record_telemetry(
+                    "compaction",
+                    self.turns_done,
+                    &metrics,
+                    Usage::default(),
+                    false,
+                    None,
+                    0,
+                    Some(short_error(e)),
+                ),
+            }
             match reply {
                 Ok(reply) => {
                     self.total.plus(reply.usage);
@@ -2338,6 +2473,7 @@ impl Agent {
         session::release_pid(&self.session.dir);
         self.session = session;
         self.meta = meta;
+        self.telemetry_seq = telemetry::count(&self.session.dir);
         self.history.clear();
         self.calls = 0;
         self.turns_done = 0;
@@ -2378,6 +2514,7 @@ impl Agent {
         session::release_pid(&self.session.dir);
         self.session = session;
         self.meta = meta;
+        self.telemetry_seq = telemetry::count(&self.session.dir);
         self.transcript_sha = sha;
         self.saved_len = self.history.len();
         self.kill_old_jobs("previous session");
@@ -2459,6 +2596,7 @@ impl Agent {
         self.session = Session {
             dir: dir.to_path_buf(),
         };
+        self.telemetry_seq = telemetry::count(&self.session.dir);
         self.system = system_prompt(&self.session);
         self.turns_done = meta.turns;
         self.last_context = meta.context;
@@ -2799,6 +2937,15 @@ fn system_prompt(session: &Session) -> String {
     provider::system_prompt(&session.transcript_path())
 }
 
+fn short_error(error: &anyhow::Error) -> String {
+    let text = format!("{error:#}");
+    let mut out: String = text.chars().take(240).collect();
+    if text.chars().count() > 240 {
+        out.push('…');
+    }
+    out
+}
+
 /// The first task of a history, which compaction keeps as its anchor.
 fn first_task(history: &[Msg]) -> String {
     for msg in history {
@@ -2891,6 +3038,7 @@ pub(crate) mod tests {
             transcript_sha: String::new(),
             saved_len: 0,
             edited_pending: false,
+            telemetry_seq: 0,
             test_events_after_turn: 0,
         }
     }
@@ -3499,6 +3647,13 @@ pub(crate) mod tests {
         assert_eq!(compaction::text(&a.history[1]), "b".repeat(80_000));
         assert_eq!(a.total.input, 10);
         assert_eq!(a.total.output, 20);
+        let telemetry = telemetry::load(&a.session.dir);
+        assert!(
+            telemetry
+                .iter()
+                .any(|step| step.kind == "compaction" && step.ok),
+            "{telemetry:?}"
+        );
 
         let archive = a.session.dir.join("compaction-0001.json");
         assert!(archive.is_file());
@@ -5049,6 +5204,195 @@ pub(crate) mod tests {
         assert!(!content.contains("[watch:"), "{content}");
         assert!(!content.contains("[running "), "{content}");
         drop(a);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn telemetry_records_each_model_step_and_bash_time() {
+        let (mut a, root) = temp_agent("telemetry-steps");
+        let (provider, _calls) = ScriptedProvider::new(vec![
+            reply(
+                vec![Block::ToolUse {
+                    id: "tu_1".into(),
+                    name: "bash".into(),
+                    input: serde_json::json!({"command": "true", "description": "run true"}),
+                }],
+                "tool_use",
+            ),
+            text_reply("done"),
+        ]);
+        a.provider = Box::new(provider);
+        assert_eq!(a.run("task".into()).await.unwrap(), "done");
+
+        let records = telemetry::load(&a.session.dir);
+        assert_eq!(records.len(), 2);
+        assert_eq!((records[0].seq, records[0].turn), (1, 1));
+        assert_eq!(records[0].kind, "step");
+        assert!(records[0].ok);
+        assert_eq!(records[0].tool_calls, 1);
+        assert!(records[0].bash_ms.is_some());
+        assert_eq!(
+            records[0].total_ms,
+            records[0].request_ms + records[0].bash_ms.unwrap()
+        );
+        assert_eq!(records[0].first_delta_ms, None);
+        assert_eq!(records[0].reasoning_ms, None);
+        assert_eq!(records[0].generation_ms, None);
+        assert_eq!(records[0].cache_share, Some(0.0));
+        assert_eq!((records[1].seq, records[1].turn), (2, 2));
+        assert_eq!(records[1].tool_calls, 0);
+        assert_eq!(records[1].bash_ms, None);
+        assert_eq!(records[1].total_ms, records[1].request_ms);
+        assert!(
+            a.session.dir.join(telemetry::FILE).is_file(),
+            "telemetry is kept in the session directory"
+        );
+        assert!(
+            !std::fs::read_to_string(a.session.transcript_path())
+                .unwrap()
+                .contains("total_ms"),
+            "telemetry must not enter the model context"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    struct StreamingStub;
+
+    impl Provider for StreamingStub {
+        fn complete<'a>(
+            &'a self,
+            _system: &'a str,
+            _tool_description: &'a str,
+            _history: &'a [Msg],
+            _options: RequestOptions,
+            progress: &'a mut dyn FnMut(Progress<'_>),
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Reply>> + 'a>> {
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                progress(Progress::Reasoning("thinking"));
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                progress(Progress::Reasoning(" more"));
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                progress(Progress::Text("done"));
+                Ok(Reply {
+                    blocks: vec![Block::Text("done".into())],
+                    stop_reason: Some("end_turn".into()),
+                    usage: Usage {
+                        input: 30,
+                        output: 5,
+                        cache_read: 70,
+                        cache_write: 0,
+                    },
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn telemetry_measures_first_delta_reasoning_and_generation() {
+        let (mut a, root) = temp_agent("telemetry-stream");
+        a.provider = Box::new(StreamingStub);
+        assert_eq!(a.run("task".into()).await.unwrap(), "done");
+        let records = telemetry::load(&a.session.dir);
+        assert_eq!(records.len(), 1);
+        let step = &records[0];
+        assert!(step.first_delta_ms.is_some());
+        assert!(step.reasoning_ms.is_some());
+        assert_eq!(
+            step.generation_ms,
+            Some(0),
+            "one output delta is a real zero"
+        );
+        assert_eq!(step.cache_share, Some(70.0 / 100.0));
+        assert!(step.request_ms >= step.first_delta_ms.unwrap());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn telemetry_seq_follows_the_current_session_after_switches() {
+        let (mut a, root) = temp_agent("telemetry-seq-switch");
+        let existing = Session::create_in(&root.join("base"), &a.cwd, "test-model")
+            .unwrap()
+            .0;
+        for seq in 1..=2 {
+            telemetry::append(
+                &existing.dir,
+                &telemetry::Step {
+                    seq,
+                    kind: "step".into(),
+                    ok: true,
+                    ..telemetry::Step::default()
+                },
+            )
+            .unwrap();
+        }
+        let (provider, _calls) = ScriptedProvider::new(vec![
+            text_reply("first"),
+            text_reply("fresh"),
+            text_reply("forked"),
+            text_reply("opened"),
+        ]);
+        a.provider = Box::new(provider);
+
+        assert_eq!(a.run("first".into()).await.unwrap(), "first");
+        let original = a.session.dir.clone();
+        assert_eq!(telemetry::load(&original).last().unwrap().seq, 1);
+
+        a.new_session().unwrap();
+        let fresh = a.session.dir.clone();
+        assert_eq!(a.run("fresh".into()).await.unwrap(), "fresh");
+        let fresh_records = telemetry::load(&fresh);
+        assert_eq!(fresh_records.len(), 1);
+        assert_eq!(fresh_records[0].seq, 1, "a new session starts at 1");
+        assert_eq!(telemetry::load(&original)[0].seq, 1);
+
+        let forked = a.fork_session().unwrap();
+        assert_eq!(a.run("forked".into()).await.unwrap(), "forked");
+        let fork_records = telemetry::load(&forked);
+        assert_eq!(fork_records.len(), 1);
+        assert_eq!(fork_records[0].seq, 1, "a fork starts at 1");
+
+        a.open_session(&existing.dir).unwrap();
+        let (provider, _calls) = ScriptedProvider::new(vec![text_reply("opened")]);
+        a.provider = Box::new(provider);
+        assert_eq!(a.run("opened".into()).await.unwrap(), "opened");
+        let opened = telemetry::load(&existing.dir);
+        assert_eq!(opened.len(), 3, "open continues the file of the session");
+        assert_eq!(opened.last().unwrap().seq, 3);
+
+        let _ = std::fs::remove_dir_all(&original);
+        let _ = std::fs::remove_dir_all(&fresh);
+        let _ = std::fs::remove_dir_all(&forked);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn cancelled_request_is_not_recorded_in_telemetry() {
+        let (mut a, root) = temp_agent("telemetry-cancel");
+        struct SlowProvider;
+        impl Provider for SlowProvider {
+            fn complete<'a>(
+                &'a self,
+                _system: &'a str,
+                _tool_description: &'a str,
+                _history: &'a [Msg],
+                _options: RequestOptions,
+                _progress: &'a mut dyn FnMut(Progress<'_>),
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Reply>> + 'a>>
+            {
+                Box::pin(async move {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    unreachable!()
+                })
+            }
+        }
+        a.provider = Box::new(SlowProvider);
+        let outcome = tokio::time::timeout(Duration::from_millis(20), a.run("task".into())).await;
+        assert!(outcome.is_err(), "the future must be cancelled");
+        assert!(
+            telemetry::load(&a.session.dir).is_empty(),
+            "a cancelled step is not written"
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 

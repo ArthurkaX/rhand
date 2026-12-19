@@ -13,7 +13,7 @@ rh "add a --dry-run flag to the convert command"
 
 The model's text, the commands, short output previews and the meter go to stderr; the final answer goes to stdout. Full command output and background job logs are kept in `${XDG_STATE_HOME:-~/.local/state}/rhand/sessions/<timestamp>/`.
 
-Options: `--config <path>`, `-p, --provider anthropic|openai`, `-m, --model <id>`, `-c, --continue` (resume the latest session in this folder), `-r, --resume [id]` (resume a session; without an id a picker opens).
+Options: `--config <path>`, `-p, --provider anthropic|openai`, `-m, --model <id>`, `-c, --continue` (resume the latest session in this folder), `-r, --resume [id]` (resume a session; without an id a picker opens), `--stats [session-id ...]` (print per-step telemetry for the given or recent sessions in this folder).
 
 `rh-viz` (second binary in the crate) is a read-only web monitor for active sessions: run `cargo run --bin rh-viz` (or `rh-viz --port <port>`) and open `http://127.0.0.1:7717/`. It shows the context breakdown and a per-message token map, updating live over SSE, and can also list recent sessions.
 
@@ -95,6 +95,10 @@ Without a terminal (`rh` on a pipe, or `rh "task"`) rh stays headless: the model
 text, the commands, short output previews and the meter go to stderr, the final
 answer to stdout. On a pipe without a task it keeps the old line-based REPL
 (`rh> `, one history across tasks).
+
+## Telemetry
+
+Every provider request appends one JSON line to `<session>/telemetry.jsonl` (fields and approximations are documented in `src/telemetry.rs`). `rh --stats [session-id ...]` prints per-step and aggregate timings. Optional values are `null`/`-` when unobserved, distinct from a real zero.
 
 ## Sessions
 

@@ -72,6 +72,10 @@ impl Usage {
 /// (retries, protocol surprises) that both consumers show in their own way.
 pub enum Progress<'a> {
     Text(&'a str),
+    /// A non-empty reasoning delta; the feed does not show it while streaming.
+    Reasoning(&'a str),
+    /// A non-empty tool-call start or argument delta; used for timing only.
+    ToolCall,
     Notice(&'a str),
     /// Waiting before a retry: how long and what happened.
     Retry {

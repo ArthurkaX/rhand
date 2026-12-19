@@ -12,6 +12,7 @@ mod llm;
 mod meter;
 mod session;
 mod snapshots;
+mod telemetry;
 mod text;
 mod ui;
 mod watch;
@@ -30,6 +31,8 @@ struct Args {
     continue_last: bool,
     /// `-r`: resume a session; `Some(None)` asks for the picker.
     resume: Option<Option<String>>,
+    /// `--stats`: print telemetry for the given session ids (or recent ones).
+    stats: bool,
     task: Vec<String>,
 }
 
@@ -47,6 +50,7 @@ fn usage() -> &'static str {
      \x20 -m, --model <model>    model id\n\
      \x20 -c, --continue         continue the latest session in this directory\n\
      \x20 -r, --resume [id]      resume a session; no id opens the picker\n\
+     \x20 --stats [id ...]       print per-step telemetry for sessions\n\
      \x20 -h, --help             show this help\n\
      \x20 -V, --version          show version"
 }
@@ -77,6 +81,7 @@ impl Args {
             model: None,
             continue_last: false,
             resume: None,
+            stats: false,
             task: Vec::new(),
         };
         // lexopt only takes a value joined to the flag; `-r <id>` is the
@@ -107,6 +112,7 @@ impl Args {
                         })?);
                 }
                 Short('m') | Long("model") => args.model = Some(parser.value()?.string()?),
+                Long("stats") => args.stats = true,
                 Value(v) => args.task.push(v.string()?),
                 other => bail!("unexpected argument: {other:?}\n\n{}", usage()),
             }
@@ -129,6 +135,9 @@ fn main() {
 async fn real_main() -> Result<()> {
     let exe = std::env::current_exe().context("locating the rh binary")?;
     let args = Args::parse()?;
+    if args.stats {
+        return run_stats(&args.task);
+    }
     // reqwest is built with rustls-no-provider: install the ring provider before any
     // client exists. ring is chosen over aws-lc-rs on purpose (see Cargo.toml).
     #[allow(deprecated)]
@@ -272,6 +281,46 @@ async fn real_main() -> Result<()> {
     headless
 }
 
+/// Prints the per-step telemetry of the requested sessions; without ids, the
+/// recent sessions in the current folder. Deliberately needs no API key.
+fn run_stats(ids: &[String]) -> Result<()> {
+    let mut entries: Vec<(PathBuf, String, String, String)> = Vec::new();
+    if ids.is_empty() {
+        let cwd = std::env::current_dir().context("current directory")?;
+        for entry in session::list(Some(&cwd)).into_iter().take(10) {
+            entries.push((entry.dir, entry.meta.id, entry.meta.title, entry.meta.model));
+        }
+    } else {
+        for query in ids {
+            let path = PathBuf::from(query);
+            if path.is_dir() && path.join(session::META_FILE).is_file() {
+                let meta = session::load_meta(&path)?;
+                let id = if meta.id.is_empty() {
+                    session::id_of(&path)
+                } else {
+                    meta.id
+                };
+                entries.push((path.clone(), id, meta.title, meta.model));
+            } else {
+                let entry = session::find(query)?;
+                entries.push((entry.dir, entry.meta.id, entry.meta.title, entry.meta.model));
+            }
+        }
+    }
+    if entries.is_empty() {
+        println!("no sessions");
+        return Ok(());
+    }
+    for (index, (dir, id, title, model)) in entries.iter().enumerate() {
+        if index > 0 {
+            println!();
+        }
+        let records = telemetry::load(dir);
+        print!("{}", telemetry::summary_text(id, title, model, &records));
+    }
+    Ok(())
+}
+
 /// Automatic wakes allowed per headless run; observing foreground output
 /// forever is what TUI and REPL are for.
 const MAX_HEADLESS_WAKES: u32 = 50;
@@ -401,6 +450,10 @@ mod tests {
         assert_eq!(args.config.unwrap(), PathBuf::from("/tmp/c.toml"));
         assert_eq!(args.provider, Some(config::ProviderKind::Openai));
         assert_eq!(args.model.as_deref(), Some("m"));
+
+        let args = run(&["--stats", "20260101-000000"]);
+        assert!(args.stats);
+        assert_eq!(args.task, ["20260101-000000"]);
     }
 
     #[test]

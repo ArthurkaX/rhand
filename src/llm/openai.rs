@@ -481,6 +481,9 @@ fn handle_chunk(
         .or_else(|| delta.get("reasoning"))
         .and_then(Value::as_str)
     {
+        if !piece.is_empty() {
+            progress(provider::Progress::Reasoning(piece));
+        }
         reasoning.push_str(piece);
     }
     if let Some(piece) = delta.get("content").and_then(Value::as_str)
@@ -490,6 +493,7 @@ fn handle_chunk(
         text.push_str(piece);
     }
     if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
+        let mut substantive = false;
         for call in calls {
             let idx = call.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
             if tools.len() <= idx {
@@ -504,15 +508,23 @@ fn handle_chunk(
                 && !id.is_empty()
             {
                 acc.id = id.to_string();
+                substantive = true;
             }
             if let Some(name) = call.pointer("/function/name").and_then(Value::as_str)
                 && !name.is_empty()
             {
                 acc.name = name.to_string();
+                substantive = true;
             }
-            if let Some(args) = call.pointer("/function/arguments").and_then(Value::as_str) {
+            if let Some(args) = call.pointer("/function/arguments").and_then(Value::as_str)
+                && !args.is_empty()
+            {
                 acc.args.push_str(args);
+                substantive = true;
             }
+        }
+        if substantive {
+            progress(provider::Progress::ToolCall);
         }
     }
     Ok(())
@@ -757,6 +769,7 @@ mod tests {
     #[test]
     fn assembles_streamed_text_tool_calls_and_usage() {
         let chunks = [
+            r#"{"choices":[{"index":0,"delta":{"reasoning_content":"think "}}]}"#,
             r#"{"choices":[{"index":0,"delta":{"role":"assistant","content":"I will "}}]}"#,
             r#"{"choices":[{"index":0,"delta":{"content":"run ls."}}]}"#,
             r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_7","type":"function","function":{"name":"bash","arguments":"{\"comm"}}]}}]}"#,
@@ -771,10 +784,13 @@ mod tests {
         let mut usage = Usage::default();
         let mut finish = None;
         let mut streamed = String::new();
-        let mut progress = |event: provider::Progress<'_>| {
-            if let provider::Progress::Text(t) = event {
-                streamed.push_str(t);
-            }
+        let mut saw_reasoning = false;
+        let mut saw_tool = false;
+        let mut progress = |event: provider::Progress<'_>| match event {
+            provider::Progress::Text(t) => streamed.push_str(t),
+            provider::Progress::Reasoning(_) => saw_reasoning = true,
+            provider::Progress::ToolCall => saw_tool = true,
+            _ => {}
         };
         for c in chunks {
             handle_chunk(
@@ -801,6 +817,9 @@ mod tests {
             });
         }
         assert_eq!(streamed, "I will run ls.");
+        assert!(saw_reasoning, "reasoning deltas must be observed");
+        assert!(saw_tool, "tool-call deltas must be observed");
+        assert_eq!(reasoning, "think ");
         assert_eq!(text, "I will run ls.");
         assert_eq!(finish.as_deref(), Some("tool_calls"));
         // prompt_tokens (120) includes cached (90): input must stay disjoint.

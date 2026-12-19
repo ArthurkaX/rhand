@@ -323,20 +323,29 @@ fn handle_event(
                     }
                     Acc::Text(t.to_string())
                 }
-                "thinking" | "redacted_thinking" => Acc::Thinking(block.clone()),
-                "tool_use" => Acc::ToolUse {
-                    id: block
-                        .get("id")
+                "thinking" | "redacted_thinking" => {
+                    let piece = block
+                        .get("thinking")
+                        .or_else(|| block.get("data"))
                         .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string(),
-                    name: block
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string(),
-                    json: String::new(),
-                },
+                        .unwrap_or("");
+                    if !piece.is_empty() {
+                        progress(provider::Progress::Reasoning(piece));
+                    }
+                    Acc::Thinking(block.clone())
+                }
+                "tool_use" => {
+                    let name = block.get("name").and_then(Value::as_str).unwrap_or("");
+                    let id = block.get("id").and_then(Value::as_str).unwrap_or("");
+                    if !name.is_empty() || !id.is_empty() {
+                        progress(provider::Progress::ToolCall);
+                    }
+                    Acc::ToolUse {
+                        id: id.to_string(),
+                        name: name.to_string(),
+                        json: String::new(),
+                    }
+                }
                 other => {
                     progress(provider::Progress::Notice(&format!(
                         "ignoring content block type {other:?}"
@@ -367,6 +376,9 @@ fn handle_event(
                     match ty {
                         "thinking_delta" => {
                             let piece = delta.get("thinking").and_then(Value::as_str).unwrap_or("");
+                            if !piece.is_empty() {
+                                progress(provider::Progress::Reasoning(piece));
+                            }
                             if let Some(obj) = obj {
                                 let cur = obj.get("thinking").and_then(Value::as_str).unwrap_or("");
                                 obj.insert(
@@ -385,12 +397,14 @@ fn handle_event(
                     }
                 }
                 Some(Acc::ToolUse { json, .. }) if ty == "input_json_delta" => {
-                    json.push_str(
-                        delta
-                            .get("partial_json")
-                            .and_then(Value::as_str)
-                            .unwrap_or(""),
-                    );
+                    let piece = delta
+                        .get("partial_json")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if !piece.is_empty() {
+                        progress(provider::Progress::ToolCall);
+                    }
+                    json.push_str(piece);
                 }
                 _ => {}
             }
@@ -616,10 +630,13 @@ mod tests {
         let mut usage = Usage::default();
         let mut stop = None;
         let mut text = String::new();
-        let mut progress = |event: provider::Progress<'_>| {
-            if let provider::Progress::Text(t) = event {
-                text.push_str(t);
-            }
+        let mut saw_reasoning = false;
+        let mut saw_tool = false;
+        let mut progress = |event: provider::Progress<'_>| match event {
+            provider::Progress::Text(t) => text.push_str(t),
+            provider::Progress::Reasoning(_) => saw_reasoning = true,
+            provider::Progress::ToolCall => saw_tool = true,
+            _ => {}
         };
         let evs = [
             (
@@ -679,6 +696,8 @@ mod tests {
             usage,
         };
         assert_eq!(text, "hi");
+        assert!(saw_reasoning, "thinking deltas must be observed");
+        assert!(saw_tool, "tool-call deltas must be observed");
         assert_eq!(reply.text(), "hi");
         assert_eq!(reply.stop_reason.as_deref(), Some("tool_use"));
         assert_eq!(reply.usage.input, 10);

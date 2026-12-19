@@ -363,16 +363,19 @@ impl Agent {
 
     pub async fn run(&mut self, task: String) -> Result<String> {
         let blocks = vec![Block::Text(task.clone())];
-        self.run_input(task, blocks, true).await
+        self.run_input(task.clone(), blocks, true, Some(task)).await
     }
 
     /// Runs a user turn whose blocks may include pasted images.
     pub async fn run_user(&mut self, message: UserMessage) -> Result<String> {
-        self.run_input(message.label, message.blocks, true).await
+        let task = user_task_text(&message.blocks);
+        self.run_input(message.label, message.blocks, true, Some(task))
+            .await
     }
 
     /// Runs a new turn with harness notes (and an optional queued user message).
     pub async fn run_harness(&mut self, turn: HarnessTurn) -> Result<String> {
+        let task = turn.user.as_ref().map(|user| user_task_text(&user.blocks));
         let label = turn
             .user
             .as_ref()
@@ -388,7 +391,7 @@ impl Agent {
         if blocks.is_empty() {
             blocks.push(Block::Text(String::new()));
         }
-        let answer = self.run_input(label, blocks, false).await;
+        let answer = self.run_input(label, blocks, false, task).await;
         #[cfg(test)]
         if answer.is_ok() && self.test_events_after_turn > 0 {
             self.test_events_after_turn -= 1;
@@ -403,6 +406,7 @@ impl Agent {
         label: String,
         mut blocks: Vec<Block>,
         add_prefetch: bool,
+        new_task: Option<String>,
     ) -> Result<String> {
         self.load_transcript_if_edited("between turns");
         self.checkpoint_turn(&label);
@@ -414,6 +418,12 @@ impl Agent {
         if !self.notes.is_empty() {
             self.flush_notes();
         }
+        let on_task_compact = new_task.filter(|_| {
+            self.previous_work_finished()
+                && self
+                    .on_task_compact_limit()
+                    .is_some_and(|limit| self.context_tokens() as f64 > limit)
+        });
         if first_message {
             blocks.insert(0, Block::Text(session::context_block(&self.cwd)));
         }
@@ -430,11 +440,15 @@ impl Agent {
         });
         self.persist();
 
+        let mut on_task_compact = on_task_compact;
         let mut overflow_compacted = false;
         let mut accumulated = String::new();
         for _ in 1..=self.cfg.max_turns {
             if !overflow_compacted {
                 self.prepare_request();
+                if let Some(task) = on_task_compact.take() {
+                    self.compact_context_with_task(true, Some(&task)).await?;
+                }
                 self.compact_context(false).await?;
             }
 
@@ -1830,6 +1844,39 @@ impl Agent {
         }
     }
 
+    /// Context size above which a new task compacts, or `None` when disabled.
+    fn on_task_compact_limit(&self) -> Option<f64> {
+        let settings = self.compaction_settings();
+        if !settings.enabled {
+            return None;
+        }
+        let window = (self.cfg.context_window > 0).then_some(self.cfg.context_window);
+        let limit = compaction::threshold(window, &settings)?;
+        Some(limit as f64 * self.cfg.compact_on_task_at)
+    }
+
+    /// Whether the last substantive message is an assistant answer with no tool call.
+    fn previous_work_finished(&self) -> bool {
+        for msg in self.history.iter().rev() {
+            match msg.role {
+                Role::Assistant => {
+                    return !msg
+                        .blocks
+                        .iter()
+                        .any(|block| matches!(block, Block::ToolUse { .. }));
+                }
+                Role::User => {
+                    let content = compaction::text(msg);
+                    if content.starts_with("[harness] ") || content.starts_with("[meter] ") {
+                        continue;
+                    }
+                    return false;
+                }
+            }
+        }
+        false
+    }
+
     fn compaction_failed(&mut self, error: impl Into<String>) {
         self.emit(Event::Notice(format!(
             "compaction failed: {}",
@@ -1852,6 +1899,14 @@ impl Agent {
     }
 
     async fn compact_context(&mut self, force: bool) -> Result<bool> {
+        self.compact_context_with_task(force, None).await
+    }
+
+    async fn compact_context_with_task(
+        &mut self,
+        force: bool,
+        next_task: Option<&str>,
+    ) -> Result<bool> {
         let window = (self.cfg.context_window > 0).then_some(self.cfg.context_window);
         let settings = self.compaction_settings();
         let before = self.context_tokens();
@@ -1890,7 +1945,7 @@ impl Agent {
 
         let mut parts = Vec::new();
         for (messages, previous, split) in tasks {
-            let content = compaction::prompt(&messages, &previous, split);
+            let content = compaction::prompt(&messages, &previous, split, next_task);
             let user = Msg::user_text(content);
             let request_tokens = est_tokens(compaction::SYSTEM) + est_msg_tokens(&user);
             let Some(cap) = compaction::summary_cap(self.cfg.max_tokens, window, request_tokens)
@@ -2957,6 +3012,17 @@ fn short_error(error: &anyhow::Error) -> String {
     let mut out: String = text.chars().take(240).collect();
     if text.chars().count() > 240 {
         out.push('…');
+    }
+    out
+}
+
+/// The user's own text blocks, skipping images and any harness additions.
+fn user_task_text(blocks: &[Block]) -> String {
+    let mut out = String::new();
+    for block in blocks {
+        if let Block::Text(text) = block {
+            out.push_str(text);
+        }
     }
     out
 }
@@ -5493,6 +5559,392 @@ pub(crate) mod tests {
             telemetry::load(&a.session.dir).is_empty(),
             "a cancelled step is not written"
         );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    fn on_task_history() -> Vec<Msg> {
+        vec![
+            Msg::user_text(format!("OLD_MARKER {}", "a".repeat(120_000))),
+            Msg {
+                role: Role::Assistant,
+                blocks: vec![Block::Text("old answer".into())],
+            },
+            Msg::user_text(format!("TAIL_MARKER {}", "b".repeat(120_000))),
+            Msg {
+                role: Role::Assistant,
+                blocks: vec![Block::Text("recent answer".into())],
+            },
+        ]
+    }
+
+    fn set_on_task_context(a: &mut Agent, context: u64, threshold: u64) {
+        a.history = on_task_history();
+        a.last_context = context;
+        a.measured_at = a.history.len();
+        a.cfg.autocompact = Some(threshold);
+        a.cfg.context_window = 1_000_000;
+        a.cfg.compact_on_task_at = 0.75;
+    }
+
+    #[tokio::test]
+    async fn compact_on_task_is_below_or_equal_at_75_percent_and_runs_above() {
+        for (name, context, expected) in
+            [("on-task-below", 70_000, 1), ("on-task-exact", 75_000, 1)]
+        {
+            let (mut a, root) = temp_agent(name);
+            set_on_task_context(&mut a, context, 100_000);
+            let (provider, calls) = ScriptedProvider::new(vec![text_reply("done")]);
+            a.provider = Box::new(provider);
+            assert_eq!(a.run("BOUNDARY_TASK".into()).await.unwrap(), "done");
+            let calls = calls.lock().unwrap();
+            assert_eq!(calls.len(), expected, "{name}");
+            assert!(!all_text(&calls[0]).contains("<next-task>"), "{name}");
+            drop(calls);
+            let _ = std::fs::remove_dir_all(root);
+        }
+
+        let (mut a, root) = temp_agent("on-task-above");
+        set_on_task_context(&mut a, 75_001, 100_000);
+        let (provider, calls) =
+            ScriptedProvider::new(vec![text_reply("short summary"), text_reply("done")]);
+        a.provider = Box::new(provider);
+        assert_eq!(a.run("NEW_TASK_MARKER".into()).await.unwrap(), "done");
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 2, "one summary request, then the main one");
+        let summary = all_text(&calls[0]);
+        assert!(
+            summary.contains("<next-task>\nNEW_TASK_MARKER\n</next-task>"),
+            "{summary}"
+        );
+        assert!(summary.contains("OLD_MARKER"), "old history is summarized");
+        let main = all_text(&calls[1]);
+        assert!(main.contains("short summary"), "{main}");
+        assert!(main.contains("TAIL_MARKER"), "{main}");
+        assert!(
+            !main.contains("OLD_MARKER"),
+            "old history was summarized away"
+        );
+        assert_eq!(main.matches("NEW_TASK_MARKER").count(), 1, "{main}");
+        assert_eq!(
+            compaction::text(calls[1].last().unwrap()),
+            "NEW_TASK_MARKER"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn compact_on_task_needs_user_finished_work_and_autocompact() {
+        // Harness wake without a user message does not compact.
+        let (mut a, root) = temp_agent("on-task-harness-no-user");
+        set_on_task_context(&mut a, 80_000, 100_000);
+        let (provider, calls) = ScriptedProvider::new(vec![text_reply("done")]);
+        a.provider = Box::new(provider);
+        let turn = HarnessTurn {
+            notes: "[harness] job 1 exit 0".into(),
+            user: None,
+        };
+        assert_eq!(a.run_harness(turn).await.unwrap(), "done");
+        {
+            let calls = calls.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert!(!all_text(&calls[0]).contains("<next-task>"));
+        }
+        let _ = std::fs::remove_dir_all(root);
+
+        // Harness wake carrying a user message does compact.
+        let (mut a, root) = temp_agent("on-task-harness-user");
+        set_on_task_context(&mut a, 80_000, 100_000);
+        let (provider, calls) =
+            ScriptedProvider::new(vec![text_reply("short summary"), text_reply("done")]);
+        a.provider = Box::new(provider);
+        let turn = HarnessTurn {
+            notes: "[harness] job 1 exit 0".into(),
+            user: Some(UserMessage::text("HARNESS_USER_TASK")),
+        };
+        assert_eq!(a.run_harness(turn).await.unwrap(), "done");
+        {
+            let calls = calls.lock().unwrap();
+            assert_eq!(calls.len(), 2);
+            let summary = all_text(&calls[0]);
+            let start = summary.find("<next-task>\n").unwrap() + "<next-task>\n".len();
+            let end = summary[start..].find("\n</next-task>").unwrap() + start;
+            assert_eq!(&summary[start..end], "HARNESS_USER_TASK");
+            assert_eq!(all_text(&calls[1]).matches("HARNESS_USER_TASK").count(), 1);
+        }
+        let _ = std::fs::remove_dir_all(root);
+
+        // An interrupted previous turn does not count as finished work.
+        let (mut a, root) = temp_agent("on-task-interrupted");
+        set_on_task_context(&mut a, 80_000, 100_000);
+        a.history.push(Msg {
+            role: Role::Assistant,
+            blocks: vec![Block::ToolUse {
+                id: "tu_1".into(),
+                name: "bash".into(),
+                input: serde_json::json!({"command": "sleep 100"}),
+            }],
+        });
+        a.measured_at = a.history.len();
+        a.interrupt_turn();
+        let (provider, calls) = ScriptedProvider::new(vec![text_reply("done")]);
+        a.provider = Box::new(provider);
+        assert_eq!(a.run("AFTER_INTERRUPT".into()).await.unwrap(), "done");
+        {
+            let calls = calls.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert!(!all_text(&calls[0]).contains("<next-task>"));
+        }
+        let _ = std::fs::remove_dir_all(root);
+
+        // Empty history does not compact.
+        let (mut a, root) = temp_agent("on-task-empty");
+        a.last_context = 80_000;
+        a.measured_at = 0;
+        a.cfg.autocompact = Some(100_000);
+        a.cfg.context_window = 1_000_000;
+        let (provider, calls) = ScriptedProvider::new(vec![text_reply("done")]);
+        a.provider = Box::new(provider);
+        assert_eq!(a.run("EMPTY_HISTORY_TASK".into()).await.unwrap(), "done");
+        {
+            let calls = calls.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert!(!all_text(&calls[0]).contains("<next-task>"));
+        }
+        let _ = std::fs::remove_dir_all(root);
+
+        // autocompact = off disables the on-task rule too.
+        let (mut a, root) = temp_agent("on-task-autocompact-off");
+        set_on_task_context(&mut a, 150_000, 100_000);
+        a.cfg.autocompact = None;
+        a.cfg.context_window = 1_000_000;
+        let (provider, calls) = ScriptedProvider::new(vec![text_reply("done")]);
+        a.provider = Box::new(provider);
+        assert_eq!(a.run("OFF_TASK".into()).await.unwrap(), "done");
+        {
+            let calls = calls.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert!(!all_text(&calls[0]).contains("<next-task>"));
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn compact_on_task_puts_the_task_in_the_history_and_split_parts() {
+        let (mut a, root) = temp_agent("on-task-split");
+        a.history = vec![
+            Msg::user_text(format!("OLD_TASK_MARKER {}", "o".repeat(1000))),
+            Msg {
+                role: Role::Assistant,
+                blocks: vec![Block::Text("old answer".into())],
+            },
+            Msg::user_text(format!("CURRENT_TASK_MARKER {}", "c".repeat(1000))),
+            Msg {
+                role: Role::Assistant,
+                blocks: vec![Block::ToolUse {
+                    id: "tu_1".into(),
+                    name: "bash".into(),
+                    input: serde_json::json!({"command": "ls"}),
+                }],
+            },
+            Msg {
+                role: Role::User,
+                blocks: vec![Block::ToolResult {
+                    id: "tu_1".into(),
+                    n: 1,
+                    content: "result ".repeat(200),
+                    is_error: false,
+                }],
+            },
+            Msg {
+                role: Role::Assistant,
+                blocks: vec![Block::Text(format!(
+                    "CURRENT_ANSWER {}",
+                    "x".repeat(120_000)
+                ))],
+            },
+        ];
+        a.last_context = 80_000;
+        a.measured_at = a.history.len();
+        a.cfg.autocompact = Some(100_000);
+        a.cfg.context_window = 1_000_000;
+        let (provider, calls) = ScriptedProvider::new(vec![
+            text_reply("history summary"),
+            text_reply("prefix summary"),
+            text_reply("done"),
+        ]);
+        a.provider = Box::new(provider);
+        assert_eq!(a.run("SPLIT_NEW_TASK".into()).await.unwrap(), "done");
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 3, "history summary, split summary, main");
+        let first = compaction::text(&calls[0][0]);
+        let second = compaction::text(&calls[1][0]);
+        assert!(
+            first.contains("<conversation>\n[User]: OLD_TASK_MARKER"),
+            "{first}"
+        );
+        assert!(second.contains("CURRENT_TASK_MARKER"), "{second}");
+        assert!(
+            first.contains("<next-task>\nSPLIT_NEW_TASK\n</next-task>"),
+            "{first}"
+        );
+        assert!(
+            second.contains("<next-task>\nSPLIT_NEW_TASK\n</next-task>"),
+            "{second}"
+        );
+        assert!(first.ends_with(compaction::FORMAT), "{first}");
+        assert!(second.ends_with(compaction::SPLIT_FORMAT), "{second}");
+        let main = all_text(&calls[2]);
+        assert!(main.contains("history summary") && main.contains("prefix summary"));
+        assert_eq!(main.matches("SPLIT_NEW_TASK").count(), 1, "{main}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn compact_on_task_error_keeps_full_history_and_does_not_repeat() {
+        let (mut a, root) = temp_agent("on-task-error");
+        set_on_task_context(&mut a, 80_000, 100_000);
+        let (provider, calls) = ScriptedProvider::new(vec![
+            Err("OpenAI returned 400: bad request".into()),
+            text_reply("done"),
+        ]);
+        a.provider = Box::new(provider);
+        assert_eq!(a.run("ERROR_TASK".into()).await.unwrap(), "done");
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 2, "the failed summary is not retried");
+        let main = all_text(&calls[1]);
+        assert!(
+            main.contains("OLD_MARKER") && main.contains("TAIL_MARKER"),
+            "{main}"
+        );
+        assert!(main.contains("ERROR_TASK"), "{main}");
+        assert!(!main.contains("<summary>"), "{main}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn failed_on_task_compact_still_runs_standard_compact_above_the_full_threshold() {
+        let (mut a, root) = temp_agent("on-task-error-over");
+        set_on_task_context(&mut a, 120_000, 100_000);
+        let (provider, calls) = ScriptedProvider::new(vec![
+            Err("network down".into()),
+            text_reply("standard summary"),
+            text_reply("done"),
+        ]);
+        a.provider = Box::new(provider);
+        assert_eq!(a.run("OVER_TASK".into()).await.unwrap(), "done");
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 3);
+        assert!(all_text(&calls[0]).contains("<next-task>\nOVER_TASK\n</next-task>"));
+        let standard = all_text(&calls[1]);
+        assert!(!standard.contains("<next-task>"), "{standard}");
+        assert!(standard.contains("OLD_MARKER"), "{standard}");
+        assert!(all_text(&calls[2]).contains("standard summary"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn compact_on_task_uses_only_the_users_text() {
+        let (mut a, root) = temp_agent("on-task-text");
+        set_on_task_context(&mut a, 80_000, 100_000);
+        a.cfg.prefetch = true;
+        std::fs::write(a.cwd.join("note.txt"), "hello note\n").unwrap();
+        let (provider, calls) =
+            ScriptedProvider::new(vec![text_reply("short summary"), text_reply("done")]);
+        a.provider = Box::new(provider);
+        let message = UserMessage {
+            label: "inspect note.txt TASK_TEXT".into(),
+            blocks: vec![
+                Block::Text("inspect note.txt TASK_TEXT".into()),
+                Block::Image {
+                    media_type: "image/png".into(),
+                    data: "SECRET_IMAGE_DATA".into(),
+                },
+            ],
+        };
+        assert_eq!(a.run_user(message).await.unwrap(), "done");
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        let summary = all_text(&calls[0]);
+        assert!(!summary.contains("<project_context>"), "{summary}");
+        assert!(!summary.contains("<context>"), "{summary}");
+        assert!(!summary.contains("SECRET_IMAGE_DATA"));
+        let start = summary.find("<next-task>\n").unwrap() + "<next-task>\n".len();
+        let end = summary[start..].find("\n</next-task>").unwrap() + start;
+        assert_eq!(&summary[start..end], "inspect note.txt TASK_TEXT");
+        let main = all_text(&calls[1]);
+        assert!(main.contains("<project_context>"), "{main}");
+        assert!(main.contains("hello note"), "{main}");
+        let last = calls[1].last().unwrap();
+        let last_text = compaction::text(last);
+        assert!(
+            last_text.ends_with("inspect note.txt TASK_TEXT"),
+            "{last_text}"
+        );
+        assert!(last.blocks.iter().any(
+            |block| matches!(block, Block::Image { data, .. } if data == "SECRET_IMAGE_DATA")
+        ));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn escaping_compact_on_task_keeps_the_message_and_history() {
+        let (mut a, root) = temp_agent("on-task-escape");
+        set_on_task_context(&mut a, 80_000, 100_000);
+        struct PendingProvider;
+        impl Provider for PendingProvider {
+            fn complete<'a>(
+                &'a self,
+                _system: &'a str,
+                _tool_description: &'a str,
+                _history: &'a [Msg],
+                _options: RequestOptions,
+                _progress: &'a mut dyn FnMut(Progress<'_>),
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Reply>> + 'a>>
+            {
+                Box::pin(async {
+                    std::future::pending::<()>().await;
+                    unreachable!()
+                })
+            }
+        }
+        a.provider = Box::new(PendingProvider);
+        let outcome =
+            tokio::time::timeout(Duration::from_millis(50), a.run("ESCAPED_TASK".into())).await;
+        assert!(outcome.is_err(), "the turn was interrupted");
+        let len = a.history.len();
+        let last = a.history.last().unwrap();
+        assert_eq!(last.role, Role::User);
+        assert_eq!(compaction::text(last), "ESCAPED_TASK");
+        assert!(
+            !a.history
+                .iter()
+                .any(|m| compaction::is_summary_message(&compaction::text(m)))
+        );
+        a.interrupt_turn();
+        assert_eq!(
+            a.history.len(),
+            len,
+            "interrupting leaves the message in place"
+        );
+        let saved = session::load_transcript(&a.session.dir).unwrap();
+        assert_eq!(saved.len(), len);
+        assert_eq!(compaction::text(saved.last().unwrap()), "ESCAPED_TASK");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn standard_compact_prompt_has_no_next_task_block() {
+        let (mut a, root) = temp_agent("standard-compact-prompt");
+        a.history = on_task_history();
+        a.cfg.autocompact = Some(1);
+        let (provider, calls) = ScriptedProvider::new(vec![text_reply("short summary")]);
+        a.provider = Box::new(provider);
+        assert!(a.compact_context(false).await.unwrap());
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        let prompt = compaction::text(&calls[0][0]);
+        assert!(!prompt.contains("<next-task>"), "{prompt}");
+        assert!(prompt.ends_with(compaction::FORMAT), "{prompt}");
         let _ = std::fs::remove_dir_all(root);
     }
 

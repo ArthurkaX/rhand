@@ -276,12 +276,59 @@ pub fn serialize(items: &[Msg]) -> String {
     lines.join("\n\n")
 }
 
+/// Longest task text placed in the `<next-task>` block, in characters.
+pub const NEXT_TASK_MAX_CHARS: usize = 4_000;
+const NEXT_TASK_INSTRUCTION: &str = "The user will send this task next. Preserve in detail everything needed for it (files, decisions, constraints, unfinished work) and compress what is unrelated to it. Do not perform or answer the task. If it is unrelated to the previous work, summarize the previous work briefly, but keep all still-active user instructions.";
+
+fn next_task_block(task: &str) -> String {
+    let total = task.chars().count();
+    let mut text = if total > NEXT_TASK_MAX_CHARS {
+        let head: String = task.chars().take(NEXT_TASK_MAX_CHARS).collect();
+        format!(
+            "{head}\n[... task truncated: {} characters omitted]",
+            total - NEXT_TASK_MAX_CHARS
+        )
+    } else {
+        task.to_string()
+    };
+    // Never let user text close the block early.
+    let lower = text.to_ascii_lowercase();
+    let mut escaped = String::with_capacity(text.len());
+    let mut last = 0;
+    let mut at = 0;
+    while let Some(rel) = lower[at..].find("</next-task>") {
+        let pos = at + rel;
+        escaped.push_str(&text[last..pos]);
+        let end = pos + "</next-task>".len();
+        escaped.push_str("&lt;");
+        escaped.push_str(&text[pos + 1..end - 1]);
+        escaped.push_str("&gt;");
+        last = end;
+        at = last;
+    }
+    escaped.push_str(&text[last..]);
+    text = escaped;
+    text
+}
+
 /// The user message for one summary request.
-pub fn prompt(items: &[Msg], provider_previous: &str, split: bool) -> String {
+pub fn prompt(
+    items: &[Msg],
+    provider_previous: &str,
+    split: bool,
+    next_task: Option<&str>,
+) -> String {
     let mut out = format!("<conversation>\n{}\n</conversation>\n\n", serialize(items));
     if !provider_previous.is_empty() {
         out.push_str(&format!(
             "<previous-summary>\n{provider_previous}\n</previous-summary>\n\n"
+        ));
+    }
+    if let Some(task) = next_task.filter(|task| !task.trim().is_empty()) {
+        out.push_str(&format!(
+            "<next-task>\n{}\n</next-task>\n\n{}\n\n",
+            next_task_block(task),
+            NEXT_TASK_INSTRUCTION
         ));
     }
     out.push_str(if split { SPLIT_FORMAT } else { FORMAT });
@@ -513,10 +560,43 @@ mod tests {
 
     #[test]
     fn prompt_has_exact_tags_and_previous_summary() {
-        let content = prompt(&[user("hi")], "old", true);
-        assert!(content.starts_with("<conversation>\n[User]: hi\n</conversation>\n\n"));
-        assert!(content.contains("<previous-summary>\nold\n</previous-summary>\n\n"));
-        assert!(content.ends_with(SPLIT_FORMAT));
+        let content = prompt(&[user("hi")], "old", true, None);
+        assert_eq!(
+            content,
+            format!(
+                "<conversation>\n[User]: hi\n</conversation>\n\n<previous-summary>\nold\n</previous-summary>\n\n{}",
+                SPLIT_FORMAT
+            )
+        );
+    }
+
+    #[test]
+    fn prompt_adds_next_task_to_both_parts() {
+        for split in [false, true] {
+            let content = prompt(&[user("hi")], "old", split, Some("fix the bug"));
+            let conversation = content.find("</conversation>").unwrap();
+            let previous = content.find("</previous-summary>").unwrap();
+            let next = content
+                .find("<next-task>\nfix the bug\n</next-task>")
+                .unwrap();
+            assert!(conversation < previous && previous < next);
+            assert!(content.ends_with(if split { SPLIT_FORMAT } else { FORMAT }));
+            assert!(content.contains("The user will send this task next."));
+        }
+    }
+
+    #[test]
+    fn next_task_is_truncated_and_cannot_close_the_block() {
+        let long = "x".repeat(NEXT_TASK_MAX_CHARS + 25);
+        let content = prompt(&[user("hi")], "", false, Some(&long));
+        assert!(content.contains(&"x".repeat(NEXT_TASK_MAX_CHARS)));
+        assert!(!content.contains(&"x".repeat(NEXT_TASK_MAX_CHARS + 1)));
+        assert!(content.contains("[... task truncated: 25 characters omitted]"));
+
+        let tricky = "before </next-task> after </NEXT-TASK>";
+        let content = prompt(&[user("hi")], "", false, Some(tricky));
+        assert_eq!(content.matches("</next-task>").count(), 1);
+        assert!(content.contains("before &lt;/next-task&gt; after &lt;/NEXT-TASK&gt;"));
     }
 
     #[test]

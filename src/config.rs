@@ -210,6 +210,8 @@ pub struct File {
     effort: Option<String>,
     /// Reasoning effort for compaction summaries; unset follows `effort`.
     compact_effort: Option<String>,
+    /// Share of the autocompact threshold that triggers compaction on a new task.
+    compact_on_task_at: Option<f64>,
     theme: Option<String>,
     context_window: Option<u64>,
     autocompact: Option<Autocompact>,
@@ -253,6 +255,7 @@ impl File {
             max_tokens,
             effort,
             compact_effort,
+            compact_on_task_at,
             theme,
             context_window,
             autocompact,
@@ -315,6 +318,8 @@ pub struct Config {
     pub effort: Option<String>,
     /// Reasoning effort for compaction summaries; `None` follows `effort`.
     pub compact_effort: Option<String>,
+    /// Context share of the autocompact threshold that compacts a new task.
+    pub compact_on_task_at: f64,
     /// "auto" (the terminal background), "dark" or "light".
     pub theme: Option<String>,
     pub context_window: u64,
@@ -444,6 +449,10 @@ fn load_layers(
         eprintln!("[rh] warning: compact_at is ignored; use autocompact = 300000 or \"off\"");
     }
     let autocompact = file.autocompact.and_then(Autocompact::threshold);
+    let compact_on_task_at = file.compact_on_task_at.unwrap_or(0.75);
+    if !compact_on_task_at.is_finite() || compact_on_task_at <= 0.0 || compact_on_task_at > 1.0 {
+        bail!("compact_on_task_at must be greater than 0 and at most 1, not {compact_on_task_at}");
+    }
     if provider == ProviderKind::Anthropic {
         for (key, value) in [
             ("effort", file.effort.as_deref()),
@@ -471,6 +480,7 @@ fn load_layers(
         // As in freehand: reasoning effort `high` unless the config says otherwise.
         effort: file.effort.or(Some("high".into())),
         compact_effort: file.compact_effort,
+        compact_on_task_at,
         theme,
         context_window,
         autocompact,
@@ -546,6 +556,7 @@ pub fn test_config() -> Config {
         max_tokens: 32_000,
         effort: Some("high".into()),
         compact_effort: None,
+        compact_on_task_at: 0.75,
         theme: None,
         context_window: 1_000_000,
         autocompact: None,
@@ -835,6 +846,49 @@ mod tests {
         );
         assert!(load_file(&bad).is_err());
         let _ = std::fs::remove_file(bad);
+    }
+
+    #[test]
+    fn reads_compact_on_task_at_and_rejects_out_of_range() {
+        let default = temp(
+            "compact-on-task-default.toml",
+            "provider = \"openai\"\nmodel = \"gpt-5\"\napi_key = \"k\"\n",
+        );
+        assert_eq!(load_file(&default).unwrap().compact_on_task_at, 0.75);
+        let _ = std::fs::remove_file(default);
+        for (name, value, expected) in [
+            ("compact-on-task-half.toml", "0.5", 0.5),
+            ("compact-on-task-one.toml", "1", 1.0),
+        ] {
+            let cfg = temp(
+                name,
+                &format!(
+                    "provider = \"openai\"\nmodel = \"gpt-5\"\napi_key = \"k\"\ncompact_on_task_at = {value}\n"
+                ),
+            );
+            assert_eq!(load_file(&cfg).unwrap().compact_on_task_at, expected);
+            let _ = std::fs::remove_file(cfg);
+        }
+        for (name, value) in [
+            ("compact-on-task-zero.toml", "0"),
+            ("compact-on-task-neg.toml", "-0.1"),
+            ("compact-on-task-high.toml", "1.1"),
+            ("compact-on-task-nan.toml", "nan"),
+            ("compact-on-task-text.toml", "\"often\""),
+        ] {
+            let cfg = temp(
+                name,
+                &format!(
+                    "provider = \"openai\"\nmodel = \"gpt-5\"\napi_key = \"k\"\ncompact_on_task_at = {value}\n"
+                ),
+            );
+            let err = format!("{:#}", load_file(&cfg).unwrap_err());
+            assert!(
+                err.contains("compact_on_task_at") || err.contains("invalid type"),
+                "{name}: {err}"
+            );
+            let _ = std::fs::remove_file(cfg);
+        }
     }
 
     fn layered(

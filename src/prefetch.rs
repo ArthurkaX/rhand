@@ -6,9 +6,9 @@
 //! inside the project root. Secrets, binaries, symlinks and paths escaping
 //! the project are left out.
 //!
-//! The git status and top-level tree go only into the first message of a
-//! session; later messages get only excerpts of files mentioned in the task,
-//! and no block at all when no file is mentioned.
+//! Every task message gets excerpts of files mentioned in it, including the
+//! first; the git status and top-level tree go only into the first message of
+//! a session, and a later message without mentioned files gets no block.
 
 use std::io::Read;
 use std::os::unix::process::CommandExt;

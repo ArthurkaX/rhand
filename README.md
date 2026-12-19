@@ -104,7 +104,7 @@ Every provider request appends one JSON line to `<session>/telemetry.jsonl` (fie
 
 ## Project prefetch
 
-Off by default; `prefetch = true` adds a `<project_context>` block to a task message. It contains `git status -sb` and the top-level tree once for the session's first message, and excerpts of files mentioned in later messages. The block is capped at 24,000 bytes and excludes secrets, binaries, symlinks and paths outside the project; it is hidden in the TUI/rewind and shown separately by `rh-viz`.
+On by default; `prefetch = false` disables it. It adds a `<project_context>` block to task messages: `git status -sb` and the top-level tree once for the session's first message, and excerpts of files mentioned in the task in any message (including the first). The block is capped at 24,000 bytes and excludes secrets, binaries, symlinks and paths outside the project; it is hidden in the TUI/rewind and shown separately by `rh-viz`.
 
 ## Sessions
 
@@ -143,7 +143,7 @@ model = "gpt-5"
 api_key_env = "OPENAI_API_KEY"     # or api_key = "..."
 ```
 
-Other keys: `prefetch = true` (project context block in task messages; off by default), `theme = "auto" | "dark" | "light"` (the terminal background decides when it is `auto`), `api_key_file = "~/.config/rhand/key"` (the key is read from the file and trimmed; priority is `api_key` > `api_key_file` > `api_key_env`), `context_window`, `autocompact = 300000` (or `"off"`; the old `compact_at` is ignored with a warning), `max_turns` (300), `output_limit` (40000 chars), `check_interval` (60 s; how often bash returns control when `watch = false`), `watch` (true; rules watch the command and wake the model on a suspicious line, `stall` or `watch_max`; false returns at every check), `react` (10 s; a suspicious line must stay without new output this long), `stall` (300 s without new output), `watch_max` (1800 s in total), `price = { input = 4.0, output = 20.0, cache_read = 0.2, cache_write = 5.0 }` in USD per million tokens. The old `default_timeout` is parsed for compatibility and ignored.
+Other keys: `prefetch` (project context block in task messages; on by default; `prefetch = false` disables it), `theme = "auto" | "dark" | "light"` (the terminal background decides when it is `auto`), `api_key_file = "~/.config/rhand/key"` (the key is read from the file and trimmed; priority is `api_key` > `api_key_file` > `api_key_env`), `context_window`, `autocompact = 300000` (or `"off"`; the old `compact_at` is ignored with a warning), `max_turns` (300), `output_limit` (40000 chars), `check_interval` (60 s; how often bash returns control when `watch = false`), `watch` (true; rules watch the command and wake the model on a suspicious line, `stall` or `watch_max`; false returns at every check), `react` (10 s; a suspicious line must stay without new output this long), `stall` (300 s without new output), `watch_max` (1800 s in total), `price = { input = 4.0, output = 20.0, cache_read = 0.2, cache_write = 5.0 }` in USD per million tokens. The old `default_timeout` is parsed for compatibility and ignored.
 
 `[headers]` is a table of arbitrary HTTP headers sent by every provider with every request, including `GET /models` (for example custom session headers):
 

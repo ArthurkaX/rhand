@@ -225,7 +225,7 @@ pub struct File {
     stall: Option<u64>,
     /// Maximum seconds a wait may run before the watchdog wakes the model anyway.
     watch_max: Option<u64>,
-    /// Include the project data block in task user messages.
+    /// Include the project data block in task user messages (on by default).
     prefetch: Option<bool>,
     /// Deprecated: parsed for compatibility with old configs and ignored.
     #[allow(dead_code)]
@@ -328,7 +328,7 @@ pub struct Config {
     pub stall: u64,
     /// Maximum seconds a wait may run before the watchdog wakes the model anyway.
     pub watch_max: u64,
-    /// Whether task messages get the project prefetch block (off by default).
+    /// Whether task messages get the project prefetch block (on by default).
     pub prefetch: bool,
     #[allow(dead_code)] // used by the meter in step 3
     pub price: Option<Price>,
@@ -463,7 +463,7 @@ fn load_layers(
         react: file.react.filter(|&s| s > 0).unwrap_or(10),
         stall: file.stall.filter(|&s| s > 0).unwrap_or(300),
         watch_max: file.watch_max.filter(|&s| s > 0).unwrap_or(1800),
-        prefetch: file.prefetch.unwrap_or(false),
+        prefetch: file.prefetch.unwrap_or(true),
         price,
         headers,
     })
@@ -558,13 +558,19 @@ mod tests {
     }
 
     #[test]
-    fn reads_prefetch_and_defaults_to_off() {
+    fn reads_prefetch_and_defaults_to_on() {
         let default = temp(
             "prefetch-default.toml",
             "provider = \"openai\"\nmodel = \"gpt-5\"\napi_key = \"k\"\n",
         );
-        assert!(!load_file(&default).unwrap().prefetch);
+        assert!(load_file(&default).unwrap().prefetch);
         let _ = std::fs::remove_file(default);
+        let off = temp(
+            "prefetch-off.toml",
+            "provider = \"openai\"\nmodel = \"gpt-5\"\napi_key = \"k\"\nprefetch = false\n",
+        );
+        assert!(!load_file(&off).unwrap().prefetch);
+        let _ = std::fs::remove_file(off);
         let on = temp(
             "prefetch-on.toml",
             "provider = \"openai\"\nmodel = \"gpt-5\"\napi_key = \"k\"\nprefetch = true\n",

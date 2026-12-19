@@ -11,9 +11,14 @@
 //! and no block at all when no file is mentioned.
 
 use std::io::Read;
+use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc::{self, TryRecvError};
 use std::time::{Duration, Instant};
+
+use nix::sys::signal::{Signal, killpg};
+use nix::unistd::Pid;
 
 /// Opening marker of a prefetch block (also used to hide it in the UI).
 pub const OPEN: &str = "<project_context>\n";
@@ -230,51 +235,84 @@ fn run_git(cwd: &Path, args: &[&str], timeout: Duration) -> GitOutput {
 /// deadlock) and a hard timeout: after it the process is killed and waited for.
 fn run_command(cmd: &mut Command, timeout: Duration) -> GitOutput {
     cmd.stdout(Stdio::piped());
+    cmd.process_group(0);
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(_) => return GitOutput::Failed,
     };
+    let pid = child.id();
     let Some(mut stdout) = child.stdout.take() else {
+        kill_process_group(pid);
         let _ = child.kill();
         let _ = child.wait();
         return GitOutput::Failed;
     };
+    let (tx, rx) = mpsc::channel();
     let reader = std::thread::spawn(move || {
         let mut bytes = Vec::new();
         let _ = stdout.read_to_end(&mut bytes);
-        bytes
+        let _ = tx.send(bytes);
     });
     let deadline = Instant::now() + timeout;
+    let mut status = None;
+    let mut bytes = None;
     let mut timed_out = false;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    timed_out = true;
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break None;
+    let mut failed = false;
+    loop {
+        if status.is_none() {
+            match child.try_wait() {
+                Ok(Some(done)) => status = Some(done),
+                Ok(None) => {}
+                Err(_) => {
+                    failed = true;
+                    break;
                 }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
             }
         }
-    };
-    let bytes = reader.join().unwrap_or_default();
-    if timed_out {
-        return GitOutput::Timeout;
+        if bytes.is_none() {
+            match rx.try_recv() {
+                Ok(data) => bytes = Some(data),
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => bytes = Some(Vec::new()),
+            }
+        }
+        if status.is_some() && bytes.is_some() {
+            break;
+        }
+        if Instant::now() >= deadline {
+            timed_out = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
     }
+    if timed_out || failed {
+        kill_process_group(pid);
+        let _ = child.kill();
+        if status.is_none() {
+            let _ = child.wait();
+        }
+        let _ = reader.join();
+        return if timed_out {
+            GitOutput::Timeout
+        } else {
+            GitOutput::Failed
+        };
+    }
+    let bytes = bytes.unwrap_or_default();
+    let _ = reader.join();
     match status {
         Some(status) if status.success() => {
             GitOutput::Ok(String::from_utf8_lossy(&bytes).into_owned())
         }
         _ => GitOutput::Failed,
     }
+}
+
+/// Kills the whole process group led by `pid`, then the leader as a fallback.
+fn kill_process_group(pid: u32) {
+    let pgid = Pid::from_raw(pid as i32);
+    let _ = killpg(pgid, Signal::SIGKILL);
+    let _ = nix::sys::signal::kill(pgid, Signal::SIGKILL);
 }
 
 fn top_level(root: &Path) -> Option<String> {
@@ -600,64 +638,141 @@ fn line_is_secret(line: &str) -> bool {
     if has_bearer_value(&lower) {
         return true;
     }
-    let keyish = [
-        "api_key",
-        "apikey",
-        "api-key",
-        "secret",
-        "password",
-        "passwd",
-        "token",
-        "credential",
-        "access_key",
-        "access-key",
-        "private_key",
-        "private-key",
-        "auth_token",
-    ];
-    for keyword in keyish {
-        let mut start = 0;
-        while let Some(pos) = lower[start..].find(keyword) {
-            let at = start + pos;
-            let end = at + keyword.len();
-            start = at + 1;
-            if !word_boundaries(lower.as_bytes(), at, end) {
-                continue;
-            }
-            let mut rest = lower[end..].trim_start();
-            if let Some(r) = rest.strip_prefix('"') {
-                rest = r.trim_start();
-            } else if let Some(r) = rest.strip_prefix('\'') {
-                rest = r.trim_start();
-            }
-            let rest = match rest.as_bytes().first() {
-                Some(b'=') => {
-                    if matches!(rest.as_bytes().get(1), Some(b'=') | Some(b'>')) {
-                        continue;
-                    }
-                    &rest[1..]
-                }
-                Some(b':') => &rest[1..],
-                _ => continue,
-            };
-            let value = rest.trim_start();
-            let quoted = value
-                .as_bytes()
-                .first()
-                .is_some_and(|b| matches!(*b, b'"' | b'\'' | b'`'));
-            if !quoted && code_prefix(&lower[..at]) {
-                continue;
-            }
-            if value_is_literal(value) {
-                return true;
-            }
+    for (idx, ch) in line.char_indices() {
+        if ch != '=' && ch != ':' {
+            continue;
+        }
+        if !is_assignment_separator(line, idx, ch) {
+            continue;
+        }
+        let Some((name, name_start)) = name_before(line, idx) else {
+            continue;
+        };
+        if !is_secret_name(name) {
+            continue;
+        }
+        let value = line[idx + ch.len_utf8()..].trim_start();
+        let quoted = value
+            .as_bytes()
+            .first()
+            .is_some_and(|b| matches!(*b, b'"' | b'\'' | b'`'));
+        if !quoted && code_prefix(&lower[..name_start]) {
+            continue;
+        }
+        if value_is_literal(value) {
+            return true;
         }
     }
     false
 }
 
-/// A declaration before the keyword means the unquoted value is a type or
-/// code expression, not a config literal.
+fn is_assignment_separator(line: &str, idx: usize, sep: char) -> bool {
+    let prev = line[..idx].chars().next_back();
+    let next = line[idx + sep.len_utf8()..].chars().next();
+    match sep {
+        '=' => !matches!(prev, Some('=' | '<' | '>' | '!')) && !matches!(next, Some('=' | '>')),
+        ':' => !matches!(prev, Some(':' | '-')) && !matches!(next, Some(':' | '=' | '/')),
+        _ => false,
+    }
+}
+
+fn name_before(line: &str, idx: usize) -> Option<(&str, usize)> {
+    let mut end = idx;
+    while end > 0 {
+        let c = line[..end].chars().next_back()?;
+        if !c.is_whitespace() {
+            break;
+        }
+        end -= c.len_utf8();
+    }
+    if end == 0 {
+        return None;
+    }
+    let last = line[..end].chars().next_back()?;
+    if matches!(last, '"' | '\'' | '`') {
+        let inner_end = end - last.len_utf8();
+        let start = line[..inner_end].rfind(last)? + last.len_utf8();
+        return (start < inner_end).then_some((&line[start..inner_end], start));
+    }
+    let mut start = end;
+    while start > 0 {
+        let c = line[..start].chars().next_back()?;
+        if c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '$') {
+            start -= c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    (start < end).then_some((&line[start..end], start))
+}
+
+fn is_secret_name(name: &str) -> bool {
+    let words = identifier_words(name);
+    const SECRET_WORDS: [&str; 8] = [
+        "secret",
+        "password",
+        "passwd",
+        "passphrase",
+        "token",
+        "credential",
+        "credentials",
+        "apikey",
+    ];
+    if words.iter().any(|w| SECRET_WORDS.contains(&w.as_str())) {
+        return true;
+    }
+    for pair in words.windows(2) {
+        if pair[1] == "key"
+            && matches!(
+                pair[0].as_str(),
+                "api"
+                    | "access"
+                    | "private"
+                    | "auth"
+                    | "secret"
+                    | "signing"
+                    | "encryption"
+                    | "master"
+                    | "client"
+            )
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn identifier_words(name: &str) -> Vec<String> {
+    let chars: Vec<char> = name.chars().collect();
+    let mut words = Vec::new();
+    let mut current = String::new();
+    for (i, &c) in chars.iter().enumerate() {
+        if !c.is_ascii_alphanumeric() {
+            if !current.is_empty() {
+                words.push(std::mem::take(&mut current));
+            }
+            continue;
+        }
+        if !current.is_empty() && c.is_ascii_uppercase() {
+            let prev = chars[i - 1];
+            let next_is_lower = chars.get(i + 1).is_some_and(|n| n.is_ascii_lowercase());
+            if prev.is_ascii_lowercase()
+                || prev.is_ascii_digit()
+                || (prev.is_ascii_uppercase() && next_is_lower)
+            {
+                words.push(std::mem::take(&mut current));
+            }
+        }
+        current.push(c.to_ascii_lowercase());
+    }
+    if !current.is_empty() {
+        words.push(current);
+    }
+    words
+}
+
+/// A declaration before the name means the unquoted value is a type or code
+/// expression, not a config literal.
 fn code_prefix(prefix: &str) -> bool {
     prefix
         .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
@@ -688,42 +803,50 @@ fn word_boundaries(bytes: &[u8], start: usize, end: usize) -> bool {
 /// An assignment value: a quoted string, or an unquoted config-like value,
 /// never a type or a code expression such as `strip(token);`.
 fn value_is_literal(value: &str) -> bool {
-    let value = value.trim_end();
+    let value = value.trim();
     let Some(first) = value.as_bytes().first() else {
         return false;
     };
     if matches!(*first, b'"' | b'\'' | b'`') {
         return true;
     }
-    if value.chars().any(|c| {
-        c.is_whitespace()
-            || matches!(
-                c,
-                '(' | ')'
-                    | '{'
-                    | '}'
-                    | '['
-                    | ']'
-                    | ','
-                    | ';'
-                    | '<'
-                    | '>'
-                    | '='
-                    | '"'
-                    | '\''
-                    | '`'
-                    | '\\'
-            )
-    }) {
+    let value = strip_trailing_comment(value);
+    if value.is_empty() {
         return false;
     }
-    value.chars().all(|c| {
-        c.is_ascii_alphanumeric()
-            || matches!(
-                c,
-                '.' | '_' | '-' | '/' | '+' | '~' | '@' | '!' | '$' | '%' | '^' | '*' | ':'
-            )
-    })
+    if value
+        .chars()
+        .any(|c| matches!(c, '(' | ')' | '{' | '}' | '[' | ']' | '<' | '>' | '&' | '|'))
+    {
+        return false;
+    }
+    if value.contains("->") || value.contains("=>") || value.contains("::") {
+        return false;
+    }
+    if matches!(value.chars().last(), Some(';' | ',' | '\\')) {
+        return false;
+    }
+    if [" == ", " != ", " && ", " || "]
+        .iter()
+        .any(|op| value.contains(op))
+    {
+        return false;
+    }
+    true
+}
+
+fn strip_trailing_comment(value: &str) -> &str {
+    for (idx, _) in value.match_indices('#') {
+        if idx > 0
+            && value[..idx]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_whitespace())
+        {
+            return value[..idx].trim_end();
+        }
+    }
+    value.trim_end()
 }
 
 fn has_bearer_value(lower: &str) -> bool {
@@ -917,10 +1040,22 @@ mod tests {
     #[test]
     fn secret_lines_cut_only_literal_assignments_and_headers() {
         let cut = [
-            "api_key = \"sk-hidden\"",
+            "secret_key = \"abc\"",
+            "SECRET_KEY_BASE=abc123",
+            "DB_PASSWORD_PROD=hunter2",
+            "clientSecret: \"abc\"",
+            "\"accessToken\": \"abc\"",
+            "PASSWORD=YWJjZA==",
+            "password = p@ss,word;1",
+            "password: correct horse battery",
+            "TOKEN=abc # comment",
+            "api_key = \"sk-x\"",
             "API_KEY=abc",
             "password: hunter2",
             "Authorization: Bearer abc",
+            "AWS_SECRET_ACCESS_KEY=abc/def+1",
+            "export GITHUB_TOKEN=ghp_abc",
+            "let api_key = \"sk-x\";",
             "api_key=\"sk-hidden\" # comment?",
             "\"password\": \"hunter2\",",
             "token: eyJhbGciOiJIUzI1NiJ9.payload.sig",
@@ -935,6 +1070,12 @@ mod tests {
         let keep = [
             "pub tokens: usize,",
             "let token = strip(token);",
+            "token: String,",
+            "fn f(token: &str) -> bool {",
+            "if token == \".\" {",
+            "max_tokens: 100,",
+            "let tokens = 5;",
+            "self.token = token;",
             "pub fn token(&self) -> &str {",
             "let count: usize = tokens.len();",
             "let x = if token == \"abc\" { 1 } else { 0 };",
@@ -993,5 +1134,43 @@ mod tests {
             started.elapsed() < Duration::from_secs(2),
             "timed out promptly"
         );
+    }
+
+    #[test]
+    fn command_timeout_kills_the_whole_process_group() {
+        let root = temp("timeout-group");
+        for (name, script) in [
+            ("wait", "sleep 37 & echo $! > PIDFILE; wait"),
+            ("exit", "sleep 37 & echo $! > PIDFILE; exit 0"),
+        ] {
+            let pidfile = root.join(format!("{name}.pid"));
+            let script = script.replace("PIDFILE", &format!("{:?}", pidfile));
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", &script]);
+            let started = Instant::now();
+            let out = run_command(&mut cmd, Duration::from_millis(300));
+            let elapsed = started.elapsed();
+            assert!(matches!(out, GitOutput::Timeout), "{name}: must time out");
+            assert!(
+                elapsed < Duration::from_secs(2),
+                "{name}: returned too late after {elapsed:?}"
+            );
+            let pid: i32 = std::fs::read_to_string(&pidfile)
+                .unwrap_or_else(|e| panic!("{name}: no pid file: {e}"))
+                .trim()
+                .parse()
+                .unwrap();
+            let proc_path = PathBuf::from(format!("/proc/{pid}"));
+            let mut gone = false;
+            for _ in 0..100 {
+                if !proc_path.exists() {
+                    gone = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(gone, "{name}: sleep process {pid} is still alive");
+        }
+        let _ = std::fs::remove_dir_all(root);
     }
 }

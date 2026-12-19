@@ -207,6 +207,7 @@ pub struct App {
     /// The last percentage the context warning was printed at.
     warned_pct: u64,
     quit: bool,
+    restart: bool,
     ctrl_c: Option<Instant>,
     feed_area: Rect,
     view_start: usize,
@@ -278,6 +279,7 @@ impl App {
             ctrl_d: None,
             warned_pct: 0,
             quit: false,
+            restart: false,
             ctrl_c: None,
             feed_area: Rect::default(),
             view_start: 0,
@@ -311,6 +313,14 @@ impl App {
 
     pub(super) fn request_quit(&mut self) {
         self.quit = true;
+    }
+
+    pub(super) fn wants_restart(&self) -> bool {
+        self.restart
+    }
+
+    pub(super) fn request_restart(&mut self) {
+        self.restart = true;
     }
 
     pub(super) fn next_queued(&mut self) -> Option<UserMessage> {
@@ -1431,6 +1441,7 @@ impl App {
                     | "resume"
                     | "rename"
                     | "undo"
+                    | "restart"
                     | "model"
                     | "effort"
                     | "autocompact"
@@ -1469,6 +1480,10 @@ impl App {
                 "undo" => self.preview_undo(),
                 "copy" => self.copy_command(arg),
                 "context" => self.requests.push_back(Request::EditContext),
+                "restart" if !arg.is_empty() => {
+                    self.say_warn("Use /restart without arguments.");
+                }
+                "restart" => self.requests.push_back(Request::Restart),
                 "model" => self.model_command(arg),
                 "effort" => self.effort_command(arg),
                 "autocompact" => self.autocompact_command(arg),

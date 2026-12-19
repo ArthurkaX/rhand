@@ -1,7 +1,10 @@
 //! The terminal loop: raw mode, the alternate screen, the tick and the select
 //! between the agent's turn, terminal events and the event channel.
 
-use std::path::Path;
+use std::ffi::OsString;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::Duration;
 
 use std::io::Write;
@@ -37,6 +40,58 @@ pub struct UiSettings {
     pub stall: u64,
 }
 
+/// What `/restart` execs: the binary path taken once at startup and the
+/// startup flags the new process needs. The model is not forwarded: the
+/// session's own choices restore it on resume, and `-m` would override them.
+#[derive(Clone, Debug)]
+pub struct Restart {
+    pub exe: PathBuf,
+    pub config: Option<PathBuf>,
+    pub provider: Option<crate::config::ProviderKind>,
+}
+
+impl Restart {
+    pub fn args(&self, session_id: &str) -> Vec<OsString> {
+        let mut args = vec![OsString::from(format!("--resume={session_id}"))];
+        if let Some(config) = &self.config {
+            args.push(OsString::from("--config"));
+            args.push(config.clone().into_os_string());
+        }
+        if let Some(provider) = self.provider {
+            args.push(OsString::from("-p"));
+            args.push(OsString::from(match provider {
+                crate::config::ProviderKind::Anthropic => "anthropic",
+                crate::config::ProviderKind::Openai => "openai",
+            }));
+        }
+        args
+    }
+
+    pub fn command(&self, session_id: &str) -> Command {
+        let mut cmd = Command::new(&self.exe);
+        cmd.args(self.args(session_id));
+        cmd
+    }
+}
+
+/// Why `/restart` cannot run; checked before the TUI is left.
+fn restart_refusal(running_jobs: usize, exe: &Path) -> Option<String> {
+    if running_jobs > 0 {
+        return Some(format!(
+            "Cannot restart: {running_jobs} background job{} still running. Finish {} first.",
+            if running_jobs == 1 { "" } else { "s" },
+            if running_jobs == 1 { "it" } else { "them" },
+        ));
+    }
+    if !exe.is_file() {
+        return Some(format!(
+            "Cannot restart: {} was not found. The session is still open.",
+            exe.display()
+        ));
+    }
+    None
+}
+
 enum PendingTurn {
     User(UserMessage),
     Harness(HarnessTurn),
@@ -66,6 +121,7 @@ pub async fn run(
     mut rx: UnboundedReceiver<Event>,
     settings: UiSettings,
     picker: bool,
+    restart: Restart,
 ) -> Result<()> {
     let UiSettings {
         model,
@@ -113,8 +169,14 @@ pub async fn run(
         &mut events,
         &mut rx,
         &mut tick,
+        &restart,
     )
     .await;
+    let restarting = result.is_ok() && app.wants_restart();
+    if restarting {
+        // The new process resumes this very directory, even when it is empty.
+        agent.save_now();
+    }
     agent.shutdown_jobs();
     drain(&mut rx, &mut app);
     let width = terminal
@@ -123,7 +185,9 @@ pub async fn run(
         .unwrap_or(80);
     let dump = app.dump(width);
     let (input, output) = agent.totals();
-    agent.discard_if_empty();
+    if !restarting {
+        agent.discard_if_empty();
+    }
     drop(guard);
     // Back in the scrollback: the conversation and how to come back to it.
     let mut out = std::io::stdout().lock();
@@ -139,6 +203,15 @@ pub async fn run(
         );
     }
     let _ = out.flush();
+    if restarting {
+        let id = agent.session_id();
+        let mut command = restart.command(&id);
+        let err = command.exec();
+        return Err(anyhow::anyhow!(
+            "could not exec {}: {err}\nRun: rh -r {id}",
+            restart.exe.display()
+        ));
+    }
     result
 }
 
@@ -149,11 +222,12 @@ async fn event_loop(
     events: &mut EventStream,
     rx: &mut UnboundedReceiver<Event>,
     tick: &mut tokio::time::Interval,
+    restart: &Restart,
 ) -> Result<()> {
     let mut next: Option<PendingTurn> = None;
     let mut dirty = true;
     loop {
-        if app.wants_quit() {
+        if app.wants_quit() || app.wants_restart() {
             return Ok(());
         }
         if let Some(turn) = next.take() {
@@ -167,9 +241,9 @@ async fn event_loop(
             let quit = app.wants_quit();
             app.end_turn(&outcome);
             agent.report_jobs();
-            apply_requests(agent, app, terminal).await?;
+            apply_requests(agent, app, terminal, restart).await?;
             drain(rx, app);
-            if quit {
+            if quit || app.wants_restart() {
                 return Ok(());
             }
             next = pending_turn(agent, app.next_queued());
@@ -225,11 +299,11 @@ async fn event_loop(
                 dirty = app.animating();
             }
         }
-        apply_requests(agent, app, terminal).await?;
+        apply_requests(agent, app, terminal, restart).await?;
         if drain(rx, app) {
             dirty = true;
         }
-        if app.wants_quit() {
+        if app.wants_quit() || app.wants_restart() {
             return Ok(());
         }
     }
@@ -240,6 +314,7 @@ async fn apply_requests(
     agent: &mut Agent,
     app: &mut App,
     terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
+    restart: &Restart,
 ) -> Result<()> {
     while let Some(request) = app.next_request() {
         match request {
@@ -344,6 +419,13 @@ async fn apply_requests(
                 Err(e) => app.show_error(format!("The files could not be restored: {e:#}")),
             },
             Request::EditContext => edit_context(agent, app, terminal)?,
+            Request::Restart => {
+                if let Some(reason) = restart_refusal(agent.running_job_count(), &restart.exe) {
+                    app.show_error(reason);
+                } else {
+                    app.request_restart();
+                }
+            }
             Request::InsertText(text) => app.set_input(&text),
             Request::ListTurns => {
                 let turns = agent.checkpoints();
@@ -691,5 +773,85 @@ mod tests {
         }
         assert_eq!(app.input_text(), "half typed message");
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn restart_args_pass_resume_config_and_provider_and_no_model() {
+        use crate::config::ProviderKind;
+        let exe = PathBuf::from("/opt/rh/rh");
+        let config = Path::new("/etc/rhand/config.toml");
+        let id = "20261219-140933";
+        let cases: [(Option<&Path>, Option<ProviderKind>, &[&str]); 4] = [
+            (None, None, &["--resume=20261219-140933"]),
+            (
+                Some(config),
+                None,
+                &[
+                    "--resume=20261219-140933",
+                    "--config",
+                    "/etc/rhand/config.toml",
+                ],
+            ),
+            (
+                None,
+                Some(ProviderKind::Openai),
+                &["--resume=20261219-140933", "-p", "openai"],
+            ),
+            (
+                Some(config),
+                Some(ProviderKind::Anthropic),
+                &[
+                    "--resume=20261219-140933",
+                    "--config",
+                    "/etc/rhand/config.toml",
+                    "-p",
+                    "anthropic",
+                ],
+            ),
+        ];
+        for (config, provider, expected) in cases {
+            let restart = Restart {
+                exe: exe.clone(),
+                config: config.map(Path::to_path_buf),
+                provider,
+            };
+            let command = restart.command(id);
+            assert_eq!(command.get_program(), exe.as_os_str());
+            let args: Vec<String> = command
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(args, expected);
+            assert!(
+                !args
+                    .iter()
+                    .any(|arg| arg == "-m" || arg == "--model" || arg == "gpt-5"),
+                "the model flag must not be forwarded: {args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn restart_refuses_while_background_jobs_run() {
+        let exe = Path::new("/tmp/rh-does-not-matter");
+        let reason = restart_refusal(2, exe).expect("jobs must refuse a restart");
+        assert!(reason.contains("2 background jobs"), "{reason}");
+        assert!(reason.contains("Finish them first"), "{reason}");
+        let reason = restart_refusal(1, exe).expect("a job must refuse a restart");
+        assert!(reason.contains("1 background job"), "{reason}");
+        assert!(reason.contains("Finish it first"), "{reason}");
+    }
+
+    #[test]
+    fn restart_refuses_a_missing_binary() {
+        let dir = std::env::temp_dir().join(format!("rh-restart-missing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("rh");
+        let reason = restart_refusal(0, &exe).expect("a missing binary must refuse");
+        assert!(reason.contains("was not found"), "{reason}");
+        std::fs::write(&exe, b"#!/bin/sh\n").unwrap();
+        assert!(restart_refusal(0, &exe).is_none());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

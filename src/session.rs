@@ -505,6 +505,16 @@ pub fn find_in(base: &Path, query: &str) -> Result<Entry> {
     if let Some(entry) = all.iter().find(|e| e.meta.id == query) {
         return Ok(entry.clone());
     }
+    // An empty session is not listed, but its explicit full id still resumes it.
+    if !query.is_empty() && !query.contains('/') && !query.starts_with('.') {
+        let dir = base.join(query);
+        if dir.is_dir()
+            && let Ok(meta) = load_meta(&dir)
+            && meta.id == query
+        {
+            return Ok(Entry { meta, dir });
+        }
+    }
     let matches: Vec<&Entry> = all.iter().filter(|e| e.meta.id.contains(query)).collect();
     match matches.as_slice() {
         [entry] => Ok((*entry).clone()),
@@ -881,6 +891,20 @@ mod tests {
             find_in(&base, "0").is_err(),
             "an ambiguous query must complain"
         );
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn finds_an_empty_session_by_its_full_id() {
+        let base = temp();
+        let (session, meta) = Session::create_in(&base, Path::new("/work"), "m").unwrap();
+        assert!(
+            list_in(&base, None).is_empty(),
+            "an empty session is not listed"
+        );
+        let found = find_in(&base, &meta.id).unwrap();
+        assert_eq!(found.dir, session.dir);
+        assert_eq!(found.meta.id, meta.id);
         let _ = std::fs::remove_dir_all(base);
     }
 

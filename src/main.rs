@@ -127,6 +127,7 @@ fn main() {
 
 #[tokio::main]
 async fn real_main() -> Result<()> {
+    let exe = std::env::current_exe().context("locating the rh binary")?;
     let args = Args::parse()?;
     // reqwest is built with rustls-no-provider: install the ring provider before any
     // client exists. ring is chosen over aws-lc-rs on purpose (see Cargo.toml).
@@ -136,6 +137,8 @@ async fn real_main() -> Result<()> {
         .ok();
 
     let cwd = std::env::current_dir().context("current directory")?;
+    let restart = args.restart(exe, &cwd);
+    let config_path = restart.config.clone();
     let found = match &args.resume {
         Some(Some(id)) => Some(session::find(id)?),
         _ if args.continue_last => match session::latest_for(&cwd) {
@@ -151,7 +154,7 @@ async fn real_main() -> Result<()> {
         _ => cwd.clone(),
     };
     let source = config::Source {
-        path: args.config.clone(),
+        path: config_path.clone(),
         provider: args.provider,
         model: args.model.clone(),
         remembered: session::load_preferences().choices(),
@@ -254,6 +257,7 @@ async fn real_main() -> Result<()> {
                 stall,
             },
             picker,
+            restart,
         )
         .await;
     }
@@ -311,6 +315,27 @@ pub fn print_answer(answer: &str) {
         print!("{answer}");
     } else {
         println!("{answer}");
+    }
+}
+
+impl Args {
+    /// The startup data `/restart` needs; `-m` is left out on purpose.
+    fn restart(&self, exe: PathBuf, cwd: &std::path::Path) -> ui::tui::Restart {
+        ui::tui::Restart {
+            exe,
+            config: self.config.as_ref().map(|path| absolute_from(cwd, path)),
+            provider: self.provider,
+        }
+    }
+}
+
+/// A relative `--config` is pinned to the startup folder, so a restart keeps
+/// reading the same file.
+fn absolute_from(cwd: &std::path::Path, path: &std::path::Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        cwd.join(path)
     }
 }
 
@@ -381,6 +406,42 @@ mod tests {
     fn continue_and_resume_are_exclusive() {
         assert!(parse(&["-c", "-r"]).is_err());
         assert!(parse(&["-c", "-r", "x"]).is_err());
+    }
+
+    #[test]
+    fn a_relative_config_path_is_made_absolute() {
+        let cwd = std::path::Path::new("/work/project");
+        assert_eq!(
+            absolute_from(cwd, std::path::Path::new("sub/rhand.toml")),
+            PathBuf::from("/work/project/sub/rhand.toml")
+        );
+        assert_eq!(
+            absolute_from(cwd, std::path::Path::new("/etc/rhand.toml")),
+            PathBuf::from("/etc/rhand.toml")
+        );
+    }
+
+    #[test]
+    fn a_restart_drops_the_model_flag_and_keeps_an_absolute_config() {
+        let args = run(&["--config", "sub/rhand.toml", "-p", "openai", "-m", "gpt-5"]);
+        let restart = args.restart(PathBuf::from("/bin/rh"), std::path::Path::new("/work"));
+        assert_eq!(restart.config, Some(PathBuf::from("/work/sub/rhand.toml")));
+        let command = restart.command("20261219-140933");
+        let argv: Vec<String> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            argv,
+            [
+                "--resume=20261219-140933",
+                "--config",
+                "/work/sub/rhand.toml",
+                "-p",
+                "openai"
+            ]
+        );
+        assert!(!argv.iter().any(|arg| arg == "-m" || arg == "gpt-5"));
     }
 
     #[test]

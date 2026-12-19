@@ -726,6 +726,7 @@ fn session_commands_become_requests() {
         ("/fork", Request::Fork),
         ("/branch", Request::Fork),
         ("/rename a title", Request::RenameCurrent("a title".into())),
+        ("/restart", Request::Restart),
     ] {
         app.input.set_text(command);
         assert_eq!(app.submit(), Action::None);
@@ -740,6 +741,38 @@ fn session_commands_become_requests() {
     app.input.set_text("/new");
     app.submit();
     assert!(app.next_request().is_none(), "a turn is running");
+
+    app.input.set_text("/restart");
+    app.submit();
+    assert!(app.next_request().is_none(), "/restart waits for the turn");
+    assert_eq!(
+        app.input.text(),
+        "/restart",
+        "the command goes back to the input"
+    );
+    assert!(!app.wants_restart());
+}
+
+#[test]
+fn restart_refuses_extra_arguments_and_runs_when_idle() {
+    let mut app = App::new("m".into(), None, 1000, String::new());
+    app.input.set_text("/restart now");
+    assert_eq!(app.submit(), Action::None);
+    assert!(app.next_request().is_none());
+    assert!(flat(&mut app).contains("Use /restart without arguments"));
+
+    app.input.set_text("/restart");
+    assert_eq!(app.submit(), Action::None);
+    assert_eq!(app.next_request(), Some(Request::Restart));
+
+    app.begin_shell("sleep 1");
+    app.input.set_text("/restart");
+    assert_eq!(app.submit(), Action::None);
+    assert!(
+        app.next_request().is_none(),
+        "/restart waits for a shell command"
+    );
+    assert_eq!(app.input.text(), "/restart");
 }
 
 #[test]

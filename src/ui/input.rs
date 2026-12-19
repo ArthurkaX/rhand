@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-pub const COMMANDS: [(&str, &str); 18] = [
+pub const COMMANDS: [(&str, &str); 19] = [
     ("/help", "shortcuts and commands"),
     ("/clear", "start a fresh session (also /new)"),
     ("/diff", "file changes since your last message"),
@@ -19,6 +19,10 @@ pub const COMMANDS: [(&str, &str); 18] = [
     ("/resume", "pick an earlier session"),
     ("/fork", "copy this session and continue there"),
     ("/rename", "title this session"),
+    (
+        "/restart",
+        "replace rh with the rebuilt binary in this session",
+    ),
     ("/mouse", "turn mouse capture off or on"),
     ("/quit", "leave rh"),
     ("/exit", "leave rh"),

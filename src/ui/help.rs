@@ -54,6 +54,10 @@ pub const GROUPS: &[(&str, &[(&str, &str)])] = &[
                 "pick an earlier session (ctrl+a every folder; ctrl+r rename; ctrl+d delete)",
             ),
             ("/rename", "title this session"),
+            (
+                "/restart",
+                "replace rh with the rebuilt binary in this session",
+            ),
             ("/status", "model, context and session"),
             ("/quit", "leave rh (also /exit and Ctrl-D)"),
         ],

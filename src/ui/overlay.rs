@@ -33,6 +33,7 @@ pub(super) enum Request {
     CopyCode { text: String, which: String },
     Undo { commit: String, label: String },
     EditContext,
+    Restart,
     InsertText(String),
     ListTurns,
     Rewind(usize),

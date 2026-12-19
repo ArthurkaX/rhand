@@ -69,7 +69,8 @@ prints the conversation back to the terminal and a `Session saved · N in · M o
 · rh -c resumes it here` line.
 
 `/clear` (also `/new`), `/resume`, `/fork` (`/branch`), `/rename [title]`,
-`/thinking` (titles, full or off), `/mouse` (release mouse capture to the
+`/thinking` (titles, full or off), `/restart` (replace rh with the rebuilt binary in the same
+session), `/mouse` (release mouse capture to the
 terminal, or take it back) and `/quit` (`/exit`) manage the session; `/resume`
 opens a picker at the bottom where ↑/↓ moves, typing filters, Enter resumes,
 Ctrl+A switches between this folder and every folder, Ctrl+R renames and Ctrl+D

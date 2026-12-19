@@ -1950,6 +1950,17 @@ impl Agent {
         })
     }
 
+    /// How many PTY background jobs are still alive.
+    pub fn running_job_count(&self) -> usize {
+        self.jobs
+            .iter()
+            .filter(|job| match &job.kind {
+                JobKind::Pty(pty) => pty.finish_info().is_none(),
+                JobKind::Legacy(_) => false,
+            })
+            .count()
+    }
+
     /// How long headless waits for background events without any.
     pub fn background_timeout(&self) -> Duration {
         Duration::from_secs(self.cfg.watch_max)
@@ -2057,6 +2068,11 @@ impl Agent {
             ProviderKind::Anthropic => "anthropic",
             ProviderKind::Openai => "openai",
         }
+    }
+
+    /// The full id of the session the agent is in now.
+    pub fn session_id(&self) -> String {
+        self.session.id()
     }
 
     /// The models offered by `/model`.
@@ -4554,6 +4570,31 @@ pub(crate) mod tests {
                 .any(|text| text.contains("killed 2 background jobs")),
             "{notices:?}"
         );
+        drop(a);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn running_job_count_tracks_live_background_jobs() {
+        let (mut a, root) = temp_agent("bg-count");
+        a.cfg.check_interval = 60;
+        assert_eq!(a.running_job_count(), 0);
+        assert!(!a.has_running_jobs());
+        let (content, err) = bash_call(
+            &mut a,
+            1,
+            serde_json::json!({
+                "command": "sleep 30",
+                "description": "counted job",
+                "background": true
+            }),
+        )
+        .await;
+        assert!(!err, "{content}");
+        assert_eq!(a.running_job_count(), 1);
+        assert!(a.has_running_jobs());
+        assert_eq!(a.shutdown_jobs(), 1);
+        assert_eq!(a.running_job_count(), 0);
         drop(a);
         let _ = std::fs::remove_dir_all(root);
     }

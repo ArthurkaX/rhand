@@ -534,6 +534,16 @@ impl App {
         self.autocompact = threshold;
     }
 
+    /// Context size at which autocompact runs: the footer's 100%.
+    fn context_limit(&self) -> Option<u64> {
+        let settings = compaction::Settings {
+            enabled: self.autocompact.is_some(),
+            threshold_tokens: self.autocompact,
+            ..compaction::Settings::default()
+        };
+        compaction::threshold((self.window > 0).then_some(self.window), &settings)
+    }
+
     pub(super) fn set_check_interval(&mut self, seconds: u64) {
         self.check_interval = seconds;
     }
@@ -1747,18 +1757,20 @@ impl App {
     }
 
     fn show_status(&mut self) {
-        let pct = if self.window > 0 {
-            format!(
-                " ({:.0}%)",
-                self.context as f64 / self.window as f64 * 100.0
-            )
-        } else {
-            String::new()
-        };
-        let context = if self.window > 0 {
-            format!("{} tokens of {}{pct}", self.context, self.window)
-        } else {
-            format!("{} tokens", self.context)
+        let context = match self.context_limit() {
+            Some(limit) if limit > 0 => {
+                let pct = self.context as f64 / limit as f64 * 100.0;
+                let window = if self.window > 0 {
+                    format!("window {}", self.window)
+                } else {
+                    "window unknown".to_string()
+                };
+                format!(
+                    "{} tokens · {pct:.0}% of limit {limit} · {window}",
+                    self.context
+                )
+            }
+            _ => format!("{} tokens", self.context),
         };
         let snaps = Snapshots::new(&self.current_session, &self.cwd);
         let snapshots = match snaps.disabled() {
@@ -2278,17 +2290,14 @@ impl App {
                 "? for shortcuts".to_string()
             }
         });
-        let percent = if self.window > 0 {
-            (self.context as f64 / self.window as f64 * 100.0).round() as u64
-        } else {
-            0
-        };
+        let limit = self.context_limit().filter(|limit| *limit > 0);
+        let percent = limit
+            .map(|limit| (self.context as f64 / limit as f64 * 100.0).round() as u64)
+            .unwrap_or(0);
         let cells = bar_width(width);
-        let level = if self.window > 0 {
-            (self.context as f64 / self.window as f64).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
+        let level = limit
+            .map(|limit| (self.context as f64 / limit as f64).clamp(0.0, 1.0))
+            .unwrap_or(0.0);
         let mut bar = Vec::new();
         if cells > 0 && self.context > 0 {
             let filled = (level * cells as f64).round() as usize;

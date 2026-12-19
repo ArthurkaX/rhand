@@ -233,6 +233,76 @@ fn selection_covers_partial_first_and_last_lines() {
     assert!(!selected_cell(2, 0, 1, ((2, 0), (2, 0))));
 }
 
+fn footer_text(app: &App, width: usize) -> String {
+    app.footer(width)
+        .spans
+        .iter()
+        .map(|s| s.content.to_string())
+        .collect()
+}
+
+#[test]
+fn context_bar_counts_from_the_autocompact_threshold() {
+    let mut app = App::new("m".into(), None, 1_000_000, String::new());
+    app.set_autocompact(Some(300_000));
+    app.context = 150_000;
+    let text = footer_text(&app, 100);
+    assert!(text.contains("context "), "{text}");
+    assert!(text.contains(" 50%"), "{text}");
+
+    // off: the limit is the window minus the reserve.
+    app.set_autocompact(None);
+    app.context = (1_000_000 - compaction::RESERVE_TOKENS) / 2;
+    let text = footer_text(&app, 100);
+    assert!(text.contains(" 50%"), "{text}");
+
+    // A threshold above the window is capped at the window minus the reserve.
+    let mut app = App::new("m".into(), None, 100_000, String::new());
+    app.set_autocompact(Some(300_000));
+    let limit = 100_000 - compaction::RESERVE_TOKENS;
+    assert_eq!(app.context_limit(), Some(limit));
+    app.context = limit;
+    let text = footer_text(&app, 100);
+    assert!(text.contains("100%"), "{text}");
+}
+
+#[test]
+fn changing_the_threshold_changes_the_percentage_immediately() {
+    let mut app = App::new("m".into(), None, 1_000_000, String::new());
+    app.context = 150_000;
+    app.set_autocompact(Some(300_000));
+    assert!(footer_text(&app, 100).contains(" 50%"));
+    app.set_autocompact(Some(600_000));
+    assert!(footer_text(&app, 100).contains(" 25%"));
+    app.set_autocompact(None);
+    let text = footer_text(&app, 100);
+    let expected =
+        (150_000_f64 / (1_000_000 - compaction::RESERVE_TOKENS) as f64 * 100.0).round() as u64;
+    assert!(text.contains(&format!("{expected}%")), "{text}");
+}
+
+#[test]
+fn context_above_the_limit_keeps_the_line_bounded() {
+    let mut app = App::new("m".into(), None, 1_000_000, String::new());
+    app.set_autocompact(Some(300_000));
+    app.context = 600_000;
+    let text = footer_text(&app, 100);
+    assert!(text.contains("200%"), "{text}");
+    assert_eq!(text.matches('━').count(), bar_width(100), "{text}");
+}
+
+#[test]
+fn context_bar_has_no_limit_when_the_window_is_unknown_and_autocompact_is_off() {
+    let mut app = App::new("m".into(), None, 0, String::new());
+    app.set_autocompact(None);
+    app.context = 500;
+    assert_eq!(app.context_limit(), None);
+    let text = footer_text(&app, 100);
+    assert!(text.contains("context "), "{text}");
+    assert!(text.contains(" 0%"), "{text}");
+    assert_eq!(text.matches('━').count(), bar_width(100), "{text}");
+}
+
 #[test]
 fn footer_keeps_the_model_and_the_turn() {
     let mut app = App::new(
@@ -931,9 +1001,15 @@ fn copy_collects_replies_and_validates_its_argument() {
 
 #[test]
 fn status_shows_the_model_context_and_session() {
-    let mut app = App::new("m".into(), Some("high".into()), 1000, "api.test".into());
+    let mut app = App::new(
+        "m".into(),
+        Some("high".into()),
+        1_000_000,
+        "api.test".into(),
+    );
     app.set_provider("openai");
-    app.context = 250;
+    app.set_autocompact(Some(300_000));
+    app.context = 150_000;
     app.turn = 3;
     app.current_session = PathBuf::from("/tmp/rhand-status-session");
     app.cwd = PathBuf::from("/tmp");
@@ -944,7 +1020,10 @@ fn status_shows_the_model_context_and_session() {
         text.contains("Model") && text.contains("m · high · openai"),
         "{text}"
     );
-    assert!(text.contains("250 tokens of 1000 (25%)"), "{text}");
+    assert!(
+        text.contains("150000 tokens · 50% of limit 300000 · window 1000000"),
+        "{text}"
+    );
     assert!(text.contains("/tmp/rhand-status-session"), "{text}");
     assert!(text.contains("Turns") && text.contains("3"), "{text}");
     assert!(text.contains("Snapshots"), "{text}");

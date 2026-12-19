@@ -197,7 +197,10 @@ fn read_tool_bytes(argv: &[&str], path: Option<&OsStr>) -> Option<Vec<u8>> {
 
 /// The OSC 52 sequence that asks the terminal itself to copy `text`.
 pub fn osc52(text: &str) -> String {
-    format!("\x1b]52;c;{}\x07", crate::base64::encode(text.as_bytes()))
+    format!(
+        "\x1b]52;c;{}\x07",
+        crate::util::base64::encode(text.as_bytes())
+    )
 }
 
 fn copy_with(text: &str, skip_tools: bool, path: Option<&OsStr>) -> Option<String> {
@@ -298,7 +301,7 @@ mod tests {
 
     #[test]
     fn osc52_wraps_rfc4648_base64() {
-        use crate::base64::encode as base64;
+        use crate::util::base64::encode as base64;
         assert_eq!(base64(b""), "");
         assert_eq!(base64(b"f"), "Zg==");
         assert_eq!(base64(b"fo"), "Zm8=");

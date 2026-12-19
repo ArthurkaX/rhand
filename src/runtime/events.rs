@@ -7,7 +7,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 use crate::llm::provider::Usage;
 use crate::meter;
-use crate::watch::WatchKind;
+use crate::runtime::watch::WatchKind;
 
 /// What the footer shows after a reply.
 #[derive(Clone, Copy, Debug)]

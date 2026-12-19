@@ -1,22 +1,18 @@
 //! `rh` — headless coding agent.
 
 mod agent;
-mod base64;
-mod bash;
-mod clipboard;
 mod compaction;
 mod config;
-mod events;
 mod history;
 mod llm;
 mod meter;
 mod prefetch;
+mod runtime;
 mod session;
 mod snapshots;
 mod telemetry;
-mod text;
 mod ui;
-mod watch;
+mod util;
 
 use anyhow::{Context, Result, bail};
 use lexopt::prelude::*;
@@ -184,17 +180,7 @@ async fn real_main() -> Result<()> {
         );
     }
 
-    let info = (
-        cfg.model.clone(),
-        cfg.effort.clone(),
-        cfg.autocompact,
-        cfg.context_window,
-        cfg.theme.clone(),
-        cfg.check_interval,
-        cfg.watch,
-        cfg.react,
-        cfg.stall,
-    );
+    let theme = cfg.theme.clone();
     let host = reqwest::Url::parse(&cfg.base_url)
         .ok()
         .and_then(|url| url.host_str().map(str::to_string))
@@ -237,31 +223,26 @@ async fn real_main() -> Result<()> {
     // Mark which session this process holds, so `rh-viz` can show it as active.
     session::write_pid(&session.dir)?;
 
-    let (sink, events): (Box<dyn events::Sink>, _) = if interactive {
-        let (sink, rx) = events::channel();
+    let (sink, events): (Box<dyn runtime::events::Sink>, _) = if interactive {
+        let (sink, rx) = runtime::events::channel();
         (sink, Some(rx))
     } else {
-        (Box::new(events::Headless::default()), None)
+        (Box::new(runtime::events::Headless::default()), None)
     };
-    let mut agent = session_agent(existing, (session, meta, history, cwd), cfg, client, sink)?;
-    agent.set_config_source(source);
+    let mut agent = session_agent(
+        existing,
+        (session, meta, history, cwd),
+        cfg,
+        source,
+        client,
+        sink,
+    )?;
     if interactive {
-        let (model, effort, autocompact, window, theme, check_interval, watch, react, stall) = info;
         ui::theme::install(ui::theme::detect(theme.as_deref()));
         return ui::tui::run(
             agent,
             events.expect("the channel of the interactive run"),
-            ui::tui::UiSettings {
-                model,
-                effort,
-                autocompact,
-                window,
-                host,
-                check_interval,
-                watch,
-                react,
-                stall,
-            },
+            ui::tui::UiSettings { host },
             picker,
             restart,
         )
@@ -370,14 +351,15 @@ fn session_agent(
     existing: bool,
     loaded: (session::Session, session::Meta, Vec<history::Msg>, PathBuf),
     cfg: config::Config,
+    source: config::Source,
     client: reqwest::Client,
-    sink: Box<dyn events::Sink>,
+    sink: Box<dyn runtime::events::Sink>,
 ) -> Result<agent::Agent> {
     let (session, meta, history, cwd) = loaded;
     if existing {
-        agent::Agent::resume(cfg, client, session, cwd, meta, history, sink)
+        agent::Agent::resume(cfg, Some(source), client, session, cwd, meta, history, sink)
     } else {
-        agent::Agent::new(cfg, client, session, cwd, sink)
+        agent::Agent::new(cfg, Some(source), client, session, cwd, sink)
     }
 }
 
@@ -531,8 +513,9 @@ mod tests {
             true,
             (session, meta, history, work),
             config::test_config(),
+            config::Source::default(),
             reqwest::Client::new(),
-            Box::new(events::Null),
+            Box::new(runtime::events::Null),
         )
         .unwrap();
         let snapshot = agent.snapshot();

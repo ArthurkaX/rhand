@@ -4,7 +4,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use crate::events::ToolResult;
+use crate::runtime::events::ToolResult;
 
 /// A span of time the way freehand writes it: `5s`, `1m 02s`, `1h 02m`.
 ///
@@ -156,7 +156,7 @@ pub(super) fn tool_result(content: &str, n: u32, is_error: bool) -> ToolResult {
     let mut full = None;
     let mut kept = Vec::new();
     for line in lines {
-        if let Some((_, path)) = crate::text::parse_truncation_marker(line) {
+        if let Some((_, path)) = crate::util::text::parse_truncation_marker(line) {
             if let Some(path) = path {
                 full = Some(PathBuf::from(path));
             }
@@ -341,7 +341,7 @@ fn old_tool_result(lines: &[&str], n: u32, is_error: bool) -> ToolResult {
 }
 
 pub(super) fn send_to_clipboard(text: &str) {
-    if let Some(sequence) = crate::clipboard::copy(text) {
+    if let Some(sequence) = crate::util::clipboard::copy(text) {
         let mut out = std::io::stdout().lock();
         let _ = out.write_all(sequence.as_bytes());
         let _ = out.flush();

@@ -15,7 +15,7 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::text::strip_ansi;
+use crate::util::text::strip_ansi;
 
 nix::ioctl_write_ptr_bad!(set_controlling_tty, nix::libc::TIOCSCTTY, nix::libc::c_int);
 
@@ -246,6 +246,27 @@ impl PtyState {
         }
     }
 
+    /// Starts keeping the whole output in `path`: bytes already produced are
+    /// written first, later bytes are appended by [`Self::push_output`].
+    fn enable_log(&mut self, mut file: std::fs::File, path: &Path) -> Result<()> {
+        file.write_all(&self.output)
+            .with_context(|| format!("writing {}", path.display()))?;
+        let _ = file.flush();
+        self.log_file = Some(file);
+        self.trim();
+        Ok(())
+    }
+
+    /// Adds a chunk of raw output to the memory window and the job log.
+    fn push_output(&mut self, bytes: &[u8]) {
+        self.output.extend_from_slice(bytes);
+        if let Some(file) = &mut self.log_file {
+            let _ = file.write_all(bytes);
+            let _ = file.flush();
+        }
+        self.trim();
+    }
+
     /// Shortens the in-memory window once it exceeds `keep_max`, provided the
     /// whole output is being kept in the job log.
     fn trim(&mut self) {
@@ -361,17 +382,11 @@ impl PtyRun {
     /// written first and later bytes are appended under the same lock.
     pub fn enable_log(&self, path: &Path) -> Result<()> {
         if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).ok();
+            let _ = std::fs::create_dir_all(dir);
         }
-        let mut file =
+        let file =
             std::fs::File::create(path).with_context(|| format!("creating {}", path.display()))?;
-        let mut state = self.lock();
-        file.write_all(&state.output)
-            .with_context(|| format!("writing {}", path.display()))?;
-        file.flush().ok();
-        state.log_file = Some(file);
-        state.trim();
-        Ok(())
+        self.lock().enable_log(file, path)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, PtyState> {
@@ -579,12 +594,7 @@ fn reader_loop(
                 }
                 Ok(n) => {
                     let mut state = lock();
-                    state.output.extend_from_slice(&buf[..n]);
-                    if let Some(file) = &mut state.log_file {
-                        let _ = file.write_all(&buf[..n]);
-                        let _ = file.flush();
-                    }
-                    state.trim();
+                    state.push_output(&buf[..n]);
                     drop(state);
                     inner.cv.notify_all();
                 }

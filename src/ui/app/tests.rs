@@ -51,7 +51,7 @@ fn pasting_an_image_from_wl_paste_inserts_a_marker_and_keeps_bytes() {
          esac",
     );
     let mut app = App::new("m".into(), None, 1000, String::new());
-    let content = crate::clipboard::paste_with(false, Some(bin.dir.as_os_str()));
+    let content = crate::util::clipboard::paste_with(false, Some(bin.dir.as_os_str()));
     app.paste_content(content);
     assert_eq!(app.input.text(), "[Image #1] ");
     let image = app.images.get(&1).expect("the image bytes are kept");
@@ -64,7 +64,7 @@ fn pasting_an_image_from_wl_paste_inserts_a_marker_and_keeps_bytes() {
                 message.blocks[0],
                 MsgBlock::Image {
                     media_type: "image/png".into(),
-                    data: crate::base64::encode(b"\x89PNG\r\n\x1a\n"),
+                    data: crate::util::base64::encode(b"\x89PNG\r\n\x1a\n"),
                 }
             );
         }
@@ -75,12 +75,12 @@ fn pasting_an_image_from_wl_paste_inserts_a_marker_and_keeps_bytes() {
 #[test]
 fn image_markers_become_blocks_with_text_between() {
     let mut app = App::new("m".into(), None, 1000, String::new());
-    app.paste_content(Some(crate::clipboard::Content::Image {
+    app.paste_content(Some(crate::util::clipboard::Content::Image {
         media_type: "image/png".into(),
         data: b"one".to_vec(),
     }));
     app.input.insert_str("between ");
-    app.paste_content(Some(crate::clipboard::Content::Image {
+    app.paste_content(Some(crate::util::clipboard::Content::Image {
         media_type: "image/jpeg".into(),
         data: b"two".to_vec(),
     }));
@@ -91,12 +91,12 @@ fn image_markers_become_blocks_with_text_between() {
         vec![
             MsgBlock::Image {
                 media_type: "image/png".into(),
-                data: crate::base64::encode(b"one"),
+                data: crate::util::base64::encode(b"one"),
             },
             MsgBlock::Text(" between ".into()),
             MsgBlock::Image {
                 media_type: "image/jpeg".into(),
-                data: crate::base64::encode(b"two"),
+                data: crate::util::base64::encode(b"two"),
             },
             MsgBlock::Text(" ".into()),
         ]
@@ -121,7 +121,7 @@ fn replaying_a_session_shows_image_markers_and_continues_numbering() {
     let text = flat(&mut app);
     assert!(text.contains("look [Image #1] now"), "{text}");
     assert_eq!(app.next_image, 1);
-    app.paste_content(Some(crate::clipboard::Content::Image {
+    app.paste_content(Some(crate::util::clipboard::Content::Image {
         media_type: "image/png".into(),
         data: b"x".to_vec(),
     }));
@@ -264,6 +264,34 @@ fn context_bar_counts_from_the_autocompact_threshold() {
     app.context = limit;
     let text = footer_text(&app, 100);
     assert!(text.contains("100%"), "{text}");
+}
+
+#[test]
+fn updating_autocompact_does_not_reset_the_live_window() {
+    let mut app = App::new("m".into(), None, 1_000_000, String::new());
+    // The meter reported a window that differs from the agent's configured one.
+    app.on_event(Event::Meter(crate::runtime::events::Meter {
+        context: 0,
+        prompt: 0,
+        window: 777_000,
+        total: crate::llm::provider::Usage::default(),
+        cost: None,
+        elapsed: Duration::ZERO,
+        turn: 1,
+    }));
+    app.sync_autocompact(&RuntimeSettings {
+        model: "m".into(),
+        effort: None,
+        autocompact: Some(300_000),
+        window: 128_000,
+        check_interval: 60,
+        watch: true,
+        react: 10,
+        stall: 300,
+    });
+    assert_eq!(app.autocompact, Some(300_000));
+    assert_eq!(app.window, 777_000);
+    assert_eq!(app.context_limit(), Some(300_000));
 }
 
 #[test]
@@ -1244,4 +1272,89 @@ fn a_harness_turn_shows_notes_and_the_user_message_together() {
     assert!(text.contains("⚙ [harness] job 1 output:"), "{text}");
     assert!(text.contains("› look at it"), "{text}");
     assert!(!text.contains("› [harness]"), "{text}");
+}
+
+#[test]
+fn resuming_in_another_project_applies_all_agent_settings_and_resets_the_window() {
+    use crate::agent::Agent;
+    use crate::runtime::events::Null;
+
+    let bin = TempBin::new("resume-settings");
+    let root = &bin.dir;
+    let global = root.join("config.toml");
+    std::fs::write(
+        &global,
+        "provider = \"anthropic\"\nmodel = \"global-model\"\napi_key = \"k\"\n",
+    )
+    .unwrap();
+    let start = root.join("start");
+    std::fs::create_dir_all(&start).unwrap();
+    let project = root.join("project");
+    std::fs::create_dir_all(project.join(".rhand")).unwrap();
+    std::fs::write(
+        project.join(".rhand/config.toml"),
+        "model = \"project-model\"\neffort = \"low\"\nautocompact = 300000\n\
+         context_window = 250000\ncheck_interval = 7\nwatch = false\nreact = 4\nstall = 90\n",
+    )
+    .unwrap();
+    #[allow(deprecated)]
+    rustls::crypto::ring::default_provider()
+        .install_default()
+        .ok();
+    let (start_session, _) =
+        crate::session::Session::create_in(&root.join("state"), &start, "global-model").unwrap();
+    let (target_session, mut meta) =
+        crate::session::Session::create_in(&root.join("state"), &project, "test-model").unwrap();
+    // Let the folder's layer choose the model instead of the session's own choice.
+    meta.model.clear();
+    crate::session::save_meta(&target_session.dir, &meta).unwrap();
+    let session_dir = target_session.dir.clone();
+    let cfg = crate::config::load(Some(global.clone()), None, None).unwrap();
+    let source = crate::config::Source {
+        path: Some(global),
+        provider: None,
+        model: None,
+        remembered: Default::default(),
+    };
+    let mut agent = Agent::new(
+        cfg,
+        Some(source),
+        reqwest::Client::new(),
+        start_session,
+        start,
+        Box::new(Null),
+    )
+    .unwrap();
+    let mut app = App::new(
+        "old-model".into(),
+        Some("high".into()),
+        1_000_000,
+        String::new(),
+    );
+    app.set_autocompact(Some(100));
+    app.set_check_interval(60);
+    app.set_watch(true, 10, 300);
+
+    agent.open_session(&session_dir).unwrap();
+    crate::ui::tui::apply_agent_settings(&mut app, &agent);
+
+    assert_eq!(app.model, "project-model");
+    assert_eq!(app.effort.as_deref(), Some("low"));
+    assert_eq!(app.autocompact, Some(300_000));
+    assert_eq!(app.window, 250_000);
+    assert_eq!(app.check_interval, 7);
+    assert!(!app.watch);
+    assert_eq!(app.react, 4);
+    assert_eq!(app.stall, 90);
+    let expected = crate::agent::RuntimeSettings {
+        model: "project-model".into(),
+        effort: Some("low".into()),
+        autocompact: Some(300_000),
+        window: 250_000,
+        check_interval: 7,
+        watch: false,
+        react: 4,
+        stall: 90,
+    };
+    assert_eq!(agent.settings(), expected);
 }

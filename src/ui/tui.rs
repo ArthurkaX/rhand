@@ -21,7 +21,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::MissedTickBehavior;
 
 use crate::agent::{Agent, HarnessTurn, TranscriptLoad, UserMessage};
-use crate::events::Event;
+use crate::runtime::events::Event;
 use crate::session;
 use crate::ui::app::{Action, App, TurnOutcome};
 use crate::ui::format::undo_note;
@@ -29,15 +29,13 @@ use crate::ui::overlay::Request;
 use crate::ui::repl::State;
 
 pub struct UiSettings {
-    pub model: String,
-    pub effort: Option<String>,
-    pub autocompact: Option<u64>,
-    pub window: u64,
     pub host: String,
-    pub check_interval: u64,
-    pub watch: bool,
-    pub react: u64,
-    pub stall: u64,
+}
+
+/// The one place the interface takes its settings from the agent, both at
+/// startup and after `/resume` switches to another project.
+pub(super) fn apply_agent_settings(app: &mut App, agent: &Agent) {
+    app.apply_settings(&agent.settings());
 }
 
 /// What `/restart` execs: the binary path taken once at startup and the
@@ -123,21 +121,9 @@ pub async fn run(
     picker: bool,
     restart: Restart,
 ) -> Result<()> {
-    let UiSettings {
-        model,
-        effort,
-        autocompact,
-        window,
-        host,
-        check_interval,
-        watch,
-        react,
-        stall,
-    } = settings;
-    let mut app = App::new(model, effort, window, host);
-    app.set_autocompact(autocompact);
-    app.set_check_interval(check_interval);
-    app.set_watch(watch, react, stall);
+    let UiSettings { host } = settings;
+    let mut app = App::new(String::new(), None, 0, host);
+    apply_agent_settings(&mut app, &agent);
     app.set_provider(agent.provider_name());
     app.announce_idle();
     // The banner and the resume notice were queued before the app existed.
@@ -361,10 +347,7 @@ async fn apply_requests(
                     let snapshot = agent.snapshot();
                     app.set_cwd(&snapshot.cwd);
                     app.set_provider(agent.provider_name());
-                    let (model, effort, autocompact) = agent.choices();
-                    app.set_model(&model);
-                    app.set_effort(effort.as_deref());
-                    app.set_autocompact(autocompact);
+                    apply_agent_settings(app, agent);
                     app.load(&snapshot.dir, &snapshot.meta, &snapshot.history);
                     app.banner();
                 }
@@ -403,7 +386,7 @@ async fn apply_requests(
             },
             Request::SetAutocompact(threshold) => {
                 agent.set_autocompact(threshold);
-                app.set_autocompact(threshold);
+                app.sync_autocompact(&agent.settings());
                 if let Err(e) = session::remember_autocompact(threshold) {
                     app.show_error(format!("Saving the autocompact choice: {e:#}"));
                 }
@@ -627,7 +610,7 @@ async fn run_shell(
     let flag = Arc::clone(&cancel);
     let handle = tokio::task::spawn_blocking(move || {
         let cancelled = || flag.load(Ordering::SeqCst);
-        crate::bash::run_in_pty(
+        crate::runtime::bash::run_in_pty(
             &command,
             &cwd,
             Duration::from_secs(600),
@@ -733,7 +716,7 @@ fn restore() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::events::Null;
+    use crate::runtime::events::Null;
     use std::sync::atomic::{AtomicU32, Ordering};
 
     fn test_agent(name: &str) -> (Agent, std::path::PathBuf) {
@@ -748,6 +731,7 @@ mod tests {
             crate::session::Session::create_in(&root.join("state"), &work, "test-model").unwrap();
         let agent = Agent::new(
             crate::config::test_config(),
+            None,
             reqwest::Client::new(),
             session,
             work,

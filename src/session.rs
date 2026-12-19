@@ -9,10 +9,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::base64;
 use crate::config::{Autocompact, Choices};
 use crate::history::Msg;
 use crate::llm::provider::Usage;
+use crate::util::base64;
 
 pub const META_FILE: &str = "session.json";
 pub const TRANSCRIPT_FILE: &str = "transcript.json";

@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use ratatui::style::Style;
 
-use crate::events::ToolResult;
+use crate::runtime::events::ToolResult;
 use crate::ui::format::duration;
 use crate::ui::help;
 use crate::ui::line::{self, LogLine, Span};

@@ -296,6 +296,121 @@ impl File {
         }
         dropped
     }
+
+    /// Turns the merged configuration layers into the final [Config].
+    fn into_config(
+        self,
+        path: &std::path::Path,
+        provider: Option<ProviderKind>,
+        model: Option<String>,
+    ) -> Result<Config> {
+        let provider = provider
+            .or(self.provider)
+            .unwrap_or(ProviderKind::Anthropic);
+        let (def_url, def_env, def_model) = match provider {
+            ProviderKind::Anthropic => (
+                "https://api.anthropic.com",
+                "ANTHROPIC_API_KEY",
+                "claude-opus-5-5",
+            ),
+            ProviderKind::Openai => ("https://api.openai.com/v1", "OPENAI_API_KEY", ""),
+        };
+        let model = model
+            .or(self.model)
+            .unwrap_or_else(|| def_model.to_string());
+        if model.is_empty() {
+            bail!(
+                "no model set: add `model = \"...\"` to {} or pass -m",
+                path.display()
+            );
+        }
+        let env_name = self
+            .api_key_env
+            .clone()
+            .unwrap_or_else(|| def_env.to_string());
+        let (api_key, auth_bearer) = match self.api_key {
+            Some(k) => (k, false),
+            None => match self.api_key_file {
+                Some(path) => (read_key_file(&path)?, false),
+                None => match std::env::var(&env_name) {
+                    Ok(k) => (k, env_name == "ANTHROPIC_AUTH_TOKEN"),
+                    Err(_) => match provider {
+                        ProviderKind::Anthropic => match std::env::var("ANTHROPIC_AUTH_TOKEN") {
+                            Ok(k) => (k, true),
+                            Err(_) => (String::new(), false),
+                        },
+                        ProviderKind::Openai => (String::new(), false),
+                    },
+                },
+            },
+        };
+        let theme = self.theme.clone();
+        if let Some(mode) = &theme
+            && !matches!(mode.as_str(), "auto" | "dark" | "light")
+        {
+            bail!("theme must be auto, dark or light, not {mode:?}");
+        }
+        let price = self.price.or_else(|| known_price(&model));
+        let headers = parse_headers(self.headers)?;
+        let context_window = self.context_window.unwrap_or(match provider {
+            ProviderKind::Anthropic if model != "claude-haiku-4-5" => 1_000_000,
+            _ => 128_000,
+        });
+        if self.compact_at.is_some() {
+            eprintln!("[rh] warning: compact_at is ignored; use autocompact = 300000 or \"off\"");
+        }
+        let autocompact = self.autocompact.and_then(Autocompact::threshold);
+        let compact_on_task_at = self.compact_on_task_at.unwrap_or(0.75);
+        if !compact_on_task_at.is_finite() || compact_on_task_at <= 0.0 || compact_on_task_at > 1.0
+        {
+            bail!(
+                "compact_on_task_at must be greater than 0 and at most 1, not {compact_on_task_at}"
+            );
+        }
+        if provider == ProviderKind::Anthropic {
+            for (key, value) in [
+                ("effort", self.effort.as_deref()),
+                ("compact_effort", self.compact_effort.as_deref()),
+            ] {
+                if value.is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "none" | "off"))
+                {
+                    bail!(
+                        "{key} = {value:?} is not supported by anthropic; use low, medium, high, xhigh or max"
+                    );
+                }
+            }
+        }
+
+        Ok(Config {
+            provider,
+            model,
+            base_url: self
+                .base_url
+                .unwrap_or_else(|| def_url.to_string())
+                .trim_end_matches('/')
+                .to_string(),
+            api_key,
+            auth_bearer,
+            max_tokens: self.max_tokens.unwrap_or(32_000),
+            // As in freehand: reasoning effort `high` unless the config says otherwise.
+            effort: self.effort.or(Some("high".into())),
+            compact_effort: self.compact_effort,
+            compact_on_task_at,
+            theme,
+            context_window,
+            autocompact,
+            max_turns: self.max_turns.unwrap_or(300),
+            output_limit: self.output_limit.unwrap_or(40_000),
+            check_interval: self.check_interval.filter(|&s| s > 0).unwrap_or(60),
+            watch: self.watch.unwrap_or(true),
+            react: self.react.filter(|&s| s > 0).unwrap_or(10),
+            stall: self.stall.filter(|&s| s > 0).unwrap_or(300),
+            watch_max: self.watch_max.filter(|&s| s > 0).unwrap_or(1800),
+            prefetch: self.prefetch.unwrap_or(true),
+            price,
+            headers,
+        })
+    }
 }
 
 fn read_file(path: &std::path::Path, missing_ok: bool) -> Result<File> {
@@ -392,109 +507,7 @@ fn load_layers(
         file = file.overlay(local);
     }
     let file = file.overlay(session.layer());
-
-    let provider = provider
-        .or(file.provider)
-        .unwrap_or(ProviderKind::Anthropic);
-    let (def_url, def_env, def_model) = match provider {
-        ProviderKind::Anthropic => (
-            "https://api.anthropic.com",
-            "ANTHROPIC_API_KEY",
-            "claude-opus-5-5",
-        ),
-        ProviderKind::Openai => ("https://api.openai.com/v1", "OPENAI_API_KEY", ""),
-    };
-    let model = model
-        .or(file.model)
-        .unwrap_or_else(|| def_model.to_string());
-    if model.is_empty() {
-        bail!(
-            "no model set: add `model = \"...\"` to {} or pass -m",
-            path.display()
-        );
-    }
-    let env_name = file
-        .api_key_env
-        .clone()
-        .unwrap_or_else(|| def_env.to_string());
-    let (api_key, auth_bearer) = match file.api_key {
-        Some(k) => (k, false),
-        None => match file.api_key_file {
-            Some(path) => (read_key_file(&path)?, false),
-            None => match std::env::var(&env_name) {
-                Ok(k) => (k, env_name == "ANTHROPIC_AUTH_TOKEN"),
-                Err(_) => match provider {
-                    ProviderKind::Anthropic => match std::env::var("ANTHROPIC_AUTH_TOKEN") {
-                        Ok(k) => (k, true),
-                        Err(_) => (String::new(), false),
-                    },
-                    ProviderKind::Openai => (String::new(), false),
-                },
-            },
-        },
-    };
-    let theme = file.theme.clone();
-    if let Some(mode) = &theme
-        && !matches!(mode.as_str(), "auto" | "dark" | "light")
-    {
-        bail!("theme must be auto, dark or light, not {mode:?}");
-    }
-    let price = file.price.or_else(|| known_price(&model));
-    let headers = parse_headers(file.headers)?;
-    let context_window = file.context_window.unwrap_or(match provider {
-        ProviderKind::Anthropic if model != "claude-haiku-4-5" => 1_000_000,
-        _ => 128_000,
-    });
-    if file.compact_at.is_some() {
-        eprintln!("[rh] warning: compact_at is ignored; use autocompact = 300000 or \"off\"");
-    }
-    let autocompact = file.autocompact.and_then(Autocompact::threshold);
-    let compact_on_task_at = file.compact_on_task_at.unwrap_or(0.75);
-    if !compact_on_task_at.is_finite() || compact_on_task_at <= 0.0 || compact_on_task_at > 1.0 {
-        bail!("compact_on_task_at must be greater than 0 and at most 1, not {compact_on_task_at}");
-    }
-    if provider == ProviderKind::Anthropic {
-        for (key, value) in [
-            ("effort", file.effort.as_deref()),
-            ("compact_effort", file.compact_effort.as_deref()),
-        ] {
-            if value.is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "none" | "off")) {
-                bail!(
-                    "{key} = {value:?} is not supported by anthropic; use low, medium, high, xhigh or max"
-                );
-            }
-        }
-    }
-
-    Ok(Config {
-        provider,
-        model,
-        base_url: file
-            .base_url
-            .unwrap_or_else(|| def_url.to_string())
-            .trim_end_matches('/')
-            .to_string(),
-        api_key,
-        auth_bearer,
-        max_tokens: file.max_tokens.unwrap_or(32_000),
-        // As in freehand: reasoning effort `high` unless the config says otherwise.
-        effort: file.effort.or(Some("high".into())),
-        compact_effort: file.compact_effort,
-        compact_on_task_at,
-        theme,
-        context_window,
-        autocompact,
-        max_turns: file.max_turns.unwrap_or(300),
-        output_limit: file.output_limit.unwrap_or(40_000),
-        check_interval: file.check_interval.filter(|&s| s > 0).unwrap_or(60),
-        watch: file.watch.unwrap_or(true),
-        react: file.react.filter(|&s| s > 0).unwrap_or(10),
-        stall: file.stall.filter(|&s| s > 0).unwrap_or(300),
-        watch_max: file.watch_max.filter(|&s| s > 0).unwrap_or(1800),
-        prefetch: file.prefetch.unwrap_or(true),
-        price,
-        headers,
-    })
+    file.into_config(&path, provider, model)
 }
 
 /// Parses the `[headers]` table into validated HTTP headers.

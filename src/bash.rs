@@ -135,6 +135,9 @@ pub fn run_in_pty(
         };
 
         if eof {
+            if status.is_some() {
+                break;
+            }
             std::thread::sleep(Duration::from_millis(wait.min(20).into()));
             continue;
         }
@@ -550,6 +553,9 @@ fn reader_loop(
         };
 
         if eof {
+            if status.is_some() {
+                break;
+            }
             std::thread::sleep(Duration::from_millis(wait.min(20).into()));
             continue;
         }
@@ -997,5 +1003,113 @@ mod tests {
         assert!(out.output.chars().count() > 40000);
         assert!(out.output.starts_with("1\n2\n"));
         assert!(out.output.trim_end().ends_with("20000"));
+        assert_eq!(out.exit_code, Some(0));
+    }
+
+    #[test]
+    fn pty_large_output_before_exit_is_complete() {
+        let pty = PtyRun::start("seq 1 20000; exit 7", dir()).unwrap();
+        let out = pty.wait(
+            0,
+            Instant::now() + Duration::from_secs(10),
+            &never,
+            true,
+            &quiet,
+        );
+        assert!(!out.running);
+        assert_eq!(out.exit_code, Some(7));
+        assert!(out.output.starts_with("1\n2\n"));
+        assert!(out.output.trim_end().ends_with("20000"));
+    }
+
+    fn kill_pid_file(path: &Path) {
+        if let Ok(text) = std::fs::read_to_string(path)
+            && let Ok(pid) = text.trim().parse::<i32>()
+        {
+            let _ = kill(Pid::from_raw(pid), Signal::SIGKILL);
+        }
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn foreground_returns_when_child_holds_pty_open() {
+        let pid_file = PathBuf::from("/tmp/rhand-fg-holder.pid");
+        let _ = std::fs::remove_file(&pid_file);
+        let cmd = format!(
+            "(trap '' HUP; sleep 10) & echo $! > {}; echo started; exit 0",
+            pid_file.display()
+        );
+        let start = Instant::now();
+        let out = run_in_pty(&cmd, dir(), Duration::from_secs(10), &never, &quiet).unwrap();
+        let elapsed = start.elapsed();
+        kill_pid_file(&pid_file);
+        assert_eq!(out.exit_code, Some(0));
+        assert!(out.output.contains("started"), "{}", out.output);
+        assert!(elapsed < Duration::from_secs(3), "took {elapsed:?}");
+    }
+
+    #[test]
+    fn pty_returns_when_child_holds_pty_open() {
+        let pid_file = PathBuf::from("/tmp/rhand-pty-holder.pid");
+        let _ = std::fs::remove_file(&pid_file);
+        let cmd = format!(
+            "(trap '' HUP; sleep 10) & echo $! > {}; echo started; exit 0",
+            pid_file.display()
+        );
+        let start = Instant::now();
+        let pty = PtyRun::start(&cmd, dir()).unwrap();
+        let out = pty.wait(
+            0,
+            Instant::now() + Duration::from_secs(10),
+            &never,
+            true,
+            &quiet,
+        );
+        let elapsed = start.elapsed();
+        kill_pid_file(&pid_file);
+        assert!(!out.running);
+        assert_eq!(out.exit_code, Some(0));
+        assert!(out.output.contains("started"), "{}", out.output);
+        assert!(elapsed < Duration::from_secs(3), "took {elapsed:?}");
+    }
+
+    #[test]
+    fn fast_command_does_not_sleep_after_eof() {
+        let best_fg = (0..5)
+            .map(|_| {
+                let start = Instant::now();
+                let out =
+                    run_in_pty("echo ok", dir(), Duration::from_secs(5), &never, &quiet).unwrap();
+                assert_eq!(out.exit_code, Some(0));
+                start.elapsed()
+            })
+            .min()
+            .unwrap();
+        assert!(
+            best_fg < Duration::from_millis(200),
+            "run_in_pty best elapsed {best_fg:?} >= 200ms"
+        );
+
+        let best_pty = (0..5)
+            .map(|_| {
+                let start = Instant::now();
+                let pty = PtyRun::start("echo ok", dir()).unwrap();
+                let out = pty.wait(
+                    0,
+                    Instant::now() + Duration::from_secs(5),
+                    &never,
+                    true,
+                    &quiet,
+                );
+                assert!(!out.running);
+                assert_eq!(out.exit_code, Some(0));
+                start.elapsed()
+            })
+            .min()
+            .unwrap();
+        assert!(
+            best_pty < Duration::from_millis(200),
+            "PtyRun best elapsed {best_pty:?} >= 200ms"
+        );
     }
 }

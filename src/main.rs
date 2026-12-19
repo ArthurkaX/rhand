@@ -202,7 +202,7 @@ async fn real_main() -> Result<()> {
         bail!("-r without an id opens the picker, which needs a terminal");
     }
 
-    let (session, meta, history, cwd) = match found {
+    let (session, meta, history, cwd, existing) = match found {
         Some(entry) => {
             let history = session::load_transcript(&entry.dir)?;
             // A resumed session takes the agent to the folder it was made in.
@@ -216,16 +216,16 @@ async fn real_main() -> Result<()> {
                 entry.meta,
                 history,
                 cwd,
+                true,
             )
         }
         None => {
             let (session, meta) = session::Session::create(&cwd, &cfg.model)?;
-            (session, meta, Vec::new(), cwd)
+            (session, meta, Vec::new(), cwd, false)
         }
     };
     // Mark which session this process holds, so `rh-viz` can show it as active.
     session::write_pid(&session.dir)?;
-    let resumed = meta.turns > 0 || !history.is_empty();
 
     let (sink, events): (Box<dyn events::Sink>, _) = if interactive {
         let (sink, rx) = events::channel();
@@ -233,11 +233,7 @@ async fn real_main() -> Result<()> {
     } else {
         (Box::new(events::Headless::default()), None)
     };
-    let mut agent = if resumed {
-        agent::Agent::resume(cfg, client, session, cwd, meta, history, sink)?
-    } else {
-        agent::Agent::new(cfg, client, session, cwd, sink)?
-    };
+    let mut agent = session_agent(existing, (session, meta, history, cwd), cfg, client, sink)?;
     agent.set_config_source(source);
     if interactive {
         let (model, effort, autocompact, window, theme, check_interval, watch, react, stall) = info;
@@ -315,6 +311,23 @@ pub fn print_answer(answer: &str) {
         print!("{answer}");
     } else {
         println!("{answer}");
+    }
+}
+
+/// A session found on disk is resumed even before its first message, so its
+/// title, id and other metadata survive; only a brand-new one uses `Agent::new`.
+fn session_agent(
+    existing: bool,
+    loaded: (session::Session, session::Meta, Vec<history::Msg>, PathBuf),
+    cfg: config::Config,
+    client: reqwest::Client,
+    sink: Box<dyn events::Sink>,
+) -> Result<agent::Agent> {
+    let (session, meta, history, cwd) = loaded;
+    if existing {
+        agent::Agent::resume(cfg, client, session, cwd, meta, history, sink)
+    } else {
+        agent::Agent::new(cfg, client, session, cwd, sink)
     }
 }
 
@@ -442,6 +455,40 @@ mod tests {
             ]
         );
         assert!(!argv.iter().any(|arg| arg == "-m" || arg == "gpt-5"));
+    }
+
+    #[test]
+    fn resuming_an_empty_titled_session_keeps_its_title_and_id() {
+        let root = std::env::temp_dir().join(format!("rh-main-empty-title-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let work = root.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let (session, mut meta) =
+            session::Session::create_in(&root.join("state"), &work, "test-model").unwrap();
+        meta.title = "review-title".into();
+        session::save_meta(&session.dir, &meta).unwrap();
+        let dir = session.dir.clone();
+        let id = session.id();
+
+        let meta = session::load_meta(&dir).unwrap();
+        let history = session::load_transcript(&dir).unwrap();
+        assert!(history.is_empty());
+        let mut agent = session_agent(
+            true,
+            (session, meta, history, work),
+            config::test_config(),
+            reqwest::Client::new(),
+            Box::new(events::Null),
+        )
+        .unwrap();
+        let snapshot = agent.snapshot();
+        assert_eq!(snapshot.meta.title, "review-title");
+        assert_eq!(snapshot.meta.id, id);
+        agent.save_now();
+        let saved = session::load_meta(&dir).unwrap();
+        assert_eq!(saved.title, "review-title");
+        assert_eq!(saved.id, id);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

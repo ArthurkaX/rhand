@@ -92,13 +92,13 @@ pub enum ToolChoice {
 }
 
 /// Per-request knobs. A summary request has an empty tool list and its own output cap.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RequestOptions {
     pub tools: ToolChoice,
     pub include_tools: bool,
     pub max_tokens: Option<u32>,
     /// Per-request effort override; `None` uses the configured effort.
-    pub effort: Option<&'static str>,
+    pub effort: Option<String>,
 }
 
 impl RequestOptions {
@@ -118,6 +118,12 @@ impl RequestOptions {
             max_tokens: Some(max_tokens),
             effort: None,
         }
+    }
+
+    /// Overrides the configured effort for this request only.
+    pub fn with_effort(mut self, effort: Option<&str>) -> Self {
+        self.effort = effort.map(str::to_string);
+        self
     }
 }
 

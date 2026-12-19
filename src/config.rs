@@ -208,6 +208,8 @@ pub struct File {
     api_key_env: Option<String>,
     max_tokens: Option<u32>,
     effort: Option<String>,
+    /// Reasoning effort for compaction summaries; unset follows `effort`.
+    compact_effort: Option<String>,
     theme: Option<String>,
     context_window: Option<u64>,
     autocompact: Option<Autocompact>,
@@ -250,6 +252,7 @@ impl File {
             api_key_env,
             max_tokens,
             effort,
+            compact_effort,
             theme,
             context_window,
             autocompact,
@@ -310,6 +313,8 @@ pub struct Config {
     pub auth_bearer: bool,
     pub max_tokens: u32,
     pub effort: Option<String>,
+    /// Reasoning effort for compaction summaries; `None` follows `effort`.
+    pub compact_effort: Option<String>,
     /// "auto" (the terminal background), "dark" or "light".
     pub theme: Option<String>,
     pub context_window: u64,
@@ -439,6 +444,18 @@ fn load_layers(
         eprintln!("[rh] warning: compact_at is ignored; use autocompact = 300000 or \"off\"");
     }
     let autocompact = file.autocompact.and_then(Autocompact::threshold);
+    if provider == ProviderKind::Anthropic {
+        for (key, value) in [
+            ("effort", file.effort.as_deref()),
+            ("compact_effort", file.compact_effort.as_deref()),
+        ] {
+            if value.is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "none" | "off")) {
+                bail!(
+                    "{key} = {value:?} is not supported by anthropic; use low, medium, high, xhigh or max"
+                );
+            }
+        }
+    }
 
     Ok(Config {
         provider,
@@ -453,6 +470,7 @@ fn load_layers(
         max_tokens: file.max_tokens.unwrap_or(32_000),
         // As in freehand: reasoning effort `high` unless the config says otherwise.
         effort: file.effort.or(Some("high".into())),
+        compact_effort: file.compact_effort,
         theme,
         context_window,
         autocompact,
@@ -527,6 +545,7 @@ pub fn test_config() -> Config {
         auth_bearer: false,
         max_tokens: 32_000,
         effort: Some("high".into()),
+        compact_effort: None,
         theme: None,
         context_window: 1_000_000,
         autocompact: None,
@@ -555,6 +574,30 @@ mod tests {
 
     fn load_file(cfg: &std::path::Path) -> Result<Config> {
         load(Some(cfg.to_path_buf()), None, None)
+    }
+
+    #[test]
+    fn reads_compact_effort_and_rejects_anthropic_none_or_off() {
+        let cfg = temp(
+            "compact-effort.toml",
+            "provider = \"openai\"\nmodel = \"gpt-5\"\napi_key = \"k\"\ncompact_effort = \"none\"\n",
+        );
+        let loaded = load_file(&cfg).unwrap();
+        assert_eq!(loaded.effort.as_deref(), Some("high"));
+        assert_eq!(loaded.compact_effort.as_deref(), Some("none"));
+        let _ = std::fs::remove_file(cfg);
+
+        for key in ["compact_effort", "effort"] {
+            let bad = temp(
+                &format!("compact-effort-anth-{key}.toml"),
+                &format!(
+                    "provider = \"anthropic\"\nmodel = \"claude-opus-5-5\"\napi_key = \"k\"\n{key} = \"off\"\n"
+                ),
+            );
+            let err = load_file(&bad).unwrap_err().to_string();
+            assert!(err.contains(key) && err.contains("anthropic"), "{err}");
+            let _ = std::fs::remove_file(bad);
+        }
     }
 
     #[test]

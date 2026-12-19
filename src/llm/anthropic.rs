@@ -187,7 +187,7 @@ pub fn build_body(
         "stream": true,
         "thinking": {"type": "adaptive"},
     });
-    if let Some(effort) = options.effort.or(cfg.effort.as_deref()) {
+    if let Some(effort) = options.effort.as_deref().or(cfg.effort.as_deref()) {
         body["output_config"] = json!({"effort": effort});
     }
     if is_official(&cfg.base_url) {
@@ -547,6 +547,27 @@ mod tests {
             hdrs.get("anthropic-version").unwrap().to_str().unwrap(),
             "custom"
         );
+    }
+
+    #[test]
+    fn summary_effort_overrides_the_main_model_only_for_that_request() {
+        let cfg = crate::config::test_config();
+        let body = build_body(
+            &cfg,
+            crate::compaction::SYSTEM,
+            "",
+            &[Msg::user_text("hi")],
+            RequestOptions::summary(1024).with_effort(Some("low")),
+        );
+        assert_eq!(body["output_config"]["effort"], "low");
+        let main = build_body(
+            &cfg,
+            "sys",
+            "bash tool",
+            &[Msg::user_text("hi")],
+            RequestOptions::normal(ToolChoice::Auto),
+        );
+        assert_eq!(main["output_config"]["effort"], "high");
     }
 
     #[test]

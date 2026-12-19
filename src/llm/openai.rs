@@ -321,7 +321,7 @@ pub fn build_body(
         };
         body[key] = json!(max_tokens);
     }
-    if let Some(effort) = options.effort.or(cfg.effort.as_deref())
+    if let Some(effort) = options.effort.as_deref().or(cfg.effort.as_deref())
         && !effort.is_empty()
         && let Value::Object(fields) = effort_fields(&cfg.base_url, &cfg.model, effort)
     {
@@ -738,6 +738,43 @@ mod tests {
             RequestOptions::normal(ToolChoice::Auto),
         );
         assert!(body.get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn per_request_effort_overrides_the_main_model_and_deepseek_none_disables_thinking() {
+        let mut cfg = crate::config::test_config();
+        cfg.model = "gpt-5".into();
+        let body = build_body(
+            &cfg,
+            "sys",
+            "bash tool",
+            &[Msg::user_text("hi")],
+            RequestOptions::summary(1024).with_effort(Some("none")),
+        );
+        assert_eq!(body["reasoning_effort"], "none");
+
+        cfg.model = "deepseek-v4.1-flash:1214".into();
+        cfg.base_url = "https://api.deepseek.com".into();
+        let body = build_body(
+            &cfg,
+            crate::compaction::SYSTEM,
+            "",
+            &[Msg::user_text("hi")],
+            RequestOptions::summary(1024).with_effort(Some("none")),
+        );
+        assert_eq!(body["thinking"]["type"], "disabled");
+        assert!(body.get("reasoning_effort").is_none());
+
+        // The main model config was not changed by the per-request override.
+        let main = build_body(
+            &cfg,
+            "sys",
+            "bash tool",
+            &[Msg::user_text("hi")],
+            RequestOptions::normal(ToolChoice::Auto),
+        );
+        assert_eq!(main["thinking"]["type"], "enabled");
+        assert_eq!(main["reasoning_effort"], "high");
     }
 
     #[test]

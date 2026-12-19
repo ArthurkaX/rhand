@@ -1907,7 +1907,7 @@ impl Agent {
                     compaction::SYSTEM,
                     "",
                     std::slice::from_ref(&user),
-                    RequestOptions::summary(cap),
+                    RequestOptions::summary(cap).with_effort(self.cfg.compact_effort.as_deref()),
                     &mut |event: Progress<'_>| {
                         let mut sink = match sink.lock() {
                             Ok(sink) => sink,

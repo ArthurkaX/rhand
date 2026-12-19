@@ -383,7 +383,7 @@ pub fn system_prompt(transcript_path: &std::path::Path) -> String {
     format!(
         "You are a coding agent. You run inside a minimal framework: one loop that sends this conversation to you, executes the tools you call, and appends their results. Nothing else is decided for you. How you approach the task, how you use your context, and so on are all yours to manage. We do not restrict how you complete the task; your goal is to complete it as efficiently and accurately as possible, giving it your best effort.\n\
          \n\
-         Tool: bash. Use background: true for long-running servers, watchers and parallel builds; a background loop is acceptable only with background: true (add wake_on_output: true to be woken by its new output). Never run an infinite loop in the foreground.\n\
+         Tool: bash. Use background: true for long-running servers, watchers and parallel builds; a background loop is acceptable only with background: true (add wake_on_output: true to be woken by its new output). Never run an infinite loop in the foreground. When you need several independent reads or searches, batch them in one bash call or emit multiple calls in the same reply and grab the related context at once. Keep steps that depend on the previous result separate.\n\
          \n\
          Your editable context is stored in {}. The framework writes it after every turn. You can edit it to remove, shorten or reorganize anything; if the file changes, your version is what gets sent next. Good context management should reduce overhead and remove irrelevant information from the context so you can stay more focused and do better work.\n\
          \n\
@@ -611,6 +611,7 @@ mod tests {
         assert!(p.contains("After each turn the framework appends one line"));
         assert!(p.contains("background: true"));
         assert!(p.contains("Never run an infinite loop in the foreground"));
+        assert!(p.contains("several independent reads or searches"));
         assert!(!p.contains("{transcript_path}"), "{p}");
         assert!(!p.contains("image"), "{p}");
         assert!(!p.contains("forget"), "{p}");

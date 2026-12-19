@@ -1,4 +1,4 @@
-//! The headless agent loop: model ↔ bash and edit tools.
+//! The headless agent loop: model ↔ one bash tool.
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
@@ -11,7 +11,6 @@ use std::time::{Duration, Instant};
 use crate::bash::{self, Detached};
 use crate::compaction::{self, Prepared, Settings};
 use crate::config::{self, Autocompact, Config, EFFORTS, ProviderKind};
-use crate::edit;
 use crate::events::{Event, Meter, Sink, ToolResult};
 use crate::history::{Block, Msg, Role, est_msg_tokens, est_tokens};
 use crate::llm::provider::{self, Progress, Provider, Reply, RequestOptions, ToolChoice, Usage};
@@ -43,13 +42,6 @@ struct BashInput {
     forget: Vec<u32>,
     /// Replaces the first forgotten result (legacy sessions).
     note: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct EditInput {
-    path: String,
-    old: String,
-    new: String,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -292,7 +284,7 @@ impl Agent {
             cfg.stall,
             cfg.watch_max,
         );
-        let schema = tool_schema_text(&tool_description);
+        let schema = format!("{}{}", tool_description, provider::tool_parameters());
         let size = est_tokens(&system) + est_tokens(&schema);
         sink.emit(Event::Startup {
             tokens: size,
@@ -484,13 +476,11 @@ impl Agent {
                 self.emit(Event::Thinking(text));
             }
             let truncated = reply.stop_reason.as_deref() == Some("max_tokens");
-            let tool_uses: Vec<(String, String, Value)> = reply
+            let tool_uses: Vec<(String, Value)> = reply
                 .blocks
                 .iter()
                 .filter_map(|b| match b {
-                    Block::ToolUse { id, name, input } => {
-                        Some((id.clone(), name.clone(), input.clone()))
-                    }
+                    Block::ToolUse { id, input, .. } => Some((id.clone(), input.clone())),
                     _ => None,
                 })
                 .collect();
@@ -538,14 +528,14 @@ impl Agent {
                 self.emit(Event::Meter(meter));
                 let text = reply.text();
                 if text.trim().is_empty() {
-                    bail!("model returned an empty reply without calling a tool");
+                    bail!("model returned an empty reply without calling bash");
                 }
                 return Ok(text);
             }
 
             let mut results = Vec::new();
-            for (id, name, input) in tool_uses {
-                results.push(self.run_tool(&id, &name, input).await);
+            for (id, input) in tool_uses {
+                results.push(self.run_tool(&id, input).await);
             }
             if truncated {
                 results.push(Block::Text(
@@ -628,56 +618,7 @@ impl Agent {
         result
     }
 
-    async fn run_tool(&mut self, id: &str, name: &str, input: Value) -> Block {
-        match name {
-            "bash" => self.run_bash_tool(id, input).await,
-            "edit" => self.run_edit_tool(id, input),
-            other => self.failed(id, self.calls + 1, format!("unknown tool: {other}")),
-        }
-    }
-
-    fn run_edit_tool(&mut self, id: &str, input: Value) -> Block {
-        let parsed: EditInput = match serde_json::from_value(input) {
-            Ok(p) => p,
-            Err(e) => return self.failed(id, self.calls + 1, format!("invalid edit input: {e}")),
-        };
-        self.calls += 1;
-        let n = self.calls;
-        let started = Instant::now();
-        self.emit(Event::EditStart {
-            n,
-            path: parsed.path.clone(),
-            old: parsed.old.clone(),
-            new: parsed.new.clone(),
-        });
-        match edit::apply(&self.cwd, &parsed.path, &parsed.old, &parsed.new) {
-            Ok(outcome) => {
-                let head = outcome.content.lines().next().unwrap_or("").to_string();
-                self.emit(Event::ToolDone(ToolResult {
-                    n,
-                    head,
-                    exit: Some(0),
-                    timed_out: false,
-                    cancelled: false,
-                    elapsed: started.elapsed(),
-                    output: String::new(),
-                    full: None,
-                    error: None,
-                    forget: None,
-                    job: None,
-                }));
-                Block::ToolResult {
-                    id: id.to_string(),
-                    n,
-                    content: outcome.content,
-                    is_error: false,
-                }
-            }
-            Err(e) => self.failed(id, n, format!("{e:#}")),
-        }
-    }
-
-    async fn run_bash_tool(&mut self, id: &str, input: Value) -> Block {
+    async fn run_tool(&mut self, id: &str, input: Value) -> Block {
         let parsed: BashInput = match serde_json::from_value(input) {
             Ok(p) => p,
             Err(e) => return self.failed(id, self.calls + 1, format!("invalid bash input: {e}")),
@@ -1746,7 +1687,7 @@ impl Agent {
                 self.cfg.stall,
                 self.cfg.watch_max,
             );
-            let schema = tool_schema_text(&tool_description);
+            let schema = format!("{}{}", tool_description, provider::tool_parameters());
             est_tokens(&self.system)
                 + est_tokens(&schema)
                 + compaction::estimate_history(&self.history)
@@ -2806,15 +2747,6 @@ fn efforts_text(levels: &[&str]) -> String {
 }
 
 /// The system prompt names this session's transcript, so it is rebuilt on every session change.
-fn tool_schema_text(tool_description: &str) -> String {
-    format!(
-        "{tool_description}{}{}{}",
-        provider::tool_parameters(),
-        provider::edit_description(),
-        provider::edit_parameters()
-    )
-}
-
 fn system_prompt(session: &Session) -> String {
     provider::system_prompt(&session.transcript_path())
 }
@@ -3317,54 +3249,6 @@ mod tests {
         assert_eq!(saved.effort.as_deref(), Some("low"));
         assert_eq!(saved.autocompact, Some(Autocompact::Limit(400_000)));
         let _ = std::fs::remove_dir_all(&base);
-    }
-
-    #[tokio::test]
-    async fn edit_tool_changes_a_file_and_errors_are_results() {
-        let (mut a, root) = temp_agent("edit-tool");
-        std::fs::write(a.cwd.join("a.txt"), "x\n").unwrap();
-        let (content, err) = match a
-            .run_tool(
-                "tu_1",
-                "edit",
-                serde_json::json!({"path": "a.txt", "old": "x", "new": "y"}),
-            )
-            .await
-        {
-            Block::ToolResult {
-                content, is_error, ..
-            } => (content, is_error),
-            other => panic!("unexpected block: {other:?}"),
-        };
-        assert!(!err, "{content}");
-        assert_eq!(content, "edited a.txt: lines 1-1\n1: y");
-        assert_eq!(std::fs::read_to_string(a.cwd.join("a.txt")).unwrap(), "y\n");
-
-        let (content, err) = match a.run_tool("tu_2", "nope", serde_json::json!({})).await {
-            Block::ToolResult {
-                content, is_error, ..
-            } => (content, is_error),
-            other => panic!("unexpected block: {other:?}"),
-        };
-        assert!(err);
-        assert_eq!(content, "unknown tool: nope");
-
-        let (content, err) = match a
-            .run_tool(
-                "tu_3",
-                "edit",
-                serde_json::json!({"path": "a.txt", "old": "zzz", "new": "y"}),
-            )
-            .await
-        {
-            Block::ToolResult {
-                content, is_error, ..
-            } => (content, is_error),
-            other => panic!("unexpected block: {other:?}"),
-        };
-        assert!(err);
-        assert_eq!(content, "old not found in a.txt");
-        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
@@ -4071,7 +3955,7 @@ mod tests {
     }
 
     async fn bash_call(a: &mut Agent, n: u32, input: Value) -> (String, bool) {
-        match a.run_tool(&format!("tu_{n}"), "bash", input).await {
+        match a.run_tool(&format!("tu_{n}"), input).await {
             Block::ToolResult {
                 content, is_error, ..
             } => (content, is_error),

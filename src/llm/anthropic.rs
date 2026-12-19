@@ -166,18 +166,11 @@ pub fn build_body(
     options: RequestOptions,
 ) -> Value {
     let tools = if options.include_tools {
-        json!([
-            {
-                "name": "bash",
-                "description": tool_description,
-                "input_schema": provider::tool_parameters(),
-            },
-            {
-                "name": "edit",
-                "description": provider::edit_description(),
-                "input_schema": provider::edit_parameters(),
-            },
-        ])
+        json!([{
+            "name": "bash",
+            "description": tool_description,
+            "input_schema": provider::tool_parameters(),
+        }])
     } else {
         json!([])
     };
@@ -571,16 +564,6 @@ mod tests {
             "description"
         );
         assert!(body["tools"][0]["input_schema"]["properties"]["command"].is_object());
-        assert_eq!(body["tools"][1]["name"], "edit");
-        assert_eq!(
-            body["tools"][1]["description"],
-            provider::edit_description()
-        );
-        assert_eq!(
-            body["tools"][1]["input_schema"]["required"],
-            json!(["path", "old", "new"])
-        );
-        assert!(body["tools"][1]["input_schema"]["properties"]["old"].is_object());
 
         cfg.base_url = "https://proxy.example.com".into();
         let body = build_body(

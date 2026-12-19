@@ -494,32 +494,6 @@ mod tests {
     }
 
     #[test]
-    fn edit_calls_serialize_and_compact_like_bash() {
-        let items = vec![
-            user("fix it"),
-            Msg {
-                role: Role::Assistant,
-                blocks: vec![Block::ToolUse {
-                    id: "c1".into(),
-                    name: "edit".into(),
-                    input: json!({"path": "a.txt", "old": "old", "new": "new"}),
-                }],
-            },
-            result("c1", "edited a.txt: lines 1-1\n1: new"),
-            assistant("done"),
-        ];
-        let out = serialize(&items);
-        assert!(out.contains("[Assistant tool call]: edit("), "{out}");
-        assert!(out.contains("\"path\":\"a.txt\""), "{out}");
-        assert!(out.contains("[Tool result]: edited a.txt"), "{out}");
-        // The call and its result stay paired: the cut keeps the whole tail.
-        let prepared = prepare(&items, 5).unwrap();
-        assert_eq!(prepared.kept.len(), 3);
-        assert_eq!(text(&prepared.kept[2]), "done");
-        assert!(prepared.history.is_empty());
-    }
-
-    #[test]
     fn serializing_skips_image_base64() {
         let items = vec![Msg {
             role: Role::User,

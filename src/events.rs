@@ -79,13 +79,6 @@ pub enum Event {
         description: Option<String>,
         detach: bool,
     },
-    /// An `edit` call started: the path and the old/new texts for its diff.
-    EditStart {
-        n: u32,
-        path: String,
-        old: String,
-        new: String,
-    },
     /// The tail of a running command's output, for the activity line.
     ToolOutput {
         n: u32,
@@ -195,16 +188,6 @@ impl Sink for Headless {
                 detach,
             } => {
                 eprintln!("#{n} $ {command}{}", if detach { " [detach]" } else { "" });
-            }
-            Event::EditStart { n, path, old, new } => {
-                eprintln!("#{n} ✎ edit {path}");
-                let diff = crate::edit::diff_lines(&old, &new);
-                for (sign, line) in diff.iter().take(12) {
-                    eprintln!("  {sign}{line}");
-                }
-                if diff.len() > 12 {
-                    eprintln!("  … +{} lines", diff.len() - 12);
-                }
             }
             Event::ToolOutput { .. } => {}
             Event::Watch { .. } => {}

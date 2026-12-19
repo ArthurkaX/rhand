@@ -23,8 +23,8 @@ use crate::snapshots::Snapshots;
 use crate::ui::feed::{Feed, Item, NoticeKind, Receipt};
 use crate::ui::format;
 use crate::ui::format::{
-    bar_width, code_blocks, duration, edit_tool_result, label_text, levels_text, send_to_clipboard,
-    tokens_text, tool_result,
+    bar_width, code_blocks, duration, label_text, levels_text, send_to_clipboard, tokens_text,
+    tool_result,
 };
 use crate::ui::input::{self, Completion, Editor, History};
 use crate::ui::line;
@@ -353,16 +353,7 @@ impl App {
     pub(super) fn replay(&mut self, history: &[Msg]) {
         self.replies.clear();
         self.current_reply.clear();
-        #[derive(Default)]
-        struct PendingCall {
-            name: String,
-            command: String,
-            description: Option<String>,
-            detach: bool,
-            old: String,
-            new: String,
-        }
-        let mut pending: HashMap<String, PendingCall> = HashMap::new();
+        let mut pending: HashMap<String, (String, Option<String>, bool)> = HashMap::new();
         let mut in_turn = false;
         let mut image_no = 0u32;
         for msg in history {
@@ -398,22 +389,10 @@ impl App {
                                 content,
                                 is_error,
                             } => {
-                                let call = pending.remove(id).unwrap_or_default();
-                                let (edit, result) = if call.name == "edit" {
-                                    (true, edit_tool_result(content, *n, *is_error))
-                                } else {
-                                    (false, tool_result(content, *n, *is_error))
-                                };
-                                if edit {
-                                    self.feed.start_edit(*n, call.command, call.old, call.new);
-                                } else {
-                                    self.feed.start_tool(
-                                        *n,
-                                        call.command,
-                                        call.description,
-                                        call.detach,
-                                    );
-                                }
+                                let (command, description, detach) =
+                                    pending.remove(id).unwrap_or_default();
+                                let result = tool_result(content, *n, *is_error);
+                                self.feed.start_tool(*n, command, description, detach);
                                 self.feed.finish_tool(*n, result);
                             }
                             _ => {}
@@ -450,19 +429,12 @@ impl App {
                                     self.add_thinking(text);
                                 }
                             }
-                            MsgBlock::ToolUse { id, name, input } => {
-                                let text = |key: &str| {
-                                    input
-                                        .get(key)
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("")
-                                        .to_string()
-                                };
-                                let command = if name == "edit" {
-                                    text("path")
-                                } else {
-                                    text("command")
-                                };
+                            MsgBlock::ToolUse { id, input, .. } => {
+                                let command = input
+                                    .get("command")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
                                 let description = input
                                     .get("description")
                                     .and_then(|v| v.as_str())
@@ -473,17 +445,7 @@ impl App {
                                     .get("detach")
                                     .and_then(|v| v.as_bool())
                                     .unwrap_or(false);
-                                pending.insert(
-                                    id.clone(),
-                                    PendingCall {
-                                        name: name.clone(),
-                                        command,
-                                        description,
-                                        detach,
-                                        old: text("old"),
-                                        new: text("new"),
-                                    },
-                                );
+                                pending.insert(id.clone(), (command, description, detach));
                             }
                             MsgBlock::ToolResult {
                                 id,
@@ -491,22 +453,10 @@ impl App {
                                 content,
                                 is_error,
                             } => {
-                                let call = pending.remove(id).unwrap_or_default();
-                                let (edit, result) = if call.name == "edit" {
-                                    (true, edit_tool_result(content, *n, *is_error))
-                                } else {
-                                    (false, tool_result(content, *n, *is_error))
-                                };
-                                if edit {
-                                    self.feed.start_edit(*n, call.command, call.old, call.new);
-                                } else {
-                                    self.feed.start_tool(
-                                        *n,
-                                        call.command,
-                                        call.description,
-                                        call.detach,
-                                    );
-                                }
+                                let (command, description, detach) =
+                                    pending.remove(id).unwrap_or_default();
+                                let result = tool_result(content, *n, *is_error);
+                                self.feed.start_tool(*n, command, description, detach);
                                 self.feed.finish_tool(*n, result);
                             }
                             MsgBlock::Image { .. } => {}
@@ -1004,17 +954,6 @@ impl App {
                 if !detach {
                     self.feed.start_tool(n, command, description, detach);
                 }
-            }
-            Event::EditStart { n, path, old, new } => {
-                self.live_tail.clear();
-                self.live_for = n;
-                self.last_output = Instant::now();
-                self.watch_armed = None;
-                self.phase = Phase::Running {
-                    command: format!("edit {path}"),
-                    started: Instant::now(),
-                };
-                self.feed.start_edit(n, path, old, new);
             }
             Event::ToolOutput { n, output } => {
                 if matches!(self.phase, Phase::Running { .. }) {

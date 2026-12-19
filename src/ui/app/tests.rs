@@ -719,43 +719,6 @@ fn replays_a_history_without_the_meter() {
 }
 
 #[test]
-fn replays_an_edit_tool_call_with_its_diff() {
-    use serde_json::json;
-    let mut app = App::new("m".into(), None, 1000, String::new());
-    let history = vec![
-        Msg::user_text("change it"),
-        Msg {
-            role: Role::Assistant,
-            blocks: vec![MsgBlock::ToolUse {
-                id: "tu_e".into(),
-                name: "edit".into(),
-                input: json!({"path": "src/a.rs", "old": "old", "new": "new"}),
-            }],
-        },
-        Msg {
-            role: Role::User,
-            blocks: vec![MsgBlock::ToolResult {
-                id: "tu_e".into(),
-                n: 2,
-                content: "edited src/a.rs: lines 1-1\n1: new".into(),
-                is_error: false,
-            }],
-        },
-        Msg {
-            role: Role::Assistant,
-            blocks: vec![MsgBlock::Text("done".into())],
-        },
-    ];
-    app.replay(&history);
-    let text = flat(&mut app);
-    assert!(text.contains("✎ edit src/a.rs"), "{text}");
-    assert!(text.contains("-old"), "{text}");
-    assert!(text.contains("+new"), "{text}");
-    assert!(!text.contains("$ old"), "{text}");
-    assert!(!text.contains("failed"), "{text}");
-}
-
-#[test]
 fn session_commands_become_requests() {
     let mut app = App::new("m".into(), None, 1000, String::new());
     for (command, request) in [

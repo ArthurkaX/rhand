@@ -1,6 +1,6 @@
 # rhand (`rh`)
 
-A coding agent in Rust built on the [Freehand](https://github.com/microsoft/FreeHand) approach: `bash` and `edit` tools, a short prompt, a meter after every turn, and the model manages its own context. A few ideas come from [a0lite](https://github.com/agent0ai/a0lite).
+A coding agent in Rust built on the [Freehand](https://github.com/microsoft/FreeHand) approach: one `bash` tool, a short prompt, a meter after every turn, and the model manages its own context. A few ideas come from [a0lite](https://github.com/agent0ai/a0lite).
 
 Status: the MVP from [PLAN.md](PLAN.md) plus per-turn undo.
 
@@ -147,5 +147,3 @@ x-custom-session-2 = "ses_example_12345"
 `bash` with `command`, `description` (shown to the person instead of the command) and `job`. Every call is a fresh `bash -lc` in a PTY, so shell state does not persist; a command still running keeps running in the background (output in `jobs/jobN.log`). With `watch = true` the rule-based watchdog returns control on input, failure, readiness, stall or `watch_max`; with `watch = false` it returns every `check_interval` seconds. Old `check_s` and `timeout_s` arguments are ignored. The result ends with `[exit N, X.Xs]`, and after each turn a `[harness]` line gives the turn, context size, tokens, cost and time. The model manages its context by editing `transcript.json` itself; autocompaction is the fallback.
 
 `background: true` starts a long-running server, watcher or parallel build as job N and returns at once (`[started job N pgid P; log PATH]`); `wake_on_output: true` wakes the model with new output after 1 s of silence (up to ~2 KB per note, the rest in the log), and input/failure rules wake it even between turns. A background watcher loop is acceptable only with `background: true`; infinite loops in the foreground are still a bad idea.
-
-`edit` with `path`, `old`, `new` replaces an exact, unique occurrence in a file (or creates the file when `old` is empty), atomically and keeping permissions; `old must match exactly once; use bash for everything else`.

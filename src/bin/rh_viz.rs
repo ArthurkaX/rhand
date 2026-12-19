@@ -31,8 +31,8 @@ const CATEGORIES: [(&str, &str); 9] = [
     ("user", "текст пользователя"),
     ("assistant", "текст модели"),
     ("thinking", "thinking"),
-    ("tool_use", "вызовы инструментов (ToolUse)"),
-    ("tool_result", "результаты инструментов (ToolResult)"),
+    ("tool_use", "команды bash (ToolUse)"),
+    ("tool_result", "вывод команд (ToolResult)"),
     ("image", "картинки"),
     ("summary", "сводка сжатия"),
 ];
@@ -372,14 +372,6 @@ fn block_content(block: &Block) -> String {
             if let Some(command) = input.get("command").and_then(Value::as_str) {
                 out.push_str("$ ");
                 out.push_str(command);
-                out.push('\n');
-            } else if name == "edit" {
-                if let Some(path) = input.get("path").and_then(Value::as_str) {
-                    out.push_str("✎ edit ");
-                    out.push_str(path);
-                } else {
-                    out.push_str("✎ edit");
-                }
                 out.push('\n');
             } else if !name.is_empty() {
                 out.push_str(name);
@@ -944,19 +936,6 @@ mod tests {
         assert_eq!(breakdown.total, 100);
         assert_eq!(breakdown.categories[0].tokens, 0);
         assert_eq!(breakdown.categories[0].pct, 0.0);
-    }
-
-    #[test]
-    fn edit_tool_use_shows_its_path() {
-        let block = Block::ToolUse {
-            id: "tu_e".into(),
-            name: "edit".into(),
-            input: json!({"path": "src/a.rs", "old": "old", "new": "new"}),
-        };
-        assert_eq!(category(Role::Assistant, &block), "tool_use");
-        let out = block_content(&block);
-        assert!(out.starts_with("✎ edit src/a.rs\n"), "{out}");
-        assert!(out.contains("\"path\": \"src/a.rs\""), "{out}");
     }
 
     #[test]

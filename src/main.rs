@@ -6,7 +6,6 @@ mod bash;
 mod clipboard;
 mod compaction;
 mod config;
-mod edit;
 mod events;
 mod history;
 mod llm;

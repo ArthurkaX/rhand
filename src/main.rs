@@ -10,6 +10,7 @@ mod events;
 mod history;
 mod llm;
 mod meter;
+mod prefetch;
 mod session;
 mod snapshots;
 mod telemetry;

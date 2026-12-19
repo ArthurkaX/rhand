@@ -675,7 +675,15 @@ fn replays_a_history_without_the_meter() {
     use serde_json::json;
     let mut app = App::new("m".into(), None, 1000, String::new());
     let history = vec![
-        Msg::user_text("do it"),
+        Msg {
+            role: Role::User,
+            blocks: vec![
+                MsgBlock::Text(
+                    "<project_context>\nhidden project data\n</project_context>\n".into(),
+                ),
+                MsgBlock::Text("do it".into()),
+            ],
+        },
         Msg {
             role: Role::Assistant,
             blocks: vec![
@@ -708,6 +716,8 @@ fn replays_a_history_without_the_meter() {
     app.replay(&history);
     let text = flat(&mut app);
     assert!(text.contains("do it"), "{text}");
+    assert!(!text.contains("<project_context>"), "{text}");
+    assert!(!text.contains("hidden project data"), "{text}");
     assert!(text.contains("looking"), "{text}");
     assert!(text.contains("pondered"), "{text}");
     assert!(text.contains("$ ls -l"), "{text}");

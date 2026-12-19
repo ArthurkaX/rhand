@@ -19,6 +19,8 @@ Options: `--config <path>`, `-p, --provider anthropic|openai`, `-m, --model <id>
 
 `bench/compare.sh NAME TASKS [AUTOCOMPACT]` runs the same tasks through freehand and rh behind logging proxies and prints what each sent (needs `local-proxy` on :18080; runs go to `~/Scratch/rhand/bench/`).
 
+`bench/prefetch-ab.sh NAME TASKS [CONFIG]` runs the tasks with prefetch on/off and compares telemetry (`CHECK=...` runs a quality check).
+
 ## Interactive mode
 
 `rh` without a task on a terminal opens a full-screen TUI:
@@ -98,7 +100,11 @@ answer to stdout. On a pipe without a task it keeps the old line-based REPL
 
 ## Telemetry
 
-Every provider request appends one JSON line to `<session>/telemetry.jsonl` (fields and approximations are documented in `src/telemetry.rs`). `rh --stats [session-id ...]` prints per-step and aggregate timings. Optional values are `null`/`-` when unobserved, distinct from a real zero.
+Every provider request appends one JSON line to `<session>/telemetry.jsonl` (fields and approximations are documented in `src/telemetry.rs`). `rh --stats [session-id ...]` prints per-step and aggregate timings, and `bench/telemetry.py <session-dir>...` compares sessions. Optional values are `null`/`-` when unobserved, distinct from a real zero.
+
+## Project prefetch
+
+Off by default; `prefetch = true` adds a `<project_context>` block to a task message. It contains `git status -sb` and the top-level tree once for the session's first message, and excerpts of files mentioned in later messages. The block is capped at 24,000 bytes and excludes secrets, binaries, symlinks and paths outside the project; it is hidden in the TUI/rewind and shown separately by `rh-viz`.
 
 ## Sessions
 
@@ -137,7 +143,7 @@ model = "gpt-5"
 api_key_env = "OPENAI_API_KEY"     # or api_key = "..."
 ```
 
-Other keys: `theme = "auto" | "dark" | "light"` (the terminal background decides when it is `auto`), `api_key_file = "~/.config/rhand/key"` (the key is read from the file and trimmed; priority is `api_key` > `api_key_file` > `api_key_env`), `context_window`, `autocompact = 300000` (or `"off"`; the old `compact_at` is ignored with a warning), `max_turns` (300), `output_limit` (40000 chars), `check_interval` (60 s; how often bash returns control when `watch = false`), `watch` (true; rules watch the command and wake the model on a suspicious line, `stall` or `watch_max`; false returns at every check), `react` (10 s; a suspicious line must stay without new output this long), `stall` (300 s without new output), `watch_max` (1800 s in total), `price = { input = 4.0, output = 20.0, cache_read = 0.2, cache_write = 5.0 }` in USD per million tokens. The old `default_timeout` is parsed for compatibility and ignored.
+Other keys: `prefetch = true` (project context block in task messages; off by default), `theme = "auto" | "dark" | "light"` (the terminal background decides when it is `auto`), `api_key_file = "~/.config/rhand/key"` (the key is read from the file and trimmed; priority is `api_key` > `api_key_file` > `api_key_env`), `context_window`, `autocompact = 300000` (or `"off"`; the old `compact_at` is ignored with a warning), `max_turns` (300), `output_limit` (40000 chars), `check_interval` (60 s; how often bash returns control when `watch = false`), `watch` (true; rules watch the command and wake the model on a suspicious line, `stall` or `watch_max`; false returns at every check), `react` (10 s; a suspicious line must stay without new output this long), `stall` (300 s without new output), `watch_max` (1800 s in total), `price = { input = 4.0, output = 20.0, cache_read = 0.2, cache_write = 5.0 }` in USD per million tokens. The old `default_timeout` is parsed for compatibility and ignored.
 
 `[headers]` is a table of arbitrary HTTP headers sent by every provider with every request, including `GET /models` (for example custom session headers):
 

@@ -15,6 +15,7 @@ use crate::events::{Event, Meter, Sink, ToolResult};
 use crate::history::{Block, Msg, Role, est_msg_tokens, est_tokens};
 use crate::llm::provider::{self, Progress, Provider, Reply, RequestOptions, ToolChoice, Usage};
 use crate::llm::providers;
+use crate::prefetch;
 use crate::session::{self, Meta, Session};
 use crate::snapshots::Snapshots;
 use crate::telemetry::{self, DeltaKind, StreamMetrics};
@@ -362,12 +363,12 @@ impl Agent {
 
     pub async fn run(&mut self, task: String) -> Result<String> {
         let blocks = vec![Block::Text(task.clone())];
-        self.run_input(task, blocks).await
+        self.run_input(task, blocks, true).await
     }
 
     /// Runs a user turn whose blocks may include pasted images.
     pub async fn run_user(&mut self, message: UserMessage) -> Result<String> {
-        self.run_input(message.label, message.blocks).await
+        self.run_input(message.label, message.blocks, true).await
     }
 
     /// Runs a new turn with harness notes (and an optional queued user message).
@@ -387,7 +388,7 @@ impl Agent {
         if blocks.is_empty() {
             blocks.push(Block::Text(String::new()));
         }
-        let answer = self.run_input(label, blocks).await;
+        let answer = self.run_input(label, blocks, false).await;
         #[cfg(test)]
         if answer.is_ok() && self.test_events_after_turn > 0 {
             self.test_events_after_turn -= 1;
@@ -397,7 +398,12 @@ impl Agent {
         answer
     }
 
-    async fn run_input(&mut self, label: String, mut blocks: Vec<Block>) -> Result<String> {
+    async fn run_input(
+        &mut self,
+        label: String,
+        mut blocks: Vec<Block>,
+        add_prefetch: bool,
+    ) -> Result<String> {
         self.load_transcript_if_edited("between turns");
         self.checkpoint_turn(&label);
         self.task = label.clone();
@@ -410,6 +416,13 @@ impl Agent {
         }
         if first_message {
             blocks.insert(0, Block::Text(session::context_block(&self.cwd)));
+        }
+        if add_prefetch
+            && self.cfg.prefetch
+            && let Some(block) = prefetch::project_block(&self.cwd, &label, first_message).await
+        {
+            let at = if first_message { 1 } else { 0 };
+            blocks.insert(at, Block::Text(block));
         }
         self.history.push(Msg {
             role: Role::User,
@@ -725,6 +738,7 @@ impl Agent {
             usage,
             tool_calls,
             ok,
+            prefetch: self.cfg.prefetch,
             error,
         };
         if let Err(e) = telemetry::append(&self.session.dir, &step) {
@@ -2534,6 +2548,7 @@ impl Agent {
             for block in &msg.blocks {
                 if let Block::Text(text) = block
                     && !session::is_context_block(text)
+                    && !session::is_prefetch_block(text)
                     && !text.starts_with("[meter] ")
                     && !text.starts_with("[harness] ")
                     && !compaction::is_summary_message(text)
@@ -2955,6 +2970,7 @@ fn first_task(history: &[Msg]) -> String {
         for block in &msg.blocks {
             if let Block::Text(text) = block
                 && !session::is_context_block(text)
+                && !session::is_prefetch_block(text)
                 && !text.starts_with("[meter] ")
                 && !text.starts_with("[harness] ")
                 && !compaction::is_summary_message(text)
@@ -5208,8 +5224,91 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn prefetch_is_added_to_new_tasks_but_not_to_harness_wakes() {
+        let (mut a, root) = temp_agent("prefetch-turns");
+        a.cfg.prefetch = true;
+        std::fs::write(a.cwd.join("note.txt"), "hello note\n").unwrap();
+        let system_before = a.system.clone();
+        let (provider, calls) = ScriptedProvider::new(vec![
+            text_reply("one"),
+            text_reply("two"),
+            text_reply("three"),
+            text_reply("four"),
+            text_reply("five"),
+        ]);
+        a.provider = Box::new(provider);
+
+        assert_eq!(a.run("read note.txt".into()).await.unwrap(), "one");
+        {
+            let calls = calls.lock().unwrap();
+            let text = all_text(&calls[0]);
+            assert!(text.contains("<context>\n"), "{text}");
+            assert!(text.contains("<project_context>"), "{text}");
+            assert!(text.contains("root:"), "{text}");
+            assert!(text.contains("top level:"), "{text}");
+            assert!(text.contains("hello note"), "{text}");
+            assert!(text.contains("read note.txt"), "{text}");
+        }
+        assert_eq!(
+            a.system, system_before,
+            "the system prompt must stay intact"
+        );
+
+        assert_eq!(a.run("next task".into()).await.unwrap(), "two");
+        {
+            let calls = calls.lock().unwrap();
+            let text = all_text(&calls[1]);
+            assert!(text.contains("read note.txt"), "history is kept: {text}");
+            assert_eq!(
+                text.matches("<project_context>").count(),
+                1,
+                "no mentioned files means no new block: {text}"
+            );
+            assert!(text.contains("next task"), "{text}");
+        }
+
+        assert_eq!(a.run("check note.txt".into()).await.unwrap(), "three");
+        {
+            let calls = calls.lock().unwrap();
+            let text = all_text(&calls[2]);
+            assert_eq!(
+                text.matches("<project_context>").count(),
+                2,
+                "mentioned file in a later task adds a block: {text}"
+            );
+            let last = text.rsplit("<project_context>").next().unwrap();
+            assert!(last.contains("hello note"), "{last}");
+            assert!(!last.contains("root:"), "{last}");
+            assert!(!last.contains("top level:"), "{last}");
+        }
+
+        let turn = HarnessTurn {
+            notes: "[harness] job 1 exit 0".into(),
+            user: None,
+        };
+        a.run_harness(turn).await.unwrap();
+        {
+            let calls = calls.lock().unwrap();
+            let text = all_text(&calls[3]);
+            assert_eq!(text.matches("<project_context>").count(), 2, "{text}");
+            assert!(text.contains("[harness] job 1 exit 0"), "{text}");
+        }
+
+        a.cfg.prefetch = false;
+        a.run("third task".into()).await.unwrap();
+        {
+            let calls = calls.lock().unwrap();
+            let text = all_text(&calls[4]);
+            assert_eq!(text.matches("<project_context>").count(), 2, "{text}");
+            assert!(text.contains("third task"), "{text}");
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
     async fn telemetry_records_each_model_step_and_bash_time() {
         let (mut a, root) = temp_agent("telemetry-steps");
+        a.cfg.prefetch = true;
         let (provider, _calls) = ScriptedProvider::new(vec![
             reply(
                 vec![Block::ToolUse {
@@ -5229,6 +5328,7 @@ pub(crate) mod tests {
         assert_eq!((records[0].seq, records[0].turn), (1, 1));
         assert_eq!(records[0].kind, "step");
         assert!(records[0].ok);
+        assert!(records[0].prefetch);
         assert_eq!(records[0].tool_calls, 1);
         assert!(records[0].bash_ms.is_some());
         assert_eq!(

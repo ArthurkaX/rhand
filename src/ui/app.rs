@@ -375,6 +375,7 @@ impl App {
                         match block {
                             MsgBlock::Text(text) => {
                                 if crate::session::is_context_block(text)
+                                    || crate::session::is_prefetch_block(text)
                                     || text.starts_with("[meter] ")
                                     || text.starts_with("[harness] ")
                                     || text.starts_with("Your last reply was cut off")

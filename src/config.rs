@@ -225,6 +225,8 @@ pub struct File {
     stall: Option<u64>,
     /// Maximum seconds a wait may run before the watchdog wakes the model anyway.
     watch_max: Option<u64>,
+    /// Include the project data block in task user messages.
+    prefetch: Option<bool>,
     /// Deprecated: parsed for compatibility with old configs and ignored.
     #[allow(dead_code)]
     default_timeout: Option<u64>,
@@ -259,6 +261,7 @@ impl File {
             react,
             stall,
             watch_max,
+            prefetch,
             default_timeout,
             price
         );
@@ -325,6 +328,8 @@ pub struct Config {
     pub stall: u64,
     /// Maximum seconds a wait may run before the watchdog wakes the model anyway.
     pub watch_max: u64,
+    /// Whether task messages get the project prefetch block (off by default).
+    pub prefetch: bool,
     #[allow(dead_code)] // used by the meter in step 3
     pub price: Option<Price>,
     /// Extra headers sent with every provider request (`[headers]`).
@@ -458,6 +463,7 @@ fn load_layers(
         react: file.react.filter(|&s| s > 0).unwrap_or(10),
         stall: file.stall.filter(|&s| s > 0).unwrap_or(300),
         watch_max: file.watch_max.filter(|&s| s > 0).unwrap_or(1800),
+        prefetch: file.prefetch.unwrap_or(false),
         price,
         headers,
     })
@@ -531,6 +537,7 @@ pub fn test_config() -> Config {
         react: 10,
         stall: 300,
         watch_max: 1800,
+        prefetch: false,
         price: None,
         headers: HeaderMap::new(),
     }
@@ -548,6 +555,22 @@ mod tests {
 
     fn load_file(cfg: &std::path::Path) -> Result<Config> {
         load(Some(cfg.to_path_buf()), None, None)
+    }
+
+    #[test]
+    fn reads_prefetch_and_defaults_to_off() {
+        let default = temp(
+            "prefetch-default.toml",
+            "provider = \"openai\"\nmodel = \"gpt-5\"\napi_key = \"k\"\n",
+        );
+        assert!(!load_file(&default).unwrap().prefetch);
+        let _ = std::fs::remove_file(default);
+        let on = temp(
+            "prefetch-on.toml",
+            "provider = \"openai\"\nmodel = \"gpt-5\"\napi_key = \"k\"\nprefetch = true\n",
+        );
+        assert!(load_file(&on).unwrap().prefetch);
+        let _ = std::fs::remove_file(on);
     }
 
     #[test]

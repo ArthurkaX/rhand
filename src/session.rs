@@ -558,6 +558,11 @@ pub fn is_context_block(text: &str) -> bool {
     text.starts_with("<context>\n")
 }
 
+/// Whether a text block is the project prefetch block added to a task message.
+pub fn is_prefetch_block(text: &str) -> bool {
+    crate::prefetch::is_block(text)
+}
+
 /// Environment and project instructions sent once in the first message of a session.
 pub fn context_block(cwd: &Path) -> String {
     let mut parts = vec![format!(

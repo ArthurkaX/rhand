@@ -25,9 +25,10 @@ const CONTENT_CHARS: usize = 6000;
 const PID_FILE: &str = "rh.pid";
 const SUMMARY_PREFIX: &str = "The conversation history before this point was compacted into the following summary:\n\n<summary>\n";
 
-const CATEGORIES: [(&str, &str); 9] = [
+const CATEGORIES: [(&str, &str); 10] = [
     ("system", "system + tools + прочее"),
     ("context", "<context>-преамбула"),
+    ("prefetch", "project prefetch"),
     ("user", "текст пользователя"),
     ("assistant", "текст модели"),
     ("thinking", "thinking"),
@@ -335,6 +336,9 @@ fn category(role: Role, block: &Block) -> &'static str {
     match block {
         Block::Text(text) if is_summary(text) => "summary",
         Block::Text(text) if role == Role::User && text.starts_with("<context>\n") => "context",
+        Block::Text(text) if role == Role::User && text.starts_with("<project_context>\n") => {
+            "prefetch"
+        }
         Block::Text(_) if role == Role::User => "user",
         Block::Text(_) => "assistant",
         Block::Thinking(_) => "thinking",

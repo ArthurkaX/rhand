@@ -66,6 +66,8 @@ pub struct Step {
     pub tool_calls: u32,
     /// Whether the provider request succeeded.
     pub ok: bool,
+    /// Whether project prefetch was enabled for this session (A/B comparisons).
+    pub prefetch: bool,
     /// Short failure summary when `ok` is false.
     pub error: Option<String>,
 }
@@ -201,6 +203,7 @@ pub struct Summary {
     pub cached: u64,
     pub cache_write: u64,
     pub output: u64,
+    pub prefetch: Option<bool>,
 }
 
 pub fn summarize(records: &[Step]) -> Summary {
@@ -240,6 +243,9 @@ pub fn summarize(records: &[Step]) -> Summary {
         s.cached += step.usage.cache_read;
         s.cache_write += step.usage.cache_write;
         s.output += step.usage.output;
+        if step.kind == "step" {
+            s.prefetch = Some(step.prefetch);
+        }
     }
     if first_n > 0 {
         s.first_delta_avg_ms = Some(first_sum as f64 / first_n as f64);
@@ -283,13 +289,18 @@ fn opt_u64(value: Option<u64>) -> String {
 
 pub fn summary_text(id: &str, meta_title: &str, model: &str, records: &[Step]) -> String {
     let s = summarize(records);
+    let prefetch = match s.prefetch {
+        Some(true) => "on",
+        Some(false) => "off",
+        None => "-",
+    };
     let title = if meta_title.trim().is_empty() {
         String::new()
     } else {
         format!(" \"{}\"", meta_title.trim())
     };
     let mut out = format!(
-        "session {id}{title} · model {model}\n\
+        "session {id}{title} · model {model} · prefetch {prefetch}\n\
          \x20 steps {}/{} ok · failed {} · total {} (model {}, bash {}) · first delta avg {} · reasoning avg {} · generation avg {} · cache {}\n\
          \x20 tokens in {} (cached {}, cache write {}) out {}\n",
         s.steps,
@@ -423,6 +434,7 @@ mod tests {
             },
             tool_calls: 1,
             ok: true,
+            prefetch: true,
             ..Step::default()
         };
         append(&dir, &step).unwrap();
@@ -437,6 +449,7 @@ mod tests {
         assert_eq!(summary.model_ms, 1000);
         assert_eq!(summary.bash_ms, 500);
         assert_eq!(summary.cache_share, Some(0.5));
+        assert_eq!(summary.prefetch, Some(true));
         let text = summary_text("id", "title", "model", &loaded);
         assert!(text.contains("first delta avg 0.20s"), "{text}");
         assert!(text.contains("generation avg 0.00s"), "{text}");
@@ -454,6 +467,7 @@ mod tests {
             seq: 1,
             turn: 1,
             kind: "step".into(),
+            prefetch: false,
             ..Step::default()
         };
         let text = summary_text("id", "", "model", std::slice::from_ref(&step));
@@ -462,6 +476,7 @@ mod tests {
         assert!(text.contains("generation -"), "{text}");
         assert!(text.contains("bash -"), "{text}");
         assert!(text.contains("cache -"), "{text}");
+        assert!(text.contains("prefetch off"), "{text}");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

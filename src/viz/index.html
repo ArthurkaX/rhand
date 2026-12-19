@@ -1,9 +1,9 @@
 <!doctype html>
-<html lang="ru">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>rh-viz — контекст сессий rhand</title>
+<title>rh-viz — rhand session context</title>
 <style>
   :root {
     --bg: #0d1117;
@@ -139,31 +139,31 @@
 <body>
 <header>
   <div class="brand">rh<span>-viz</span></div>
-  <div class="sub">контекст активных сессий rhand</div>
-  <label class="toggle"><input type="checkbox" id="recent"> показать недавние</label>
+  <div class="sub">context of active rhand sessions</div>
+  <label class="toggle"><input type="checkbox" id="recent"> show recent</label>
 </header>
 <div class="layout">
   <aside id="sessions"></aside>
   <main>
-    <div id="empty">Загрузка…</div>
+    <div id="empty">Loading…</div>
     <section id="session" hidden>
       <div id="session-head"></div>
       <div id="threshold-box" class="threshold-box"></div>
       <section class="panel">
-        <h2>Разбивка по типам</h2>
+        <h2>Breakdown by type</h2>
         <div id="stack" class="stack"></div>
         <div id="table-wrap"></div>
         <div id="breakdown-foot" class="foot"></div>
       </section>
       <section class="panel">
-        <h2>Карта по сообщениям</h2>
-        <div class="hint">наведите на блок для подсказки · кликните, чтобы увидеть содержимое</div>
+        <h2>Message map</h2>
+        <div class="hint">hover a block for details · click to see its content</div>
         <div class="map-wrap">
           <div id="map" class="map"></div>
           <div id="tooltip" class="tooltip"></div>
         </div>
         <div class="block-panel">
-          <div id="block-info" class="block-info">Блок не выбран</div>
+          <div id="block-info" class="block-info">No block selected</div>
           <pre id="block-content" class="block-content"></pre>
         </div>
       </section>
@@ -182,10 +182,10 @@ const COLORS = {
   summary: '#db61a2',
 };
 
-const fmt = (n) => new Intl.NumberFormat('ru-RU').format(Number(n || 0));
+const fmt = (n) => new Intl.NumberFormat('en-US').format(Number(n || 0));
 const fmtPct = (p) => (Math.round(Number(p || 0) * 10) / 10).toFixed(1) + '%';
-const fmtTime = (sec) => sec ? new Date(sec * 1000).toLocaleString('ru-RU') : '—';
-const fmtState = (state) => state === 'limit' ? 'порог' : state === 'off' ? 'off' : 'не задан';
+const fmtTime = (sec) => sec ? new Date(sec * 1000).toLocaleString('en-US') : '—';
+const fmtState = (state) => state === 'limit' ? 'limit' : state === 'off' ? 'off' : 'not set';
 
 function el(tag, cls, text) {
   const e = document.createElement(tag);
@@ -224,7 +224,7 @@ function renderSessions() {
   sessionsEl.replaceChildren();
   const visible = visibleSessions();
   if (!visible.length) {
-    sessionsEl.append(el('div', 'empty-small', showRecent ? 'Сессий нет' : 'Нет активных сессий'));
+    sessionsEl.append(el('div', 'empty-small', showRecent ? 'No sessions' : 'No active sessions'));
     return;
   }
   for (const s of visible) {
@@ -232,11 +232,11 @@ function renderSessions() {
     item.type = 'button';
     const top = el('div', 'session-top');
     top.append(el('span', 'dot' + (s.active ? ' active' : '')));
-    top.append(el('span', 'session-title', s.title || '(без названия)'));
+    top.append(el('span', 'session-title', s.title || '(untitled)'));
     item.append(top);
     item.append(el('div', 'session-id', s.id));
     item.append(el('div', 'session-meta',
-      (s.model || '?') + ' · ' + fmt(s.context) + ' tok · ' + fmt(s.turns) + ' ход.'));
+      (s.model || '?') + ' · ' + fmt(s.context) + ' tok · ' + fmt(s.turns) + ' turns'));
     item.addEventListener('click', () => selectSession(s.id));
     sessionsEl.append(item);
   }
@@ -307,9 +307,9 @@ function renderMain() {
     sessionEl.hidden = true;
     emptyEl.hidden = false;
     if (!selected) {
-      emptyEl.textContent = showRecent ? 'Сессий нет' : 'Нет активных сессий · включите «показать недавние»';
+      emptyEl.textContent = showRecent ? 'No sessions' : 'No active sessions · turn on “show recent”';
     } else {
-      emptyEl.textContent = 'Загрузка…';
+      emptyEl.textContent = 'Loading…';
     }
     return;
   }
@@ -326,11 +326,11 @@ function renderHead() {
   headEl.replaceChildren();
   const d = detail;
   const head = el('div', 'session-head');
-  const title = el('h1', '', d.title || '(без названия)');
+  const title = el('h1', '', d.title || '(untitled)');
   head.append(title);
-  head.append(el('span', 'badge' + (d.active ? ' active' : ''), d.active ? '● активна' + (d.pid ? ' · pid ' + d.pid : '') : 'не активна'));
+  head.append(el('span', 'badge' + (d.active ? ' active' : ''), d.active ? '● active' + (d.pid ? ' · pid ' + d.pid : '') : 'inactive'));
   headEl.append(head);
-  headEl.append(el('div', 'session-idline', d.id + ' · обновлена ' + fmtTime(d.updated)));
+  headEl.append(el('div', 'session-idline', d.id + ' · updated ' + fmtTime(d.updated)));
 
   const facts = el('div', 'facts');
   const addFact = (k, v, title) => {
@@ -342,10 +342,10 @@ function renderHead() {
     facts.append(f);
   };
   const u = d.usage || {};
-  addFact('папка', d.cwd || '—', d.cwd);
-  addFact('модель', d.model || '—');
-  addFact('ходов', fmt(d.turns));
-  addFact('context API', fmt(d.context) + ' токенов');
+  addFact('folder', d.cwd || '—', d.cwd);
+  addFact('model', d.model || '—');
+  addFact('turns', fmt(d.turns));
+  addFact('context API', fmt(d.context) + ' tokens');
   addFact('usage', 'in ' + fmt(u.input) + ' · out ' + fmt(u.output) + ' · cache ' + fmt(u.cache_read) + '/' + fmt(u.cache_write));
   headEl.append(facts);
 }
@@ -367,18 +367,18 @@ function renderThreshold() {
     if (pct > 100) fill.classList.add('over');
     else if (pct >= 85) fill.classList.add('warn');
     text.append(document.createTextNode('context '));
-    text.append(el('strong', '', fmt(context) + ' токенов'));
-    text.append(document.createTextNode(' к порогу autocompact '));
+    text.append(el('strong', '', fmt(context) + ' tokens'));
+    text.append(document.createTextNode(' of the autocompact limit '));
     text.append(el('strong', '', fmt(threshold)));
     text.append(document.createTextNode(' — ' + fmtPct(pct)));
     if (pct > 100) {
       text.append(document.createTextNode(' '));
-      text.append(el('span', 'over', '· выше порога'));
+      text.append(el('span', 'over', '· over the limit'));
     }
   } else {
     fill.style.width = '0%';
     text.append(document.createTextNode('context '));
-    text.append(el('strong', '', fmt(context) + ' токенов'));
+    text.append(el('strong', '', fmt(context) + ' tokens'));
     text.append(document.createTextNode(' · autocompact: ' + fmtState(d.autocompact_state)));
   }
   row.append(text);
@@ -391,7 +391,7 @@ function renderBreakdown() {
   const b = detail.breakdown;
   const total = Number(b.total || 0);
   if (total <= 0) {
-    stackEl.append(el('div', 'empty-small', 'контекст пока не измерен'));
+    stackEl.append(el('div', 'empty-small', 'context not measured yet'));
   } else {
     for (const c of b.categories) {
       if (Number(c.tokens) <= 0) continue;
@@ -405,7 +405,7 @@ function renderBreakdown() {
   const table = el('table', 'breakdown');
   const thead = el('thead');
   const hr = el('tr');
-  hr.append(el('th', '', 'Тип'), el('th', '', 'Токены'), el('th', '', 'Доля'));
+  hr.append(el('th', '', 'Type'), el('th', '', 'Tokens'), el('th', '', 'Share'));
   thead.append(hr);
   table.append(thead);
   const tbody = el('tbody');
@@ -422,11 +422,11 @@ function renderBreakdown() {
   }
   table.append(tbody);
   tableWrapEl.append(table);
-  footEl.textContent = 'context из API: ' + fmt(b.context) + ' · сумма блоков транскрипта: ' + fmt(b.block_sum) + ' · всего для долей: ' + fmt(b.total);
+  footEl.textContent = 'context from API: ' + fmt(b.context) + ' · transcript block sum: ' + fmt(b.block_sum) + ' · total for shares: ' + fmt(b.total);
 }
 
 function showTip(ev, b) {
-  tooltipEl.textContent = 'сообщение №' + b.msg + ' (' + b.role + ') · ' + b.label + ' · ' + fmt(b.tokens) + ' токенов';
+  tooltipEl.textContent = 'message #' + b.msg + ' (' + b.role + ') · ' + b.label + ' · ' + fmt(b.tokens) + ' tokens';
   tooltipEl.style.display = 'block';
   moveTip(ev);
 }
@@ -461,7 +461,7 @@ function renderMap() {
   }
   const total = flat.reduce((sum, b) => sum + Number(b.tokens || 0), 0);
   if (!flat.length) {
-    mapEl.append(el('div', 'empty-small', 'История пуста'));
+    mapEl.append(el('div', 'empty-small', 'History is empty'));
     return;
   }
   for (const b of flat) {
@@ -486,7 +486,7 @@ function renderMap() {
 function renderSelectedBlock(forcePanel) {
   if (!selectedBlock) {
     if (forcePanel !== true) {
-      blockInfoEl.textContent = 'Блок не выбран';
+      blockInfoEl.textContent = 'No block selected';
       blockContentEl.textContent = '';
     }
     return;
@@ -498,18 +498,18 @@ function renderSelectedBlock(forcePanel) {
   const b = flat.find((x) => x.msg === selectedBlock.msg && x.index === selectedBlock.index);
   if (!b) {
     if (forcePanel === true) {
-      blockInfoEl.textContent = 'Блок не выбран';
+      blockInfoEl.textContent = 'No block selected';
       blockContentEl.textContent = '';
     }
     return;
   }
   blockInfoEl.replaceChildren();
   blockInfoEl.append(
-    document.createTextNode('сообщение №' + b.msg + ' (' + b.role + ') · '),
+    document.createTextNode('message #' + b.msg + ' (' + b.role + ') · '),
     el('strong', '', b.label),
-    document.createTextNode(' · ' + fmt(b.tokens) + ' токенов' + (b.truncated ? ' · содержимое обрезано' : ''))
+    document.createTextNode(' · ' + fmt(b.tokens) + ' tokens' + (b.truncated ? ' · content truncated' : ''))
   );
-  blockContentEl.textContent = b.content || '(пусто)';
+  blockContentEl.textContent = b.content || '(empty)';
 }
 
 recentEl.addEventListener('change', () => {
@@ -536,7 +536,7 @@ fetch('/api/sessions')
     connectEvents();
   })
   .catch(() => {
-    emptyEl.textContent = 'Сервер недоступен';
+    emptyEl.textContent = 'Server unavailable';
   });
 </script>
 </body>

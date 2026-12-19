@@ -26,16 +26,16 @@ const PID_FILE: &str = "rh.pid";
 const SUMMARY_PREFIX: &str = "The conversation history before this point was compacted into the following summary:\n\n<summary>\n";
 
 const CATEGORIES: [(&str, &str); 10] = [
-    ("system", "system + tools + прочее"),
-    ("context", "<context>-преамбула"),
+    ("system", "system + tools + other"),
+    ("context", "<context> preamble"),
     ("prefetch", "project prefetch"),
-    ("user", "текст пользователя"),
-    ("assistant", "текст модели"),
+    ("user", "user text"),
+    ("assistant", "model text"),
     ("thinking", "thinking"),
-    ("tool_use", "команды bash (ToolUse)"),
-    ("tool_result", "вывод команд (ToolResult)"),
-    ("image", "картинки"),
-    ("summary", "сводка сжатия"),
+    ("tool_use", "bash commands (ToolUse)"),
+    ("tool_result", "command output (ToolResult)"),
+    ("image", "images"),
+    ("summary", "compaction summary"),
 ];
 
 const USAGE: &str = "usage: rh-viz [--port <port>]\n\n\
@@ -325,7 +325,7 @@ fn category_label(key: &str) -> &'static str {
         .iter()
         .find(|(k, _)| *k == key)
         .map(|(_, label)| *label)
-        .unwrap_or("прочее")
+        .unwrap_or("other")
 }
 
 fn is_summary(text: &str) -> bool {

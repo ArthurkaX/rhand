@@ -402,6 +402,7 @@ impl Agent {
         self.persist();
 
         let mut overflow_compacted = false;
+        let mut accumulated = String::new();
         for _ in 1..=self.cfg.max_turns {
             if !overflow_compacted {
                 self.prepare_request();
@@ -522,17 +523,19 @@ impl Agent {
                     blocks,
                 });
                 self.persist();
+                accumulated.push_str(&reply.text());
                 if truncated {
                     continue;
                 }
                 self.emit(Event::Meter(meter));
-                let text = reply.text();
+                let text = accumulated;
                 if text.trim().is_empty() {
                     bail!("model returned an empty reply without calling bash");
                 }
                 return Ok(text);
             }
 
+            accumulated.clear();
             let mut results = Vec::new();
             for (id, input) in tool_uses {
                 results.push(self.run_tool(&id, input).await);
@@ -3485,6 +3488,41 @@ mod tests {
         let last = a.history.last().unwrap();
         assert_eq!(last.role, Role::User);
         assert!(compaction::text(last).starts_with("[harness] turn 1 |"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn truncated_reply_text_is_joined_with_the_final_chunk() {
+        let (mut a, root) = temp_agent("truncated-joined");
+        let (provider, _calls) = ScriptedProvider::new(vec![
+            reply(vec![Block::Text("first ".into())], "max_tokens"),
+            text_reply("second"),
+        ]);
+        a.provider = Box::new(provider);
+        assert_eq!(a.run("task".into()).await.unwrap(), "first second");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn tool_call_discards_truncated_reply_text() {
+        let (mut a, root) = temp_agent("truncated-tool");
+        let (provider, _calls) = ScriptedProvider::new(vec![
+            reply(vec![Block::Text("discarded".into())], "max_tokens"),
+            reply(
+                vec![
+                    Block::Text("calling".into()),
+                    Block::ToolUse {
+                        id: "tu_1".into(),
+                        name: "bash".into(),
+                        input: serde_json::json!({"command": "true"}),
+                    },
+                ],
+                "tool_use",
+            ),
+            text_reply("final"),
+        ]);
+        a.provider = Box::new(provider);
+        assert_eq!(a.run("task".into()).await.unwrap(), "final");
         let _ = std::fs::remove_dir_all(root);
     }
 

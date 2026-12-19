@@ -1,14 +1,31 @@
 # rhand (`rh`)
 
-A coding agent in Rust built on the [Freehand](https://github.com/microsoft/FreeHand) approach: one `bash` tool, a short prompt, a meter after every turn, and the model manages its own context. A few ideas come from [a0lite](https://github.com/agent0ai/a0lite).
+A coding agent for the terminal, written in Rust. You give it a task in a project folder; the model reads, edits and runs things through a single `bash` tool until the task is done.
 
-Status: the MVP from [PLAN.md](PLAN.md) plus per-turn undo.
+## Why
 
-## Build and run
+rhand follows the [Freehand](https://github.com/microsoft/FreeHand) approach: one tool, a short prompt, a meter after every turn (context, tokens, cost, time), and a model that manages its own context. rhand packs that into native binaries and adds a full-screen TUI, resumable sessions, per-turn undo, background jobs with a watchdog, and telemetry. A few ideas come from [a0lite](https://github.com/agent0ai/a0lite). The design principles are in [PLAN.md](PLAN.md).
+
+There is no sandbox or approval step: commands run with your user's permissions.
+
+## Install
+
+You need Linux, `bash`, `git`, Rust 1.100 or newer, and an API key for Anthropic or an OpenAI-compatible service.
 
 ```
+gh repo clone ArthurkaX/rhand && cd rhand    # private: needs access
 cargo build --release
-rh "add a --dry-run flag to the convert command"
+ln -s "$PWD/target/release/rh" ~/.local/bin/rh
+export ANTHROPIC_API_KEY=...                 # or see Configuration
+```
+
+## Use
+
+```
+cd your-project
+rh                                              # full-screen TUI
+rh "add a --dry-run flag to the convert command"   # one task, headless
+rh -c                                           # resume the latest session here
 ```
 
 The model's text, the commands, short output previews and the meter go to stderr; the final answer goes to stdout. Full command output and background job logs are kept in `${XDG_STATE_HOME:-~/.local/state}/rhand/sessions/<timestamp>/`.
@@ -20,6 +37,20 @@ Options: `--config <path>`, `-p, --provider anthropic|openai`, `-m, --model <id>
 `bench/compare.sh NAME TASKS [AUTOCOMPACT]` runs the same tasks through freehand and rh behind logging proxies and prints what each sent (needs `local-proxy` on :18080; runs go to `~/Scratch/rhand/bench/`).
 
 `bench/prefetch-ab.sh NAME TASKS [CONFIG]` runs the tasks with prefetch on/off and compares telemetry (`CHECK=...` runs a quality check).
+
+## Repository layout
+
+| Path | Contents |
+|---|---|
+| `src/main.rs`, `src/config.rs` | the `rh` command line and layered configuration |
+| `src/agent/` | the agent loop, background jobs, session handling |
+| `src/llm/` | Anthropic and OpenAI-compatible providers, SSE |
+| `src/runtime/` | `bash` in a PTY, events, the command watchdog |
+| `src/ui/` | the TUI, the line REPL, Markdown rendering |
+| `src/util/` | clipboard, base64 and text helpers |
+| `src/*.rs` | history, sessions, compaction, prefetch, snapshots (undo), telemetry, the meter |
+| `src/bin/rh_viz.rs`, `src/viz/` | the `rh-viz` web monitor |
+| `bench/` | scripts that compare rh with freehand and prefetch on with off |
 
 ## Interactive mode
 

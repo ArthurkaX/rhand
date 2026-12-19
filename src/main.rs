@@ -264,28 +264,45 @@ async fn real_main() -> Result<()> {
     let headless: Result<()> = async {
         let answer = agent.run(task).await?;
         print_answer(&answer);
-        loop {
-            agent.poll_jobs();
-            if !agent.has_running_jobs() && !agent.has_pending_events() {
-                break;
-            }
-            if !agent.has_pending_events()
-                && !agent.wait_for_job_event(agent.background_timeout()).await
-            {
-                break;
-            }
-            let Some(turn) = agent.take_harness_turn(None) else {
-                break;
-            };
-            let answer = agent.run_harness(turn).await?;
-            print_answer(&answer);
-        }
-        Ok(())
+        follow_headless(&mut agent, MAX_HEADLESS_WAKES).await
     }
     .await;
     agent.report_jobs();
     agent.shutdown_jobs();
     headless
+}
+
+/// Automatic wakes allowed per headless run; observing foreground output
+/// forever is what TUI and REPL are for.
+const MAX_HEADLESS_WAKES: u32 = 50;
+
+/// Runs harness turns for background events until none are left or the limit
+/// of automatic wakes is reached.
+async fn follow_headless(agent: &mut agent::Agent, limit: u32) -> Result<()> {
+    let mut wakes = 0u32;
+    loop {
+        agent.poll_jobs();
+        if !agent.has_running_jobs() && !agent.has_pending_events() {
+            break;
+        }
+        if !agent.has_pending_events()
+            && !agent.wait_for_job_event(agent.background_timeout()).await
+        {
+            break;
+        }
+        if wakes >= limit {
+            bail!(
+                "headless stopped after {wakes} automatic wake-ups; background jobs were stopped"
+            );
+        }
+        let Some(turn) = agent.take_harness_turn(None) else {
+            break;
+        };
+        wakes += 1;
+        let answer = agent.run_harness(turn).await?;
+        print_answer(&answer);
+    }
+    Ok(())
 }
 
 /// Prints the final answer to stdout, keeping streamed-log line formatting intact.
@@ -375,5 +392,33 @@ mod tests {
     #[test]
     fn rejects_unknown_flags() {
         assert!(parse(&["--nope"]).is_err());
+    }
+
+    #[tokio::test]
+    async fn headless_stops_after_the_wake_limit() {
+        let (mut agent, root) = agent::tests::agent_with_replies("wake-limit", &["one", "two"]);
+        agent.queue_test_events(3);
+        let err = follow_headless(&mut agent, 2).await.unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("2 automatic wake-ups"), "{message}");
+        assert!(
+            message.contains("background jobs were stopped"),
+            "{message}"
+        );
+        assert!(agent.test_history_has_text("one"));
+        assert!(agent.test_history_has_text("two"));
+        assert!(agent.has_pending_events());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn headless_finishes_at_the_wake_limit_without_more_events() {
+        let (mut agent, root) = agent::tests::agent_with_replies("wake-exact", &["one", "two"]);
+        agent.queue_test_events(2);
+        follow_headless(&mut agent, 2).await.unwrap();
+        assert!(!agent.has_pending_events());
+        assert!(agent.test_history_has_text("one"));
+        assert!(agent.test_history_has_text("two"));
+        let _ = std::fs::remove_dir_all(root);
     }
 }

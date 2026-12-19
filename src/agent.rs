@@ -230,6 +230,8 @@ pub struct Agent {
     saved_len: usize,
     /// Whether an edited transcript has not yet been accepted by the API.
     edited_pending: bool,
+    #[cfg(test)]
+    test_events_after_turn: u32,
 }
 
 impl Agent {
@@ -345,6 +347,8 @@ impl Agent {
             transcript_sha,
             saved_len,
             edited_pending,
+            #[cfg(test)]
+            test_events_after_turn: 0,
         };
         // Resuming marks the session as the newest and records the model in use.
         agent.persist();
@@ -378,7 +382,14 @@ impl Agent {
         if blocks.is_empty() {
             blocks.push(Block::Text(String::new()));
         }
-        self.run_input(label, blocks).await
+        let answer = self.run_input(label, blocks).await;
+        #[cfg(test)]
+        if answer.is_ok() && self.test_events_after_turn > 0 {
+            self.test_events_after_turn -= 1;
+            self.job_notices
+                .push("[harness] test background event".into());
+        }
+        answer
     }
 
     async fn run_input(&mut self, label: String, mut blocks: Vec<Block>) -> Result<String> {
@@ -1908,6 +1919,24 @@ impl Agent {
         self.job_notices.push(note.to_string());
     }
 
+    #[cfg(test)]
+    pub(crate) fn queue_test_events(&mut self, count: u32) {
+        if count > 0 {
+            self.job_notices
+                .push("[harness] test background event".into());
+            self.test_events_after_turn = count - 1;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_history_has_text(&self, text: &str) -> bool {
+        self.history.iter().any(|msg| {
+            msg.blocks
+                .iter()
+                .any(|block| matches!(block, Block::Text(t) if t == text))
+        })
+    }
+
     /// Whether a background job event is waiting for the model.
     pub fn has_pending_events(&self) -> bool {
         !self.job_notices.is_empty()
@@ -2809,7 +2838,7 @@ fn thinking_text(reply: &Reply) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn agent() -> Agent {
@@ -2846,6 +2875,7 @@ mod tests {
             transcript_sha: String::new(),
             saved_len: 0,
             edited_pending: false,
+            test_events_after_turn: 0,
         }
     }
 
@@ -4979,5 +5009,13 @@ mod tests {
         assert!(!content.contains("[running "), "{content}");
         drop(a);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    pub(crate) fn agent_with_replies(name: &str, replies: &[&str]) -> (Agent, PathBuf) {
+        let (mut a, root) = temp_agent(name);
+        let steps = replies.iter().map(|text| text_reply(text)).collect();
+        let (provider, _calls) = ScriptedProvider::new(steps);
+        a.provider = Box::new(provider);
+        (a, root)
     }
 }

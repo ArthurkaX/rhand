@@ -360,7 +360,7 @@ impl File {
             eprintln!("[rh] warning: compact_at is ignored; use autocompact = 300000 or \"off\"");
         }
         let autocompact = self.autocompact.and_then(Autocompact::threshold);
-        let compact_on_task_at = self.compact_on_task_at.unwrap_or(0.75);
+        let compact_on_task_at = self.compact_on_task_at.unwrap_or(0.4);
         if !compact_on_task_at.is_finite() || compact_on_task_at <= 0.0 || compact_on_task_at > 1.0
         {
             bail!(
@@ -569,7 +569,7 @@ pub fn test_config() -> Config {
         max_tokens: 32_000,
         effort: Some("high".into()),
         compact_effort: None,
-        compact_on_task_at: 0.75,
+        compact_on_task_at: 0.4,
         theme: None,
         context_window: 1_000_000,
         autocompact: None,
@@ -867,7 +867,7 @@ mod tests {
             "compact-on-task-default.toml",
             "provider = \"openai\"\nmodel = \"gpt-5\"\napi_key = \"k\"\n",
         );
-        assert_eq!(load_file(&default).unwrap().compact_on_task_at, 0.75);
+        assert_eq!(load_file(&default).unwrap().compact_on_task_at, 0.4);
         let _ = std::fs::remove_file(default);
         for (name, value, expected) in [
             ("compact-on-task-half.toml", "0.5", 0.5),

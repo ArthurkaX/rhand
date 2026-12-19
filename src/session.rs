@@ -78,6 +78,8 @@ pub struct Meta {
     /// Autocompact setting the session runs with (absent in older sessions).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub autocompact: Option<Autocompact>,
+    /// A turn was started and has not produced a final answer yet.
+    pub unfinished_turn: bool,
 }
 
 impl Meta {
@@ -108,6 +110,7 @@ impl Meta {
             transcript_edit_pending: false,
             effort: None,
             autocompact: None,
+            unfinished_turn: false,
         }
     }
 }

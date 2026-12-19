@@ -438,6 +438,7 @@ impl Agent {
             role: Role::User,
             blocks,
         });
+        self.meta.unfinished_turn = true;
         self.persist();
 
         let mut on_task_compact = on_task_compact;
@@ -588,6 +589,10 @@ impl Agent {
                     role: Role::User,
                     blocks,
                 });
+                accumulated.push_str(&reply.text());
+                if !truncated && !accumulated.trim().is_empty() {
+                    self.meta.unfinished_turn = false;
+                }
                 self.persist();
                 self.record_telemetry(
                     "step",
@@ -599,7 +604,6 @@ impl Agent {
                     0,
                     None,
                 );
-                accumulated.push_str(&reply.text());
                 if truncated {
                     continue;
                 }
@@ -1857,6 +1861,9 @@ impl Agent {
 
     /// Whether the last substantive message is an assistant answer with no tool call.
     fn previous_work_finished(&self) -> bool {
+        if self.meta.unfinished_turn {
+            return false;
+        }
         for msg in self.history.iter().rev() {
             match msg.role {
                 Role::Assistant => {
@@ -2574,6 +2581,7 @@ impl Agent {
         meta.context = self.last_context;
         meta.usage = self.total;
         meta.transcript_edit_pending = self.edited_pending;
+        meta.unfinished_turn = self.meta.unfinished_turn;
         let sha = session::save_transcript(&session.dir, &self.history)?;
         meta.transcript_sha = sha.clone();
         session::save_meta(&session.dir, &meta)?;
@@ -2634,6 +2642,7 @@ impl Agent {
             bail!("the message at {at} is not one you sent");
         };
         self.history.truncate(at);
+        self.meta.unfinished_turn = false;
         self.turns_done = self
             .history
             .iter()
@@ -5929,6 +5938,177 @@ pub(crate) mod tests {
         let saved = session::load_transcript(&a.session.dir).unwrap();
         assert_eq!(saved.len(), len);
         assert_eq!(compaction::text(saved.last().unwrap()), "ESCAPED_TASK");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    fn set_on_task_limit(a: &mut Agent, context: u64, threshold: u64) {
+        a.last_context = context;
+        a.measured_at = a.history.len();
+        a.cfg.autocompact = Some(threshold);
+        a.cfg.context_window = 1_000_000;
+        a.cfg.compact_on_task_at = 0.75;
+    }
+
+    struct HangingProvider;
+
+    impl Provider for HangingProvider {
+        fn complete<'a>(
+            &'a self,
+            _system: &'a str,
+            _tool_description: &'a str,
+            _history: &'a [Msg],
+            _options: RequestOptions,
+            _progress: &'a mut dyn FnMut(Progress<'_>),
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Reply>> + 'a>> {
+            Box::pin(async {
+                std::future::pending::<()>().await;
+                unreachable!()
+            })
+        }
+    }
+
+    fn reload_agent(a: &Agent) -> Agent {
+        let loaded = session::load_transcript(&a.session.dir).unwrap();
+        let meta = session::load_meta(&a.session.dir).unwrap();
+        let cfg = a.cfg.clone();
+        let session = Session {
+            dir: a.session.dir.clone(),
+        };
+        let cwd = a.cwd.clone();
+        Agent::resume(
+            cfg,
+            reqwest::Client::new(),
+            session,
+            cwd,
+            meta,
+            loaded,
+            Box::new(crate::events::Null),
+        )
+        .unwrap()
+    }
+
+    async fn completed_run(a: &mut Agent) {
+        let answer = format!("old answer {}", "a".repeat(100_000));
+        let (provider, _calls) = ScriptedProvider::new(vec![text_reply(&answer)]);
+        a.provider = Box::new(provider);
+        assert_eq!(a.run("OLD_TASK".into()).await.unwrap(), answer);
+    }
+
+    async fn cancelled_harness_turn(a: &mut Agent, turn: HarnessTurn) {
+        a.provider = Box::new(HangingProvider);
+        let outcome = tokio::time::timeout(Duration::from_millis(30), a.run_harness(turn)).await;
+        assert!(outcome.is_err(), "the harness turn was cancelled");
+        a.interrupt_turn();
+    }
+
+    async fn assert_next_task_does_not_compact(a: &mut Agent, task: &str, name: &str) {
+        let (provider, calls) = ScriptedProvider::new(vec![
+            text_reply("next answer"),
+            text_reply("SUMMARY_MUST_NOT_RUN"),
+        ]);
+        a.provider = Box::new(provider);
+        assert_eq!(a.run(task.into()).await.unwrap(), "next answer", "{name}");
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 1, "{name}: the unfinished work was compacted");
+        assert!(!all_text(&calls[0]).contains("<next-task>"), "{name}");
+    }
+
+    #[tokio::test]
+    async fn interrupted_harness_turn_is_not_finished_work_even_after_reload() {
+        for (name, user) in [
+            (
+                "fix-harness-user",
+                Some(UserMessage::text("INTERRUPTED_USER_TASK")),
+            ),
+            ("fix-harness-no-user", None),
+        ] {
+            let (mut a, root) = temp_agent(name);
+            completed_run(&mut a).await;
+            cancelled_harness_turn(
+                &mut a,
+                HarnessTurn {
+                    notes: "[harness] job 1 exit 0".into(),
+                    user,
+                },
+            )
+            .await;
+            set_on_task_limit(&mut a, 80_000, 100_000);
+            a.save_meta_only();
+            let mut reloaded = reload_agent(&a);
+            assert_next_task_does_not_compact(&mut a, "AFTER_INTERRUPT", name).await;
+            assert_next_task_does_not_compact(
+                &mut reloaded,
+                "AFTER_RELOAD",
+                &format!("{name}-reload"),
+            )
+            .await;
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
+
+    #[tokio::test]
+    async fn harness_provider_error_is_not_finished_work_even_after_reload() {
+        for (name, user) in [
+            (
+                "fix-harness-error-user",
+                Some(UserMessage::text("ERROR_USER_TASK")),
+            ),
+            ("fix-harness-error-no-user", None),
+        ] {
+            let (mut a, root) = temp_agent(name);
+            completed_run(&mut a).await;
+            let (provider, _calls) = ScriptedProvider::new(vec![Err("provider is down".into())]);
+            a.provider = Box::new(provider);
+            let turn = HarnessTurn {
+                notes: "[harness] job 1 exit 0".into(),
+                user,
+            };
+            let error = a.run_harness(turn).await.unwrap_err();
+            assert!(format!("{error:#}").contains("provider is down"), "{name}");
+            set_on_task_limit(&mut a, 80_000, 100_000);
+            a.save_meta_only();
+            let mut reloaded = reload_agent(&a);
+            assert_next_task_does_not_compact(&mut a, "AFTER_ERROR", name).await;
+            assert_next_task_does_not_compact(
+                &mut reloaded,
+                "AFTER_RELOAD",
+                &format!("{name}-reload"),
+            )
+            .await;
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
+
+    #[tokio::test]
+    async fn finished_turn_with_meter_and_note_still_compacts() {
+        let (mut a, root) = temp_agent("fix-finished-meter-note");
+        let answer = format!("old answer {}", "a".repeat(100_000));
+        let (provider, _calls) = ScriptedProvider::new(vec![text_reply(&answer)]);
+        a.provider = Box::new(provider);
+        let turn = HarnessTurn {
+            notes: "[harness] job 1 exit 0".into(),
+            user: Some(UserMessage::text("OLD_HARNESS_TASK")),
+        };
+        assert_eq!(a.run_harness(turn).await.unwrap(), answer);
+        assert!(
+            a.history
+                .iter()
+                .any(|msg| compaction::text(msg).starts_with("[harness] turn "))
+        );
+        set_on_task_limit(&mut a, 80_000, 100_000);
+        a.note("[harness] job 2 exit 0");
+        a.flush_notes();
+        let (provider, calls) =
+            ScriptedProvider::new(vec![text_reply("short summary"), text_reply("done")]);
+        a.provider = Box::new(provider);
+        assert_eq!(a.run("NEXT_TASK".into()).await.unwrap(), "done");
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 2, "the finished work must be compacted");
+        assert!(
+            all_text(&calls[0]).contains("<next-task>\nNEXT_TASK\n</next-task>"),
+            "{}",
+            all_text(&calls[0])
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 

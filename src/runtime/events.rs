@@ -17,6 +17,11 @@ pub struct Meter {
     /// Prompt tokens of the last request, the `context` freehand shows the model.
     pub prompt: u64,
     pub window: u64,
+    /// Share of the current request's prompt served from cache; `None` when unknown.
+    pub cache: Option<f64>,
+    /// Current cached tokens over the previous request's full prompt, capped at
+    /// 100%; `None` when either request's usage is unknown.
+    pub reuse: Option<f64>,
     pub total: Usage,
     pub cost: Option<f64>,
     pub elapsed: Duration,
@@ -78,6 +83,11 @@ pub enum Event {
         command: String,
         description: Option<String>,
         detach: bool,
+    },
+    /// The explicit local image path requested by this bash call, before ToolStart.
+    ToolImage {
+        n: u32,
+        path: String,
     },
     /// The tail of a running command's output, for the activity line.
     ToolOutput {
@@ -189,6 +199,7 @@ impl Sink for Headless {
             } => {
                 eprintln!("#{n} $ {command}{}", if detach { " [detach]" } else { "" });
             }
+            Event::ToolImage { .. } => {}
             Event::ToolOutput { .. } => {}
             Event::Watch { .. } => {}
             Event::Retry { text, .. } => eprintln!("[rh] {text}"),

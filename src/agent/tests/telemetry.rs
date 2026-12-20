@@ -158,3 +158,117 @@ async fn cancelled_request_is_not_recorded_in_telemetry() {
     );
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[tokio::test]
+async fn telemetry_keeps_local_prefix_hashes_without_content_and_separate_from_cache_hits() {
+    let (mut a, root) = temp_agent("telemetry-prefix");
+    let secret = "SECRET_TOKEN_7f3a9c";
+    let (provider, _calls) = ScriptedProvider::new(vec![
+        reply(
+            vec![Block::ToolUse {
+                id: "tu_1".into(),
+                name: "bash".into(),
+                input: serde_json::json!({"command": "true", "description": "run true"}),
+            }],
+            "tool_use",
+        ),
+        text_reply("done"),
+    ]);
+    a.provider = Box::new(provider);
+    assert_eq!(a.run(format!("task {secret}")).await.unwrap(), "done");
+
+    let records = telemetry::load(&a.session.dir);
+    assert_eq!(records.len(), 2);
+    let first = records[0]
+        .local_prefix
+        .as_ref()
+        .expect("local prefix recorded");
+    assert_eq!(first.total.len(), 16);
+    assert_eq!(
+        records[0]
+            .local_prefix_change
+            .as_ref()
+            .unwrap()
+            .previous_seq,
+        None
+    );
+    let second = records[1].local_prefix.as_ref().unwrap();
+    assert_eq!(second.total.len(), 16);
+    let change = records[1].local_prefix_change.as_ref().unwrap();
+    assert_eq!(change.previous_seq, Some(1));
+    assert_eq!(change.common_messages, 1);
+    assert_eq!(change.first_changed_message, None);
+    assert!(change.append_only);
+    assert_eq!(records[0].cache_share, Some(0.0));
+    assert_eq!(
+        records[1].cache_share,
+        Some(0.0),
+        "an unchanged local prefix is not a provider cache hit"
+    );
+    let raw = std::fs::read_to_string(telemetry::path(&a.session.dir)).unwrap();
+    assert!(
+        !raw.contains(secret),
+        "telemetry must not leak message content: {raw}"
+    );
+    assert!(
+        !raw.contains("\"messages\""),
+        "telemetry must not store the per-message hash array: {raw}"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn meter_carries_current_cache_share_and_previous_prompt_reuse() {
+    struct MeterSink(Arc<Mutex<Vec<crate::runtime::events::Meter>>>);
+    impl Sink for MeterSink {
+        fn emit(&mut self, event: Event) {
+            if let Event::Meter(meter) = event {
+                self.0.lock().unwrap().push(meter);
+            }
+        }
+    }
+    let (mut a, root) = temp_agent("telemetry-meter");
+    let meters = Arc::new(Mutex::new(Vec::new()));
+    a.sink = Arc::new(Mutex::new(Box::new(MeterSink(Arc::clone(&meters)))));
+    let tool_step = Reply {
+        blocks: vec![Block::ToolUse {
+            id: "tu_1".into(),
+            name: "bash".into(),
+            input: serde_json::json!({"command": "true", "description": "run true"}),
+        }],
+        stop_reason: Some("tool_use".into()),
+        usage: Usage {
+            input: 10,
+            output: 5,
+            cache_read: 0,
+            cache_write: 0,
+            cache_read_known: true,
+        },
+    };
+    let answer = Reply {
+        blocks: vec![Block::Text("done".into())],
+        stop_reason: Some("end_turn".into()),
+        usage: Usage {
+            input: 2,
+            output: 5,
+            cache_read: 8,
+            cache_write: 0,
+            cache_read_known: true,
+        },
+    };
+    let (provider, _calls) = ScriptedProvider::new(vec![Ok(tool_step), Ok(answer)]);
+    a.provider = Box::new(provider);
+    assert_eq!(a.run("task".into()).await.unwrap(), "done");
+
+    let meters = meters.lock().unwrap();
+    assert_eq!(meters.len(), 2);
+    assert_eq!(meters[0].cache, Some(0.0), "real zero is not unknown");
+    assert_eq!(meters[0].reuse, None, "no previous request yet");
+    assert_eq!(meters[1].cache, Some(0.8));
+    assert_eq!(
+        meters[1].reuse,
+        Some(0.8),
+        "8 cached tokens of the previous 10-token prompt"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}

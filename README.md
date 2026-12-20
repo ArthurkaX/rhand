@@ -85,8 +85,15 @@ Options: `--config <path>`, `-p, --provider anthropic|openai`, `-m, --model <id>
 ──────────────────────────────────────────────────────────────────────────────
  › fix the failing test
 ──────────────────────────────────────────────────────────────────────────────
- claude-opus-5-5 · high   ? for shortcuts     context ━━━━━━━━━━━━ 2% · turn 5
+ claude-opus-5-5 · high   ? for shortcuts     context 133k/1M · compact 44% · cache 99.2% · reuse 99.9% · turn 5
 ```
+
+The footer diagnostics are always on: `context` is the occupied prompt+output
+window, `compact` is the share of the autocompact threshold, `cache` is the
+cached share of the current request's input, and `reuse` is current cached
+tokens over the previous request's full input (capped at 100%). Unknown values
+(including a provider omitting its cached-token field) show `-` rather than a
+fake zero, and trailing parts are dropped on narrow terminals.
 
 A turn is a thread: your message on a band, the reply and its tools as `├─`
 branches, and a `╰─ ✓ Worked for 1.2s` (or `Interrupted` / `error`) at the end.
@@ -117,10 +124,17 @@ others Ctrl-Enter may arrive as plain Enter). Big pastes become
 `[Pasted text #N +M lines]` placeholders, are removed whole and expand on send.
 Pasted images become `[Image #N]` markers with 6x3-cell thumbnails above the
 input (removing the marker removes its thumbnail), and history shows thumbnails
-for image blocks, including after `/resume`. Click a thumbnail or press Alt-I to
-open the full-screen viewer; ↑/↓ or ←/→ switches images, the mouse wheel or
-`+`/`-` zooms, `0` fits, and Esc closes the viewer without interrupting the
-agent. Terminals that advertise Kitty graphics (Ghostty, Kitty, WezTerm, herdr)
+for image blocks, including after `/resume`. Tool results also show a thumbnail
+under the command result when a successful `bash` call saves a `grim` screenshot
+or reads an image with `tesseract` or Python's `PIL.Image.open`, both live and
+when an older session is resumed; the same local image is shown only once.
+Pass the `image` argument to `bash` with a local file path to show any screenshot
+or local image explicitly. Only regular local PNG, JPEG, GIF, WebP or BMP files
+within the image limits are read, detection parses the call's command and
+argument without running anything or scanning command output, and the image is
+never sent to the provider. Click a thumbnail or press Alt-I to open the
+full-screen viewer; ↑/↓ or ←/→ switches images, the mouse wheel or `+`/`-` zooms,
+`0` fits, and Esc closes the viewer without interrupting the agent. Terminals that advertise Kitty graphics (Ghostty, Kitty, WezTerm, herdr)
 get native images; everywhere else uses coloured half-block characters. Set
 `RH_IMAGE_PROTOCOL=kitty` or `RH_IMAGE_PROTOCOL=halfblocks` to force one. Images
 are limited to 12 MiB, 8192x8192 and 9 million pixels, decoding is bounded, and
@@ -283,6 +297,8 @@ Other keys: `prefetch` (project context block in task messages; on by default; `
 
 Every provider request appends one JSON line to `<session>/telemetry.jsonl` (fields and approximations are documented in `src/telemetry.rs`). `rh --stats [session-id ...]` prints per-step and aggregate timings. Optional values are `null`/`-` when unobserved, distinct from a real zero.
 
+Each request also records `local_prefix` (SHA-256 of the top-level `system`, `tools` and `options` components plus the final digest) and `local_prefix_change`, the local diff against the previous request held in memory that names changed components and the first changed message. The per-message prefix array is not written to disk, so telemetry grows linearly with steps; only digests leave the process, never message text, tool arguments or secrets, and the sent request is unchanged. This local comparison is diagnostic and separate from real provider cache hits (`usage`/`cache_share`): an unchanged prefix can still have zero cached tokens.
+
 ## Project prefetch
 
 On by default; `prefetch = false` disables it. It adds a `<project_context>` block to task messages: `git status -sb` and the top-level tree once for the session's first message, and excerpts of files mentioned in the task in any message (including the first). The block is capped at 24,000 bytes and excludes secrets, binaries, symlinks and paths outside the project; it is hidden in the TUI/rewind and shown separately by `rh-viz`.
@@ -305,3 +321,5 @@ removed on exit.
 `bash` with `command`, `description` (shown to the person instead of the command) and `job`. Every call is a fresh `bash -lc` in a PTY, so shell state does not persist; a command still running keeps running in the background (output in `jobs/jobN.log`). With `watch = true` the rule-based watchdog returns control on input, failure, readiness, stall or `watch_max`; with `watch = false` it returns every `check_interval` seconds. Old `check_s` and `timeout_s` arguments are ignored. The result ends with `[exit N, X.Xs]`, and after each turn a `[harness]` line gives the turn, context size, tokens, cost and time. The model manages its context by editing `transcript.json` itself; autocompaction is the fallback.
 
 `background: true` starts a long-running server, watcher or parallel build as job N and returns at once (`[started job N pgid P; log PATH]`); `wake_on_output: true` wakes the model with new output after 1 s of silence (up to ~2 KB per note, the rest in the log), and input/failure rules wake it even between turns. A background watcher loop is acceptable only with `background: true`; infinite loops in the foreground are still a bad idea.
+
+`image` names a local image file (PNG, JPEG, GIF, WebP or BMP, up to 12 MiB, 8192x8192 and 9 million pixels) to show as a thumbnail under the call's result; the system prompt tells the model to pass every screenshot this way. A call can also show an image with no command, and a command that succeeds is checked for `grim` output paths and `tesseract`/PIL image inputs automatically so existing sessions get thumbnails on resume too. The image stays local in the interface and is never added to the provider history.

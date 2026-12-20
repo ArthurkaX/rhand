@@ -24,8 +24,7 @@ use crate::snapshots::Snapshots;
 use crate::ui::feed::{Feed, Item, NoticeKind, Receipt};
 use crate::ui::format;
 use crate::ui::format::{
-    bar_width, code_blocks, duration, label_text, levels_text, send_to_clipboard, tokens_text,
-    tool_result,
+    code_blocks, duration, label_text, levels_text, send_to_clipboard, tokens_text, tool_result,
 };
 use crate::ui::image::{self, ImageRef};
 use crate::ui::input::{self, Completion, Editor, History};
@@ -40,6 +39,7 @@ use crate::ui::theme;
 mod images;
 mod nav;
 mod render;
+mod replay;
 mod text;
 use text::{find_matches, to_text_line};
 #[cfg(test)]
@@ -170,6 +170,8 @@ pub struct App {
     provider: String,
     window: u64,
     context: u64,
+    cache: Option<f64>,
+    reuse: Option<f64>,
     turn: u32,
     title: String,
     feed: Feed,
@@ -240,6 +242,10 @@ pub struct App {
     image_store: image::ImageStore,
     image_hits: Vec<image::Hit>,
     image_placements: Vec<image::Placement>,
+    /// Explicit image paths queued by ToolImage events until their call starts.
+    pending_tool_images: HashMap<u32, String>,
+    /// Local images already shown for tool results, to avoid duplicate thumbnails.
+    tool_images_seen: Vec<ImageRef>,
 }
 
 impl App {
@@ -256,6 +262,8 @@ impl App {
             provider: String::new(),
             window,
             context: 0,
+            cache: None,
+            reuse: None,
             turn: 0,
             title: String::new(),
             feed: Feed::default(),
@@ -307,6 +315,8 @@ impl App {
             image_store: image::ImageStore::default(),
             image_hits: Vec::new(),
             image_placements: Vec::new(),
+            pending_tool_images: HashMap::new(),
+            tool_images_seen: Vec::new(),
         }
     }
 
@@ -350,6 +360,8 @@ impl App {
         self.cwd = meta.cwd.clone();
         self.history.set_cwd(&self.cwd);
         self.context = meta.context;
+        self.cache = None;
+        self.reuse = None;
         self.turn = meta.turns;
         self.title = meta.title.clone();
         self.warned_pct = 0;
@@ -365,6 +377,8 @@ impl App {
         self.image_store.clear();
         self.image_hits.clear();
         self.image_placements.clear();
+        self.pending_tool_images.clear();
+        self.tool_images_seen.clear();
         if matches!(self.overlay, Overlay::Image(_)) {
             self.overlay = Overlay::None;
         }
@@ -375,143 +389,6 @@ impl App {
         self.feed.clear();
         self.attach(dir, meta);
         self.replay(history);
-    }
-
-    /// Draws a provider history the way it happened: tasks, answers, tools.
-    pub(super) fn replay(&mut self, history: &[Msg]) {
-        self.replies.clear();
-        self.current_reply.clear();
-        let mut pending: HashMap<String, (String, Option<String>, bool)> = HashMap::new();
-        let mut in_turn = false;
-        let mut image_no = 0u32;
-        for msg in history {
-            match msg.role {
-                Role::User => {
-                    let mut display = String::new();
-                    let mut compacted = false;
-                    let mut images = Vec::new();
-                    for block in &msg.blocks {
-                        match block {
-                            MsgBlock::Text(text) => {
-                                if crate::session::is_context_block(text)
-                                    || crate::session::is_prefetch_block(text)
-                                    || text.starts_with("[meter] ")
-                                    || text.starts_with("[harness] ")
-                                    || text.starts_with("Your last reply was cut off")
-                                {
-                                    continue;
-                                }
-                                if compaction::is_summary_message(text)
-                                    || text.starts_with("Summary of the work so far:")
-                                {
-                                    compacted = true;
-                                    continue;
-                                }
-                                display.push_str(text);
-                            }
-                            MsgBlock::Image { media_type, data } => {
-                                image_no += 1;
-                                display.push_str(&format!("[Image #{image_no}]"));
-                                images.push(ImageRef::from_base64(media_type.clone(), data));
-                            }
-                            MsgBlock::ToolResult {
-                                id,
-                                n,
-                                content,
-                                is_error,
-                            } => {
-                                let (command, description, detach) =
-                                    pending.remove(id).unwrap_or_default();
-                                let result = tool_result(content, *n, *is_error);
-                                self.feed.start_tool(*n, command, description, detach);
-                                self.feed.finish_tool(*n, result);
-                            }
-                            _ => {}
-                        }
-                    }
-                    if compacted {
-                        self.notice("context compacted");
-                    }
-                    if !display.is_empty() {
-                        if in_turn {
-                            self.feed.push(Item::Receipt {
-                                receipt: Receipt::Done,
-                                elapsed: Duration::ZERO,
-                            });
-                        }
-                        self.feed.push(Item::User(display));
-                        if !images.is_empty() {
-                            self.feed.push(Item::Images(images));
-                        }
-                        in_turn = true;
-                    }
-                }
-                Role::Assistant => {
-                    let mut images = Vec::new();
-                    for block in &msg.blocks {
-                        match block {
-                            MsgBlock::Text(text) => {
-                                if !text.trim().is_empty() {
-                                    self.replies.push(text.clone());
-                                    self.feed.push(Item::Assistant {
-                                        text: text.clone(),
-                                        done: true,
-                                    });
-                                }
-                            }
-                            MsgBlock::Thinking(value) => {
-                                if let Some(text) = value.get("thinking").and_then(|v| v.as_str()) {
-                                    self.add_thinking(text);
-                                }
-                            }
-                            MsgBlock::ToolUse { id, input, .. } => {
-                                let command = input
-                                    .get("command")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("")
-                                    .to_string();
-                                let description = input
-                                    .get("description")
-                                    .and_then(|v| v.as_str())
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty())
-                                    .map(str::to_string);
-                                let detach = input
-                                    .get("detach")
-                                    .and_then(|v| v.as_bool())
-                                    .unwrap_or(false);
-                                pending.insert(id.clone(), (command, description, detach));
-                            }
-                            MsgBlock::ToolResult {
-                                id,
-                                n,
-                                content,
-                                is_error,
-                            } => {
-                                let (command, description, detach) =
-                                    pending.remove(id).unwrap_or_default();
-                                let result = tool_result(content, *n, *is_error);
-                                self.feed.start_tool(*n, command, description, detach);
-                                self.feed.finish_tool(*n, result);
-                            }
-                            MsgBlock::Image { media_type, data } => {
-                                images.push(ImageRef::from_base64(media_type.clone(), data));
-                            }
-                        }
-                    }
-                    if !images.is_empty() {
-                        self.feed.push(Item::Images(images));
-                    }
-                }
-            }
-        }
-        if in_turn {
-            self.feed.push(Item::Receipt {
-                receipt: Receipt::Done,
-                elapsed: Duration::ZERO,
-            });
-        }
-        self.next_image = image_no;
     }
 
     /// One warning when the context passes 85%, again only after it grows.
@@ -1042,10 +919,15 @@ impl App {
                     command: command.clone(),
                     started: Instant::now(),
                 };
+                let image = self.pending_tool_images.remove(&n);
                 // A detached job gets its own line when it starts; it never finishes.
                 if !detach {
-                    self.feed.start_tool(n, command, description, detach);
+                    self.feed
+                        .start_tool_with_image(n, command, description, detach, image);
                 }
+            }
+            Event::ToolImage { n, path } => {
+                self.pending_tool_images.insert(n, path);
             }
             Event::ToolOutput { n, output } => {
                 if matches!(self.phase, Phase::Running { .. }) {
@@ -1071,8 +953,12 @@ impl App {
             }
             Event::ToolDone(result) => {
                 self.watch_armed = None;
+                let succeeded = images::tool_result_succeeded(&result);
+                let request = self.feed.call_request(result.n);
                 if !self.feed.finish_tool(result.n, result.clone()) {
                     self.show_error(result.head);
+                } else if let Some((command, image)) = request {
+                    self.attach_tool_images(result.n, &command, image.as_deref(), succeeded);
                 }
                 self.phase = Phase::Thinking;
             }
@@ -1088,6 +974,8 @@ impl App {
             }),
             Event::Meter(meter) => {
                 self.context = meter.context;
+                self.cache = meter.cache;
+                self.reuse = meter.reuse;
                 if meter.window > 0 {
                     self.window = meter.window;
                 }

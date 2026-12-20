@@ -36,6 +36,8 @@ fn agent() -> Agent {
         saved_len: 0,
         edited_pending: false,
         telemetry_seq: 0,
+        last_prefix: None,
+        last_request_prompt: None,
         test_events_after_turn: 0,
     }
 }
@@ -54,6 +56,7 @@ impl StubProvider {
             usage: Usage {
                 input: 10,
                 output: 20,
+                cache_read_known: true,
                 ..Usage::default()
             },
         }
@@ -242,6 +245,7 @@ fn reply(blocks: Vec<Block>, stop_reason: &str) -> ReplyStep {
         usage: Usage {
             input: 10,
             output: 20,
+            cache_read_known: true,
             ..Usage::default()
         },
     })
@@ -326,6 +330,7 @@ impl Provider for StreamingStub {
                     output: 5,
                     cache_read: 70,
                     cache_write: 0,
+                    cache_read_known: true,
                 },
             })
         })

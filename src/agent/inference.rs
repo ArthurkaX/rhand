@@ -138,7 +138,7 @@ impl Agent {
             }
 
             let mut retried_thinking = false;
-            let (reply, metrics) = loop {
+            let (reply, metrics, prefix) = loop {
                 self.prepare_request();
                 let completed = {
                     let steer = self.steer_handle();
@@ -150,14 +150,14 @@ impl Agent {
                         _ = steer.wait() => None,
                     }
                 };
-                let Some((result, metrics)) = completed else {
+                let Some((result, metrics, prefix)) = completed else {
                     self.emit(Event::TextEnd);
                     return Ok(self.abort_for_steer());
                 };
                 match result {
                     Ok(r) => {
                         self.edited_pending = false;
-                        break (r, metrics);
+                        break (r, metrics, prefix);
                     }
                     Err(e) => {
                         self.record_telemetry(
@@ -168,6 +168,7 @@ impl Agent {
                             false,
                             None,
                             0,
+                            Some(&prefix),
                             Some(short_error(&e)),
                         );
                         if self.edited_pending
@@ -220,6 +221,7 @@ impl Agent {
                     true,
                     None,
                     0,
+                    Some(&prefix),
                     Some("model refused".into()),
                 );
                 let text = reply.text();
@@ -260,6 +262,8 @@ impl Agent {
                 context: reply_context,
                 prompt: reply.usage.prompt(),
                 window: self.cfg.context_window,
+                cache: telemetry::cache_share(&reply.usage),
+                reuse: telemetry::reuse_share(&reply.usage, self.last_request_prompt),
                 total: self.total,
                 cost: self.cfg.price.as_ref().map(|p| self.total.cost(p)),
                 elapsed: self.started.elapsed(),
@@ -297,6 +301,7 @@ impl Agent {
                     true,
                     None,
                     0,
+                    Some(&prefix),
                     None,
                 );
                 if truncated {
@@ -356,6 +361,7 @@ impl Agent {
                 true,
                 bash_ms,
                 tool_calls,
+                Some(&prefix),
                 None,
             );
             self.emit(Event::Meter(meter));
@@ -382,7 +388,7 @@ impl Agent {
     pub(super) async fn complete(
         &mut self,
         options: RequestOptions,
-    ) -> (Result<Reply>, StreamMetrics) {
+    ) -> (Result<Reply>, StreamMetrics, telemetry::Prefix) {
         let mut printed = false;
         let sink = Arc::clone(&self.sink);
         let tool_description = provider::tool_description(
@@ -395,6 +401,8 @@ impl Agent {
             self.cfg.watch_max,
         );
         let provider: &dyn Provider = &*self.provider;
+        let prefix =
+            provider.request_prefix(&self.system, &tool_description, &self.history, &options);
         let started = Instant::now();
         let mut recorder = telemetry::Recorder::new(started);
         let result = provider
@@ -437,7 +445,7 @@ impl Agent {
             self.emit(Event::TextEnd);
         }
         let metrics = recorder.finish(Instant::now());
-        (result, metrics)
+        (result, metrics, prefix)
     }
 
     /// Appends one telemetry record; a failure is reported as a notice only.
@@ -451,9 +459,18 @@ impl Agent {
         ok: bool,
         bash_ms: Option<u64>,
         tool_calls: u32,
+        prefix: Option<&telemetry::Prefix>,
         error: Option<String>,
     ) {
         self.telemetry_seq += 1;
+        let change = prefix.map(|current| {
+            telemetry::compare_prefix(
+                self.last_prefix
+                    .as_ref()
+                    .map(|(seq, previous)| (*seq, previous)),
+                current,
+            )
+        });
         let step = telemetry::Step {
             seq: self.telemetry_seq,
             turn,
@@ -466,15 +483,26 @@ impl Agent {
             generation_ms: metrics.generation_ms,
             bash_ms,
             cache_share: telemetry::cache_share(&usage),
+            local_prefix: prefix.map(telemetry::Prefix::digest),
+            local_prefix_change: change,
             usage,
             tool_calls,
             ok,
             prefetch: self.cfg.prefetch,
             error,
         };
-        if let Err(e) = telemetry::append(&self.session.dir, &step) {
-            self.emit(Event::Notice(format!("telemetry not saved: {e:#}")));
+        match telemetry::append(&self.session.dir, &step) {
+            Ok(()) => {
+                if let Some(prefix) = prefix {
+                    self.last_prefix = Some((self.telemetry_seq, prefix.clone()));
+                }
+            }
+            Err(e) => {
+                self.emit(Event::Notice(format!("telemetry not saved: {e:#}")));
+            }
         }
+        let prompt = usage.prompt();
+        self.last_request_prompt = (prompt > 0).then_some(prompt);
     }
 
     /// After a cancelled turn, answers every dangling `tool_use` of the last

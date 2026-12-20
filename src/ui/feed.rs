@@ -25,7 +25,11 @@ pub struct Call {
     pub command: String,
     pub description: Option<String>,
     pub detach: bool,
+    /// Explicit local image path requested by the call, if any.
+    pub image: Option<String>,
     pub result: Option<ToolResult>,
+    /// Local images attached to this result for the viewer.
+    pub images: Vec<ImageRef>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -134,6 +138,7 @@ impl Feed {
             .iter()
             .map(|item| match item {
                 Item::Images(images) => images.len(),
+                Item::ToolRun(calls) => calls.iter().map(|call| call.images.len()).sum(),
                 _ => 0,
             })
             .sum()
@@ -142,8 +147,14 @@ impl Feed {
     pub(super) fn images(&self) -> Vec<ImageRef> {
         let mut out = Vec::new();
         for item in &self.items {
-            if let Item::Images(images) = item {
-                out.extend(images.iter().cloned());
+            match item {
+                Item::Images(images) => out.extend(images.iter().cloned()),
+                Item::ToolRun(calls) => {
+                    for call in calls {
+                        out.extend(call.images.iter().cloned());
+                    }
+                }
+                _ => {}
             }
         }
         out
@@ -204,6 +215,7 @@ impl Feed {
         self.push(Item::Thinking { title, body });
     }
 
+    #[cfg(test)]
     pub fn start_tool(
         &mut self,
         n: u32,
@@ -211,12 +223,25 @@ impl Feed {
         description: Option<String>,
         detach: bool,
     ) {
+        self.start_tool_with_image(n, command, description, detach, None);
+    }
+
+    pub fn start_tool_with_image(
+        &mut self,
+        n: u32,
+        command: String,
+        description: Option<String>,
+        detach: bool,
+        image: Option<String>,
+    ) {
         let call = Call {
             n,
             command,
             description,
             detach,
+            image,
             result: None,
+            images: Vec::new(),
         };
         if let Some(Item::ToolRun(calls)) = self.items.last_mut() {
             calls.push(call);
@@ -224,6 +249,35 @@ impl Feed {
             self.items.push(Item::ToolRun(vec![call]));
         }
         self.cache = None;
+    }
+
+    /// The command and explicit image path of a started call, for attaching its images.
+    pub fn call_request(&self, n: u32) -> Option<(String, Option<String>)> {
+        for item in self.items.iter().rev() {
+            if let Item::ToolRun(calls) = item
+                && let Some(call) = calls.iter().rev().find(|call| call.n == n)
+            {
+                return Some((call.command.clone(), call.image.clone()));
+            }
+        }
+        None
+    }
+
+    /// Attaches local images to the result of call `n`; false when there is no such call.
+    pub fn attach_tool_images(&mut self, n: u32, images: Vec<ImageRef>) -> bool {
+        if images.is_empty() {
+            return false;
+        }
+        for item in self.items.iter_mut().rev() {
+            if let Item::ToolRun(calls) = item
+                && let Some(call) = calls.iter_mut().rev().find(|call| call.n == n)
+            {
+                call.images.extend(images);
+                self.cache = None;
+                return true;
+            }
+        }
+        false
     }
 
     pub fn finish_shell(&mut self, output: String, exit: Option<i32>) {
@@ -327,12 +381,12 @@ impl Feed {
                         if printed {
                             lines.push(pipe_line());
                         }
-                        branch_lines(&mut lines, branch, width, self.expanded);
+                        branch_lines(&mut lines, branch, width, self.expanded, &mut image_index);
                     } else {
                         if !lines.is_empty() {
                             lines.push(LogLine::default());
                         }
-                        outside_lines(&mut lines, branch, width, self.expanded);
+                        outside_lines(&mut lines, branch, width, self.expanded, &mut image_index);
                     }
                     printed = true;
                 }
@@ -358,17 +412,32 @@ fn pieces(parts: &[(&str, Style)]) -> LogLine {
 }
 
 fn image_band(lines: &mut Vec<LogLine>, images: &[ImageRef], width: usize, image_base: usize) {
+    image_rows(lines, images, width, image_base, "  ", Style::default());
+}
+
+fn tool_image_band(lines: &mut Vec<LogLine>, images: &[ImageRef], width: usize, image_base: usize) {
+    image_rows(lines, images, width, image_base, " │    ", line::rule());
+}
+
+fn image_rows(
+    lines: &mut Vec<LogLine>,
+    images: &[ImageRef],
+    width: usize,
+    image_base: usize,
+    prefix: &str,
+    prefix_style: Style,
+) {
     if images.is_empty() {
         return;
     }
-    let prefix = 2usize;
+    let prefix_width = line::width(prefix);
     let cell = image::THUMB_COLS as usize;
     let gap = 2usize;
-    let cap = ((width.saturating_sub(prefix) + gap) / (cell + gap)).max(1);
+    let cap = ((width.saturating_sub(prefix_width) + gap) / (cell + gap)).max(1);
     for (chunk_start, chunk) in images.chunks(cap).enumerate() {
         let top_line = lines.len();
         for row in 0..image::THUMB_ROWS as usize {
-            let mut line = LogLine::new(" ".repeat(prefix), Style::default());
+            let mut line = LogLine::new(prefix.to_string(), prefix_style);
             for (i, image) in chunk.iter().enumerate() {
                 if i > 0 {
                     line.push(" ".repeat(gap), Style::default());
@@ -383,7 +452,7 @@ fn image_band(lines: &mut Vec<LogLine>, images: &[ImageRef], width: usize, image
         for i in 0..chunk.len() {
             lines[top_line]
                 .thumbs
-                .push((prefix + i * (cell + gap), image_base + start + i));
+                .push((prefix_width + i * (cell + gap), image_base + start + i));
         }
     }
 }
@@ -453,7 +522,13 @@ fn band_lines(
     }
 }
 
-fn branch_lines(lines: &mut Vec<LogLine>, item: &Item, width: usize, expanded: bool) {
+fn branch_lines(
+    lines: &mut Vec<LogLine>,
+    item: &Item,
+    width: usize,
+    expanded: bool,
+    image_index: &mut usize,
+) {
     let content = match item {
         Item::Assistant { text, done } => {
             markdown::render_streaming(text, width.saturating_sub(4), *done)
@@ -501,7 +576,7 @@ fn branch_lines(lines: &mut Vec<LogLine>, item: &Item, width: usize, expanded: b
             return;
         }
         Item::ToolRun(calls) => {
-            tool_run(lines, calls, width, expanded);
+            tool_run(lines, calls, width, expanded, image_index);
             return;
         }
         Item::Detached { n, job, pid, log } => {
@@ -535,7 +610,13 @@ fn branch_lines(lines: &mut Vec<LogLine>, item: &Item, width: usize, expanded: b
     }
 }
 
-fn outside_lines(lines: &mut Vec<LogLine>, item: &Item, width: usize, expanded: bool) {
+fn outside_lines(
+    lines: &mut Vec<LogLine>,
+    item: &Item,
+    width: usize,
+    expanded: bool,
+    image_index: &mut usize,
+) {
     match item {
         Item::Help => {
             for line in help::full(width.saturating_sub(2)) {
@@ -612,10 +693,10 @@ fn outside_lines(lines: &mut Vec<LogLine>, item: &Item, width: usize, expanded: 
                 lines.push(LogLine::new(format!(" │    exit {code}"), line::error()));
             }
         }
-        Item::ToolRun(calls) => tool_run(lines, calls, width, expanded),
+        Item::ToolRun(calls) => tool_run(lines, calls, width, expanded, image_index),
         Item::Diff { since, text } => diff_view(lines, since, text, width),
         Item::Info(rows) => info_view(lines, rows, width),
-        other => branch_lines(lines, other, width, expanded),
+        other => branch_lines(lines, other, width, expanded, image_index),
     }
 }
 
@@ -818,7 +899,13 @@ fn receipt_line(receipt: &Receipt, elapsed: Duration) -> LogLine {
     line
 }
 
-fn tool_run(lines: &mut Vec<LogLine>, calls: &[Call], width: usize, expanded: bool) {
+fn tool_run(
+    lines: &mut Vec<LogLine>,
+    calls: &[Call],
+    width: usize,
+    expanded: bool,
+    image_index: &mut usize,
+) {
     let active = calls.iter().any(|c| c.result.is_none());
     let failed: Vec<&Call> = calls
         .iter()
@@ -838,6 +925,7 @@ fn tool_run(lines: &mut Vec<LogLine>, calls: &[Call], width: usize, expanded: bo
                 !ok(result),
             );
         }
+        call_images(lines, &calls[0].images, width, image_index);
         return;
     }
     if expanded {
@@ -849,6 +937,7 @@ fn tool_run(lines: &mut Vec<LogLine>, calls: &[Call], width: usize, expanded: bo
             if let Some(result) = &call.result {
                 call_output(lines, result, width, EXPANDED_LINES, true, false);
             }
+            call_images(lines, &call.images, width, image_index);
         }
         return;
     }
@@ -891,6 +980,22 @@ fn tool_run(lines: &mut Vec<LogLine>, calls: &[Call], width: usize, expanded: bo
             line::dim(),
         ));
     }
+    for call in calls {
+        call_images(lines, &call.images, width, image_index);
+    }
+}
+
+fn call_images(
+    lines: &mut Vec<LogLine>,
+    images: &[ImageRef],
+    width: usize,
+    image_index: &mut usize,
+) {
+    if images.is_empty() {
+        return;
+    }
+    tool_image_band(lines, images, width, *image_index);
+    *image_index += images.len();
 }
 
 fn call_header(lines: &mut Vec<LogLine>, call: &Call, width: usize) {
@@ -1258,7 +1363,9 @@ mod tests {
             command: command.into(),
             description: None,
             detach: false,
+            image: None,
             result: None,
+            images: Vec::new(),
         }
     }
 

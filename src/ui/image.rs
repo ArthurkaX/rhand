@@ -3,7 +3,9 @@
 //! everywhere else.
 
 use std::collections::{HashMap, VecDeque};
-use std::io::{Cursor, Write};
+use std::fs::File;
+use std::io::{Cursor, Read, Write};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -234,6 +236,50 @@ impl ImageRef {
         }
         decode_rgba(self.bytes())
     }
+}
+
+/// Reads a local image file after checking that it is an ordinary file within
+/// the same byte, dimension and pixel limits as a pasted image.
+pub(super) fn load_local(path: &Path) -> Result<ImageRef, String> {
+    let meta = std::fs::symlink_metadata(path).map_err(|error| error.to_string())?;
+    if meta.file_type().is_symlink() {
+        return Err("symlinked images are not read".into());
+    }
+    if !meta.is_file() {
+        return Err("not a regular file".into());
+    }
+    if meta.len() > MAX_BYTES as u64 {
+        return Err(format!(
+            "image is too large ({} MiB limit)",
+            MAX_BYTES / (1024 * 1024)
+        ));
+    }
+    let file = File::open(path).map_err(|error| error.to_string())?;
+    let meta = file.metadata().map_err(|error| error.to_string())?;
+    if !meta.is_file() {
+        return Err("not a regular file".into());
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(MAX_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| error.to_string())?;
+    if bytes.len() > MAX_BYTES {
+        return Err(format!(
+            "image is too large ({} MiB limit)",
+            MAX_BYTES / (1024 * 1024)
+        ));
+    }
+    let format = image::guess_format(&bytes).map_err(|error| error.to_string())?;
+    let media_type = match format {
+        image::ImageFormat::Png => "image/png",
+        image::ImageFormat::Jpeg => "image/jpeg",
+        image::ImageFormat::Gif => "image/gif",
+        image::ImageFormat::WebP => "image/webp",
+        image::ImageFormat::Bmp => "image/bmp",
+        _ => return Err("unsupported image format".into()),
+    };
+    decode_dimensions(&bytes)?;
+    Ok(ImageRef::from_bytes(media_type.to_string(), bytes))
 }
 
 fn limits() -> image::Limits {
@@ -946,6 +992,29 @@ mod tests {
         write_transmit(&mut rgba, head, &[0u8; 24]).unwrap();
         let text = String::from_utf8(rgba).unwrap();
         assert!(text.contains("f=32,i=9,q=2,s=2,v=3,c=6,r=3,C=1,m=0"));
+    }
+
+    #[test]
+    fn local_images_respect_regular_file_format_and_size_limits() {
+        let dir = std::env::temp_dir().join(format!("rhand-image-local-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let png_path = dir.join("ok.png");
+        std::fs::write(&png_path, png(8, 8, [1, 2, 3, 255])).unwrap();
+        assert_eq!(load_local(&png_path).unwrap().media_type(), "image/png");
+        let text_path = dir.join("notes.png");
+        std::fs::write(&text_path, b"not an image").unwrap();
+        assert!(load_local(&text_path).is_err());
+        let link = dir.join("link.png");
+        std::os::unix::fs::symlink(&png_path, &link).unwrap();
+        assert!(load_local(&link).is_err());
+        assert!(load_local(&dir).is_err());
+        let huge = dir.join("huge.png");
+        let mut bytes = png(1, 1, [0, 0, 0, 255]);
+        bytes.resize(MAX_BYTES + 1, 0);
+        std::fs::write(&huge, bytes).unwrap();
+        assert!(load_local(&huge).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

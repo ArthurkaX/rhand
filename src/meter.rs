@@ -56,6 +56,7 @@ mod tests {
             cache_read,
             output,
             cache_write: 0,
+            cache_read_known: true,
         }
     }
 
@@ -91,6 +92,7 @@ mod tests {
             cache_read: 50,
             cache_write: 25,
             output: 10,
+            cache_read_known: true,
         };
         let text = line(175, 0, total, None, Duration::from_secs(72), 7);
         assert_eq!(

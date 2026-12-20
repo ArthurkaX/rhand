@@ -64,8 +64,15 @@ impl Agent {
         let note = parsed.note.clone();
         let has_command = !parsed.command.trim().is_empty();
         let has_job = parsed.job.is_some();
+        let image = parsed
+            .image
+            .as_deref()
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+            .map(str::to_string);
+        let has_image = image.is_some();
         let prune_only = !has_command && !has_job && (!forget.is_empty() || note.is_some());
-        if !has_command && !has_job && !prune_only {
+        if !has_command && !has_job && !prune_only && !has_image {
             return self.failed(id, self.calls + 1, "give either command or job".into());
         }
         if parsed.job == Some(0) {
@@ -84,6 +91,43 @@ impl Agent {
                 n,
                 report: report.clone(),
             });
+            return Block::ToolResult {
+                id: id.to_string(),
+                n,
+                content,
+                is_error: false,
+            };
+        }
+
+        if let Some(path) = &image {
+            self.emit(Event::ToolImage {
+                n,
+                path: path.clone(),
+            });
+        }
+        if !has_command && !has_job {
+            self.detect_job_finishes(None);
+            let path = image.clone().unwrap_or_default();
+            let content = format!("displayed local image: {path}");
+            self.emit(Event::ToolStart {
+                n,
+                command: String::new(),
+                description: parsed.description.clone(),
+                detach: false,
+            });
+            self.emit(Event::ToolDone(ToolResult {
+                n,
+                head: content.clone(),
+                exit: Some(0),
+                timed_out: false,
+                cancelled: false,
+                elapsed: Duration::ZERO,
+                output: String::new(),
+                full: None,
+                error: None,
+                forget: None,
+                job: None,
+            }));
             return Block::ToolResult {
                 id: id.to_string(),
                 n,

@@ -544,28 +544,34 @@ impl App {
             }
         });
         let limit = self.context_limit().filter(|limit| *limit > 0);
-        let percent = limit
-            .map(|limit| (self.context as f64 / limit as f64 * 100.0).round() as u64)
-            .unwrap_or(0);
-        let cells = bar_width(width);
-        let level = limit
-            .map(|limit| (self.context as f64 / limit as f64).clamp(0.0, 1.0))
-            .unwrap_or(0.0);
-        let mut bar = Vec::new();
-        if cells > 0 && self.context > 0 {
-            let filled = (level * cells as f64).round() as usize;
-            bar.push(("━".repeat(filled.min(cells)), line::accent_plain()));
-            bar.push(("━".repeat(cells - filled.min(cells)), line::rule()));
-        }
-        let mut right: Vec<(String, Style)> = Vec::new();
-        if self.context > 0 {
-            right.push(("context ".to_string(), line::dim()));
-            right.extend(bar.iter().cloned());
-            right.push((format!(" {percent:>3}%"), line::dim()));
-        }
+        let compact = limit
+            .map(|limit| {
+                format!(
+                    "{}%",
+                    (self.context as f64 / limit as f64 * 100.0).round() as u64
+                )
+            })
+            .unwrap_or_else(|| "-".to_string());
+        let window = if self.window > 0 {
+            short_tokens(self.window)
+        } else {
+            "?".to_string()
+        };
+        let mut segments = vec![
+            format!("context {}/{}", short_tokens(self.context), window),
+            format!("compact {compact}"),
+            format!("cache {}", short_percent(self.cache)),
+            format!("reuse {}", short_percent(self.reuse)),
+        ];
         if self.turn > 0 {
-            right.push((format!(" · turn {}", self.turn), line::dim()));
+            segments.push(format!("turn {}", self.turn));
         }
+        // Longest prefix of the diagnostics first; narrower terminal widths drop
+        // trailing segments (turn, reuse, cache, compact) before hiding the stats.
+        let variants: Vec<String> = (1..=segments.len())
+            .rev()
+            .map(|n| segments[..n].join(" · "))
+            .collect();
 
         let hint_style = if search_hint.is_some() {
             line::dim()
@@ -576,34 +582,55 @@ impl App {
         };
         let left_w = line::width(&left);
         let hint_w = line::width(&hint);
-        let right_w: usize = right.iter().map(|(text, _)| line::width(text)).sum();
-        let with_hint = !hint.is_empty();
-        let fits = |hint: bool, right: bool| {
-            left_w + 3 + if hint { hint_w } else { 0 } + if right { right_w } else { 0 } + 2
-                <= width
-        };
-        let (show_hint, show_right) = if fits(with_hint, true) {
-            (with_hint, true)
-        } else if fits(with_hint, false) {
-            (with_hint, false)
-        } else {
-            (false, false)
-        };
-        if !show_right && !show_hint {
-            return TextLine::from(TextSpan::styled(line::cut(&left, width), line::dim()));
+        let mut selected = None;
+        for variant in &variants {
+            let right_w = line::width(variant);
+            if left_w + 3 + right_w + 2 <= width {
+                selected = Some((variant, right_w));
+                break;
+            }
         }
+        let Some((right_text, right_w)) = selected else {
+            // No room for the model plus stats: keep the diagnostics alone.
+            if let Some(variant) = variants.iter().find(|v| line::width(v) <= width) {
+                return TextLine::from(TextSpan::styled(variant.clone(), line::dim()));
+            }
+            return TextLine::from(TextSpan::styled(line::cut(&left, width), line::dim()));
+        };
+        let show_hint = !hint.is_empty() && left_w + 3 + hint_w + 2 + right_w <= width;
         let mut spans = vec![TextSpan::styled(left, line::dim())];
         if show_hint {
             spans.push(TextSpan::styled(format!("   {hint}"), hint_style));
         }
-        if show_right {
-            let used = left_w + 3 + if show_hint { hint_w } else { 0 };
-            let pad = width.saturating_sub(used + right_w);
-            spans.push(TextSpan::styled(" ".repeat(pad), Style::default()));
-            for (text, style) in right {
-                spans.push(TextSpan::styled(text, style));
-            }
-        }
+        let used = left_w + 3 + if show_hint { hint_w } else { 0 };
+        let pad = width.saturating_sub(used + right_w);
+        spans.push(TextSpan::styled(" ".repeat(pad), Style::default()));
+        spans.push(TextSpan::styled(right_text.clone(), line::dim()));
         TextLine::from(spans)
+    }
+}
+
+/// Compact token count for the footer: `133000` -> `133k`, `1000000` -> `1M`.
+fn short_tokens(n: u64) -> String {
+    if n < 1_000 {
+        return n.to_string();
+    }
+    let (value, suffix) = if n < 1_000_000 {
+        (n as f64 / 1_000.0, "k")
+    } else {
+        (n as f64 / 1_000_000.0, "M")
+    };
+    if value >= 100.0 || (value - value.round()).abs() < 0.05 {
+        format!("{}{suffix}", value.round() as u64)
+    } else {
+        format!("{value:.1}{suffix}")
+    }
+}
+
+/// One-decimal percentage; `-` means unknown, distinct from a real `0.0%`.
+fn short_percent(value: Option<f64>) -> String {
+    match value {
+        Some(value) => format!("{:.1}%", value.clamp(0.0, 1.0) * 100.0),
+        None => "-".to_string(),
     }
 }

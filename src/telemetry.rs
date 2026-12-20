@@ -18,8 +18,21 @@
 //!   `null` when the step had no tool calls.
 //! - `total_ms`: `request_ms + bash_ms` (or just `request_ms` without tools).
 //! - `cache_share`: `cache_read / (input + cache_read + cache_write)` from the
-//!   provider's usage report; `null` when the prompt usage is unavailable,
-//!   `0.0` when the provider reported no cached tokens.
+//!   provider's usage report; `null` when the prompt usage or the cached-token
+//!   field is unavailable (omitted by the provider), `0.0` when the provider
+//!   explicitly reported zero cached tokens.
+//! - `local_prefix`: client-side SHA-256 digests of the top-level request
+//!   components (`system`, `tools`, `options`) plus the final request digest.
+//!   Only hashes and component names are stored, never message text, tool
+//!   arguments or headers/secrets. The per-message prefix array lives only in
+//!   memory for the next comparison and is not written to disk. The request
+//!   itself is not changed.
+//! - `local_prefix_change`: local comparison of the current request's prefix
+//!   array with the previous request held in memory: which components changed
+//!   and where the message prefix first diverged. This is separate from provider
+//!   cache hits: an unchanged local prefix can still have `cache_read = 0`
+//!   (cache expired or not offered), and a provider cache hit is reported only
+//!   by `usage`/`cache_share`.
 //!
 //! Stream event times include network and client processing delays; phases
 //! may interleave, so spans are not server-side compute times.
@@ -33,6 +46,10 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use crate::llm::provider::Usage;
+
+pub use crate::llm::prefix::{
+    Prefix, PrefixChange, PrefixDigest, compare_prefix, prefix_from_body,
+};
 
 pub const FILE: &str = "telemetry.jsonl";
 
@@ -61,6 +78,10 @@ pub struct Step {
     pub bash_ms: Option<u64>,
     /// Cached share of the prompt tokens, 0.0..=1.0.
     pub cache_share: Option<f64>,
+    /// Local request-prefix digest (no content, no per-message array); see `PrefixDigest`.
+    pub local_prefix: Option<PrefixDigest>,
+    /// Local comparison with the previous request prefix; see `PrefixChange`.
+    pub local_prefix_change: Option<PrefixChange>,
     pub usage: Usage,
     /// Number of bash tool calls made by this reply.
     pub tool_calls: u32,
@@ -147,7 +168,18 @@ impl Recorder {
 /// Cached share of prompt tokens; `None` when the prompt usage is zero/unknown.
 pub fn cache_share(usage: &Usage) -> Option<f64> {
     let prompt = usage.prompt();
-    (prompt > 0).then(|| usage.cache_read as f64 / prompt as f64)
+    (prompt > 0 && usage.cache_reported()).then(|| usage.cache_read as f64 / prompt as f64)
+}
+
+/// Share of the previous request's full input served from cache by the current
+/// request, capped at 100%. `None` when either request's usage is unavailable;
+/// a real zero is `Some(0.0)`.
+pub fn reuse_share(current: &Usage, previous_prompt: Option<u64>) -> Option<f64> {
+    if current.prompt() == 0 || !current.cache_reported() {
+        return None;
+    }
+    let previous = previous_prompt.filter(|prompt| *prompt > 0)?;
+    Some((current.cache_read as f64 / previous as f64).min(1.0))
 }
 
 pub fn path(session_dir: &Path) -> PathBuf {
@@ -396,8 +428,20 @@ mod tests {
                 cache_read: 0,
                 cache_write: 50,
                 output: 0,
+                cache_read_known: true,
             }),
             Some(0.0)
+        );
+        assert_eq!(
+            cache_share(&Usage {
+                input: 50,
+                cache_read: 0,
+                cache_write: 50,
+                output: 0,
+                cache_read_known: false,
+            }),
+            None,
+            "missing cached_tokens is unknown, not zero"
         );
         assert_eq!(
             cache_share(&Usage {
@@ -405,8 +449,145 @@ mod tests {
                 cache_read: 70,
                 cache_write: 0,
                 output: 0,
+                cache_read_known: true,
             }),
             Some(0.7)
+        );
+    }
+
+    #[test]
+    fn reuse_share_is_capped_and_distinguishes_unknown_from_zero() {
+        let current = |input, cache_read| Usage {
+            input,
+            cache_read,
+            cache_write: 0,
+            output: 0,
+            cache_read_known: true,
+        };
+        assert_eq!(reuse_share(&Usage::default(), Some(100)), None);
+        assert_eq!(
+            reuse_share(
+                &Usage {
+                    input: 50,
+                    cache_read_known: false,
+                    ..Usage::default()
+                },
+                Some(100)
+            ),
+            None,
+            "missing cached_tokens is unknown for reuse too"
+        );
+        assert_eq!(reuse_share(&current(50, 50), None), None);
+        assert_eq!(reuse_share(&current(50, 0), Some(100)), Some(0.0));
+        assert_eq!(reuse_share(&current(30, 70), Some(100)), Some(0.7));
+        assert_eq!(
+            reuse_share(&current(10, 90), Some(100)),
+            Some(0.9),
+            "cached share of the previous full prompt"
+        );
+        assert_eq!(
+            reuse_share(&current(0, 150), Some(100)),
+            Some(1.0),
+            "reuse is capped at 100%"
+        );
+    }
+
+    #[test]
+    fn prefix_hashes_locate_changed_components_and_messages_without_content() {
+        let body = |first: &str, second: &str, extra: bool| {
+            let mut messages = vec![
+                serde_json::json!({"role": "user", "content": first}),
+                serde_json::json!({"role": "assistant", "content": second}),
+            ];
+            if extra {
+                messages.push(serde_json::json!({"role": "user", "content": "more"}));
+            }
+            serde_json::json!({
+                "system": [{"type": "text", "text": "system"}],
+                "tools": [{"name": "bash"}],
+                "messages": messages,
+                "model": "test",
+                "stream": true,
+            })
+        };
+        let base = prefix_from_body(&body("SECRET_A", "answer", false));
+        assert_eq!(base.components.system.len(), 16);
+        assert_eq!(base.components.tools.len(), 16);
+        assert_eq!(base.components.options.len(), 16);
+        assert_eq!(base.messages.len(), 2);
+        assert_eq!(base.total.len(), 16);
+        let json = serde_json::to_string(&base.digest()).unwrap();
+        assert!(
+            !json.contains("SECRET_A") && !json.contains("answer"),
+            "{json}"
+        );
+        assert!(
+            !json.contains("messages"),
+            "digest omits the message array: {json}"
+        );
+
+        let appended = prefix_from_body(&body("SECRET_A", "answer", true));
+        let change = compare_prefix(Some((7, &base)), &appended);
+        assert_eq!(change.previous_seq, Some(7));
+        assert!(change.components_changed.is_empty());
+        assert_eq!((change.common_messages, change.previous_messages), (2, 2));
+        assert_eq!(change.current_messages, 3);
+        assert_eq!(change.first_changed_message, None);
+        assert!(change.messages_prefix_unchanged);
+        assert!(change.append_only);
+        assert!(!change.identical);
+
+        let changed = prefix_from_body(&body("SECRET_A", "changed", false));
+        let change = compare_prefix(Some((7, &base)), &changed);
+        assert_eq!(change.common_messages, 1);
+        assert_eq!(change.first_changed_message, Some(1));
+        assert!(!change.messages_prefix_unchanged);
+        assert!(!change.append_only);
+        let first = prefix_from_body(&body("DIFFERENT", "answer", false));
+        let change = compare_prefix(Some((7, &base)), &first);
+        assert_eq!(change.first_changed_message, Some(0));
+
+        let mut body_with_tools = body("SECRET_A", "answer", false);
+        body_with_tools["tools"] = serde_json::json!([{"name": "other"}]);
+        let tools = prefix_from_body(&body_with_tools);
+        let change = compare_prefix(Some((7, &base)), &tools);
+        assert_eq!(change.components_changed, ["tools"]);
+        assert!(change.messages_prefix_unchanged);
+        assert!(!change.identical);
+
+        let same = prefix_from_body(&body("SECRET_A", "answer", false));
+        let change = compare_prefix(Some((7, &base)), &same);
+        assert!(change.identical);
+        assert!(!change.append_only);
+        let no_baseline = compare_prefix(None, &same);
+        assert_eq!(no_baseline.previous_seq, None);
+        assert!(!no_baseline.identical);
+    }
+
+    #[test]
+    fn prefix_from_body_separates_openai_system_message() {
+        let body = serde_json::json!({
+            "model": "m",
+            "messages": [
+                {"role": "system", "content": "rules"},
+                {"role": "user", "content": "hi"},
+            ],
+            "tools": [],
+        });
+        let prefix = prefix_from_body(&body);
+        assert_eq!(
+            prefix.messages.len(),
+            1,
+            "system is a component, not a message"
+        );
+        let mut changed = body.clone();
+        changed["messages"][0]["content"] = serde_json::json!("new rules");
+        let other = prefix_from_body(&changed);
+        let change = compare_prefix(Some((1, &prefix)), &other);
+        assert_eq!(change.components_changed, ["system"]);
+        assert!(
+            change.messages_prefix_unchanged,
+            "user message hash stays stable"
         );
     }
 
@@ -431,6 +612,7 @@ mod tests {
                 output: 10,
                 cache_read: 50,
                 cache_write: 0,
+                cache_read_known: true,
             },
             tool_calls: 1,
             ok: true,

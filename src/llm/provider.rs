@@ -20,9 +20,18 @@ pub struct Usage {
     pub output: u64,
     pub cache_read: u64,
     pub cache_write: u64,
+    /// Whether the provider actually reported cached prompt tokens. A reported
+    /// zero is known; a missing field leaves this false and `cache_read` is not
+    /// a real zero for cache/reuse diagnostics.
+    pub cache_read_known: bool,
 }
 
 impl Usage {
+    /// Whether cached prompt tokens were reported (a nonzero legacy value also counts).
+    pub fn cache_reported(&self) -> bool {
+        self.cache_read_known || self.cache_read > 0
+    }
+
     /// Applies a partial usage report (streaming events repeat fields).
     pub fn add(&mut self, other: Usage) {
         // Fields the API repeats are overwritten; missing ones stay as they were.
@@ -32,8 +41,9 @@ impl Usage {
         if other.output > 0 {
             self.output = other.output;
         }
-        if other.cache_read > 0 {
+        if other.cache_reported() {
             self.cache_read = other.cache_read;
+            self.cache_read_known = true;
         }
         if other.cache_write > 0 {
             self.cache_write = other.cache_write;
@@ -288,6 +298,41 @@ impl Reply {
 
 /// Streams one assistant reply from a provider.
 pub trait Provider: Send + Sync {
+    /// Local hashes of the request components and message prefixes. Production
+    /// providers override this to hash the exact body they build; the default
+    /// hashes the provider-neutral inputs for stubs and custom providers.
+    /// It never mutates or replaces the request.
+    fn request_prefix(
+        &self,
+        system: &str,
+        tool_description: &str,
+        history: &[Msg],
+        options: &RequestOptions,
+    ) -> super::prefix::Prefix {
+        let messages: Vec<Value> = history
+            .iter()
+            .map(|msg| serde_json::to_value(msg).unwrap_or(Value::Null))
+            .collect();
+        let body = json!({
+            "system": system,
+            "tools": {
+                "description": tool_description,
+                "schema": tool_parameters(),
+            },
+            "messages": messages,
+            "options": {
+                "include_tools": options.include_tools,
+                "tool_choice": match options.tools {
+                    ToolChoice::Auto => "auto",
+                    ToolChoice::None => "none",
+                },
+                "max_tokens": options.max_tokens,
+                "effort": options.effort,
+            },
+        });
+        super::prefix::prefix_from_body(&body)
+    }
+
     fn complete<'a>(
         &'a self,
         system: &'a str,
@@ -374,6 +419,10 @@ pub fn tool_parameters() -> Value {
                 "type": "boolean",
                 "description": "with background, wake the model when the job prints new output (batched after 1 s of silence)"
             },
+            "image": {
+                "type": "string",
+                "description": "Optional path to a local image file (PNG, JPEG, GIF, WebP or BMP, up to 12 MiB) to show with this result. Use it for every screenshot or local image the person should see; it is displayed locally in the interface and never sent to the provider."
+            },
             "description": {
                 "type": "string",
                 "description": "Required: a clear, concise description of what this command does, in active voice and in the person's language. Never use words like 'complex' or 'risk'; just describe what it does. Use plain words, not internal reasoning. Do not echo the command's text, flags or file paths: the person often reads this description without seeing the command. For simple commands (git, npm, standard CLI tools), keep it brief (about 5–10 English words, or similarly concise in the person's language): ls → 'List files in current directory'; git status → 'Show working tree status'; npm install → 'Install package dependencies'. For commands harder to parse at a glance (pipes, obscure flags, etc.), add enough context to clarify what they do: find . -name '*.tmp' -delete → 'Find and delete temporary files recursively'; git reset --hard origin/main → 'Discard all local changes and match remote main'; curl -s url | jq '.data[]' → 'Fetch JSON from URL and extract data array elements'."
@@ -389,6 +438,8 @@ pub fn system_prompt(transcript_path: &std::path::Path) -> String {
         "You are a coding agent. You run inside a minimal framework: one loop that sends this conversation to you, executes the tools you call, and appends their results. Nothing else is decided for you. How you approach the task, how you use your context, and so on are all yours to manage. We do not restrict how you complete the task; your goal is to complete it as efficiently and accurately as possible, giving it your best effort.\n\
          \n\
          Tool: bash. Use background: true for long-running servers, watchers and parallel builds; a background loop is acceptable only with background: true (add wake_on_output: true to be woken by its new output). Never run an infinite loop in the foreground. When you need several independent reads or searches, batch them in one bash call or emit multiple calls in the same reply and grab the related context at once. Keep steps that depend on the previous result separate.\n\
+         \n\
+         To show a screenshot or any other local image to the person, pass its path as the bash tool's `image` argument on the command that saves it or on a follow-up bash call (for example after `grim /tmp/shot.png`, call bash with image: \"/tmp/shot.png\"). Screenshots are shown as local thumbnails that the person can click to enlarge; the image is never sent to the provider, so do not paste image bytes into the transcript. Always show screenshots this way.\n\
          \n\
          Your editable context is stored in {}. The framework writes it after every turn. You can edit it to remove, shorten or reorganize anything; if the file changes, your version is what gets sent next. Good context management should reduce overhead and remove irrelevant information from the context so you can stay more focused and do better work.\n\
          \n\
@@ -471,17 +522,28 @@ mod tests {
             output: 5,
             cache_read: 3,
             cache_write: 2,
+            cache_read_known: true,
         };
         u.add(Usage {
             input: 0,
             output: 9,
             cache_read: 0,
             cache_write: 1,
+            cache_read_known: false,
         });
         assert_eq!(
             (u.input, u.output, u.cache_read, u.cache_write),
             (10, 9, 3, 1)
         );
+        assert!(u.cache_reported());
+        // A reported zero overwrites a stale positive value and stays known.
+        u.add(Usage {
+            cache_read: 0,
+            cache_read_known: true,
+            ..Usage::default()
+        });
+        assert_eq!(u.cache_read, 0);
+        assert!(u.cache_reported());
     }
 
     #[test]
@@ -493,9 +555,10 @@ mod tests {
         assert_eq!(p["properties"]["job"]["type"], "integer");
         assert_eq!(p["properties"]["background"]["type"], "boolean");
         assert_eq!(p["properties"]["wake_on_output"]["type"], "boolean");
+        assert_eq!(p["properties"]["image"]["type"], "string");
         assert!(p["properties"].get("timeout_s").is_none());
         assert!(p["properties"].get("check_s").is_none());
-        assert_eq!(p["properties"].as_object().unwrap().len(), 5);
+        assert_eq!(p["properties"].as_object().unwrap().len(), 6);
         let description = p["properties"]["description"]["description"]
             .as_str()
             .unwrap();
@@ -604,7 +667,8 @@ mod tests {
         assert!(p.contains("Never run an infinite loop in the foreground"));
         assert!(p.contains("several independent reads or searches"));
         assert!(!p.contains("{transcript_path}"), "{p}");
-        assert!(!p.contains("image"), "{p}");
+        assert!(p.contains("bash tool's `image` argument"), "{p}");
+        assert!(p.contains("never sent to the provider"), "{p}");
         assert!(!p.contains("forget"), "{p}");
         assert!(!p.contains("detach"), "{p}");
         assert!(!p.contains("[meter]"), "{p}");

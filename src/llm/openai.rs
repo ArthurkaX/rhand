@@ -22,6 +22,23 @@ impl OpenAi {
 }
 
 impl Provider for OpenAi {
+    fn request_prefix(
+        &self,
+        system: &str,
+        tool_description: &str,
+        history: &[Msg],
+        options: &RequestOptions,
+    ) -> super::prefix::Prefix {
+        let body = build_body(
+            &self.cfg,
+            system,
+            tool_description,
+            history,
+            options.clone(),
+        );
+        super::prefix::prefix_from_body(&body)
+    }
+
     fn complete<'a>(
         &'a self,
         system: &'a str,
@@ -339,10 +356,10 @@ pub fn build_body(
 /// so the cached part is subtracted to keep the buckets disjoint.
 fn openai_usage(u: &Value) -> Usage {
     let prompt = u.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0);
-    let cache_read = u
+    let cached = u
         .pointer("/prompt_tokens_details/cached_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
+        .and_then(Value::as_u64);
+    let cache_read = cached.unwrap_or(0);
     Usage {
         input: prompt.saturating_sub(cache_read),
         output: u
@@ -351,6 +368,7 @@ fn openai_usage(u: &Value) -> Usage {
             .unwrap_or(0),
         cache_read,
         cache_write: 0,
+        cache_read_known: cached.is_some(),
     }
 }
 
@@ -898,6 +916,16 @@ mod tests {
     fn handles_usage_without_cache_details() {
         let u = openai_usage(&json!({"prompt_tokens": 100, "completion_tokens": 7}));
         assert_eq!((u.input, u.cache_read, u.output), (100, 0, 7));
+        assert!(
+            !u.cache_reported(),
+            "missing cached_tokens is unknown, not zero"
+        );
+        let zero = openai_usage(&json!({
+            "prompt_tokens": 100,
+            "completion_tokens": 7,
+            "prompt_tokens_details": {"cached_tokens": 0},
+        }));
+        assert!(zero.cache_reported(), "reported zero is a real zero");
     }
 
     #[test]

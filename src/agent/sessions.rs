@@ -279,6 +279,7 @@ impl Agent {
         self.session = session;
         self.meta = meta;
         self.telemetry_seq = telemetry::count(&self.session.dir);
+        self.reset_telemetry_baseline();
         self.history.clear();
         self.calls = 0;
         self.turns_done = 0;
@@ -321,6 +322,7 @@ impl Agent {
         self.session = session;
         self.meta = meta;
         self.telemetry_seq = telemetry::count(&self.session.dir);
+        self.reset_telemetry_baseline();
         self.transcript_sha = sha;
         self.saved_len = self.history.len();
         self.kill_old_jobs("previous session");
@@ -405,6 +407,7 @@ impl Agent {
             dir: dir.to_path_buf(),
         };
         self.telemetry_seq = telemetry::count(&self.session.dir);
+        self.reset_telemetry_baseline();
         self.system = system_prompt(&self.session);
         self.turns_done = meta.turns;
         self.last_context = meta.context;

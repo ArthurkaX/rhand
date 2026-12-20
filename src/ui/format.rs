@@ -73,21 +73,6 @@ pub(super) fn short_path(path: &std::path::Path) -> String {
     path.display().to_string()
 }
 
-/// Cells in the footer's context bar, 0 when the terminal is too narrow.
-pub(super) fn bar_width(columns: usize) -> usize {
-    if columns < 72 {
-        0
-    } else if columns < 90 {
-        12
-    } else if columns < 100 {
-        16
-    } else if columns < 140 {
-        24
-    } else {
-        32
-    }
-}
-
 /// Rebuilds what the feed needs from a stored tool result. Understands the
 /// current `output\n[exit N, X.Xs]` format and the older `#N exit=…` one.
 pub(super) fn tool_result(content: &str, n: u32, is_error: bool) -> ToolResult {

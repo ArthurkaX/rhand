@@ -48,6 +48,8 @@ struct BashInput {
     forget: Vec<u32>,
     /// Replaces the first forgotten result (legacy sessions).
     note: Option<String>,
+    /// Local image path to show in the interface with this result.
+    image: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -319,6 +321,10 @@ pub struct Agent {
     edited_pending: bool,
     /// Last sequence number written to `telemetry.jsonl`.
     telemetry_seq: u32,
+    /// Prefix hashes and seq of the last recorded request, for local comparison.
+    last_prefix: Option<(u32, telemetry::Prefix)>,
+    /// Full prompt tokens of the previous request, for the reuse share.
+    last_request_prompt: Option<u64>,
     #[cfg(test)]
     test_events_after_turn: u32,
 }
@@ -329,6 +335,12 @@ impl Agent {
             Ok(mut sink) => sink.emit(event),
             Err(poisoned) => poisoned.into_inner().emit(event),
         }
+    }
+
+    /// Resets the in-memory comparison baseline after a session switch.
+    pub(super) fn reset_telemetry_baseline(&mut self) {
+        self.last_prefix = None;
+        self.last_request_prompt = previous_request_prompt(&self.session.dir);
     }
 
     pub fn new(
@@ -414,6 +426,7 @@ impl Agent {
         let saved_len = history.len();
         let edited_pending = meta.transcript_edit_pending;
         let telemetry_seq = telemetry::count(&session.dir);
+        let last_request_prompt = previous_request_prompt(&session.dir);
         let mut agent = Self {
             cfg,
             source,
@@ -442,6 +455,8 @@ impl Agent {
             saved_len,
             edited_pending,
             telemetry_seq,
+            last_prefix: None,
+            last_request_prompt,
             #[cfg(test)]
             test_events_after_turn: 0,
         };
@@ -604,13 +619,21 @@ impl Agent {
             let sink = Arc::clone(&self.sink);
             let started = Instant::now();
             let mut recorder = telemetry::Recorder::new(started);
+            let options =
+                RequestOptions::summary(cap).with_effort(self.cfg.compact_effort.as_deref());
+            let prefix = self.provider.request_prefix(
+                compaction::SYSTEM,
+                "",
+                std::slice::from_ref(&user),
+                &options,
+            );
             let reply = self
                 .provider
                 .complete(
                     compaction::SYSTEM,
                     "",
                     std::slice::from_ref(&user),
-                    RequestOptions::summary(cap).with_effort(self.cfg.compact_effort.as_deref()),
+                    options,
                     &mut |event: Progress<'_>| {
                         let mut sink = match sink.lock() {
                             Ok(sink) => sink,
@@ -650,6 +673,7 @@ impl Agent {
                     true,
                     None,
                     0,
+                    Some(&prefix),
                     None,
                 ),
                 Err(e) => self.record_telemetry(
@@ -660,6 +684,7 @@ impl Agent {
                     false,
                     None,
                     0,
+                    Some(&prefix),
                     Some(short_error(e)),
                 ),
             }
@@ -993,6 +1018,15 @@ fn efforts_text(levels: &[&str]) -> String {
 /// The system prompt names this session's transcript, so it is rebuilt on every session change.
 fn system_prompt(session: &Session) -> String {
     provider::system_prompt(&session.transcript_path())
+}
+
+/// Full prompt size of the last recorded request, so reuse works across resumes.
+/// The per-message prefix array is not persisted, so local comparison starts
+/// fresh in memory after a resume/session switch.
+fn previous_request_prompt(dir: &std::path::Path) -> Option<u64> {
+    let last = telemetry::load(dir).into_iter().last()?;
+    let prompt = last.usage.prompt();
+    (prompt > 0).then_some(prompt)
 }
 
 fn short_error(error: &anyhow::Error) -> String {

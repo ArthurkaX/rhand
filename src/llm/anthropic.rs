@@ -22,6 +22,23 @@ impl Anthropic {
 }
 
 impl Provider for Anthropic {
+    fn request_prefix(
+        &self,
+        system: &str,
+        tool_description: &str,
+        history: &[Msg],
+        options: &RequestOptions,
+    ) -> super::prefix::Prefix {
+        let body = build_body(
+            &self.cfg,
+            system,
+            tool_description,
+            history,
+            options.clone(),
+        );
+        super::prefix::prefix_from_body(&body)
+    }
+
     fn complete<'a>(
         &'a self,
         system: &'a str,
@@ -203,11 +220,13 @@ pub fn build_body(
 /// buckets are already disjoint here.
 fn usage_of(v: &Value) -> Usage {
     let n = |k: &str| v.get(k).and_then(Value::as_u64).unwrap_or(0);
+    let cache_read = v.get("cache_read_input_tokens").and_then(Value::as_u64);
     Usage {
         input: n("input_tokens"),
         output: n("output_tokens"),
-        cache_read: n("cache_read_input_tokens"),
+        cache_read: cache_read.unwrap_or(0),
         cache_write: n("cache_creation_input_tokens"),
+        cache_read_known: cache_read.is_some(),
     }
 }
 
@@ -621,6 +640,7 @@ mod tests {
             "output_tokens": 50,
         }));
         assert_eq!((u.input, u.cache_read, u.output), (100, 900, 50));
+        assert!(u.cache_reported());
         assert_eq!(u.prompt(), 1000);
         // Cached tokens are counted once: 100 + 900 + 50, not 1000 + 900 + 50.
         assert_eq!(u.context(), 1050);
@@ -643,6 +663,16 @@ mod tests {
         }));
         assert_eq!(u.prompt(), 510);
         assert_eq!(u.context(), 511);
+        assert!(
+            !u.cache_reported(),
+            "missing cache_read_input_tokens is unknown"
+        );
+        let zero = usage_of(&json!({
+            "input_tokens": 10,
+            "cache_read_input_tokens": 0,
+            "output_tokens": 1,
+        }));
+        assert!(zero.cache_reported(), "reported zero is a real zero");
     }
 
     #[test]

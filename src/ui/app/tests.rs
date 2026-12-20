@@ -463,19 +463,43 @@ fn footer_text(app: &App, width: usize) -> String {
 }
 
 #[test]
-fn context_bar_counts_from_the_autocompact_threshold() {
+fn footer_diagnostics_match_the_spec_and_distinguish_unknown_from_zero() {
+    let mut app = App::new("m".into(), None, 1_000_000, String::new());
+    app.set_autocompact(Some(300_000));
+    app.context = 133_000;
+    app.cache = Some(0.992);
+    app.reuse = Some(0.999);
+    let text = footer_text(&app, 200);
+    assert!(
+        text.contains("context 133k/1M · compact 44% · cache 99.2% · reuse 99.9%"),
+        "{text}"
+    );
+
+    app.cache = Some(0.0);
+    app.reuse = Some(0.0);
+    let text = footer_text(&app, 200);
+    assert!(text.contains("cache 0.0% · reuse 0.0%"), "{text}");
+
+    app.cache = None;
+    app.reuse = None;
+    let text = footer_text(&app, 200);
+    assert!(text.contains("cache - · reuse -"), "{text}");
+}
+
+#[test]
+fn footer_diagnostics_compact_counts_from_the_autocompact_threshold() {
     let mut app = App::new("m".into(), None, 1_000_000, String::new());
     app.set_autocompact(Some(300_000));
     app.context = 150_000;
     let text = footer_text(&app, 100);
-    assert!(text.contains("context "), "{text}");
-    assert!(text.contains(" 50%"), "{text}");
+    assert!(text.contains("context 150k/1M"), "{text}");
+    assert!(text.contains("compact 50%"), "{text}");
 
     // off: the limit is the window minus the reserve.
     app.set_autocompact(None);
     app.context = (1_000_000 - compaction::RESERVE_TOKENS) / 2;
     let text = footer_text(&app, 100);
-    assert!(text.contains(" 50%"), "{text}");
+    assert!(text.contains("compact 50%"), "{text}");
 
     // A threshold above the window is capped at the window minus the reserve.
     let mut app = App::new("m".into(), None, 100_000, String::new());
@@ -484,7 +508,30 @@ fn context_bar_counts_from_the_autocompact_threshold() {
     assert_eq!(app.context_limit(), Some(limit));
     app.context = limit;
     let text = footer_text(&app, 100);
-    assert!(text.contains("100%"), "{text}");
+    assert!(text.contains("compact 100%"), "{text}");
+}
+
+#[test]
+fn footer_diagnostics_adapt_to_width_without_overflowing() {
+    let mut app = App::new("m".into(), None, 1_000_000, String::new());
+    app.set_autocompact(Some(300_000));
+    app.context = 133_000;
+    app.cache = Some(0.992);
+    app.reuse = Some(0.999);
+    app.turn = 4;
+    let full = footer_text(&app, 160);
+    assert!(
+        full.contains("context 133k/1M · compact 44% · cache 99.2% · reuse 99.9% · turn 4"),
+        "{full}"
+    );
+    let mid = footer_text(&app, 60);
+    assert!(mid.contains("context 133k/1M"), "{mid}");
+    assert!(!mid.contains("turn 4"), "{mid}");
+    for width in [160, 120, 100, 80, 60, 40, 20] {
+        let text = footer_text(&app, width);
+        assert!(text.chars().count() <= width, "{width}: {text:?}");
+        assert!(text.contains("context "), "{width}: {text:?}");
+    }
 }
 
 #[test]
@@ -495,6 +542,8 @@ fn updating_autocompact_does_not_reset_the_live_window() {
         context: 0,
         prompt: 0,
         window: 777_000,
+        cache: None,
+        reuse: None,
         total: crate::llm::provider::Usage::default(),
         cost: None,
         elapsed: Duration::ZERO,
@@ -520,36 +569,58 @@ fn changing_the_threshold_changes_the_percentage_immediately() {
     let mut app = App::new("m".into(), None, 1_000_000, String::new());
     app.context = 150_000;
     app.set_autocompact(Some(300_000));
-    assert!(footer_text(&app, 100).contains(" 50%"));
+    assert!(footer_text(&app, 100).contains("compact 50%"));
     app.set_autocompact(Some(600_000));
-    assert!(footer_text(&app, 100).contains(" 25%"));
+    assert!(footer_text(&app, 100).contains("compact 25%"));
     app.set_autocompact(None);
     let text = footer_text(&app, 100);
     let expected =
         (150_000_f64 / (1_000_000 - compaction::RESERVE_TOKENS) as f64 * 100.0).round() as u64;
-    assert!(text.contains(&format!("{expected}%")), "{text}");
+    assert!(text.contains(&format!("compact {expected}%")), "{text}");
 }
 
 #[test]
-fn context_above_the_limit_keeps_the_line_bounded() {
+fn compact_above_the_limit_keeps_the_line_bounded() {
     let mut app = App::new("m".into(), None, 1_000_000, String::new());
     app.set_autocompact(Some(300_000));
     app.context = 600_000;
     let text = footer_text(&app, 100);
-    assert!(text.contains("200%"), "{text}");
-    assert_eq!(text.matches('━').count(), bar_width(100), "{text}");
+    assert!(text.contains("compact 200%"), "{text}");
+    assert_eq!(text.chars().count(), 100, "{text}");
 }
 
 #[test]
-fn context_bar_has_no_limit_when_the_window_is_unknown_and_autocompact_is_off() {
+fn footer_has_unknown_limit_when_the_window_is_unknown_and_autocompact_is_off() {
     let mut app = App::new("m".into(), None, 0, String::new());
     app.set_autocompact(None);
     app.context = 500;
     assert_eq!(app.context_limit(), None);
     let text = footer_text(&app, 100);
-    assert!(text.contains("context "), "{text}");
-    assert!(text.contains(" 0%"), "{text}");
-    assert_eq!(text.matches('━').count(), bar_width(100), "{text}");
+    assert!(text.contains("context 500/?"), "{text}");
+    assert!(text.contains("compact -"), "{text}");
+    assert!(text.contains("cache -"), "{text}");
+    assert!(text.contains("reuse -"), "{text}");
+}
+
+#[test]
+fn meter_event_updates_cache_and_reuse_diagnostics() {
+    let mut app = App::new("m".into(), None, 1_000_000, String::new());
+    app.on_event(Event::Meter(crate::runtime::events::Meter {
+        context: 133_000,
+        prompt: 130_000,
+        window: 1_000_000,
+        cache: Some(0.992),
+        reuse: Some(0.999),
+        total: crate::llm::provider::Usage::default(),
+        cost: None,
+        elapsed: Duration::ZERO,
+        turn: 2,
+    }));
+    assert_eq!(app.context, 133_000);
+    assert_eq!(app.cache, Some(0.992));
+    assert_eq!(app.reuse, Some(0.999));
+    let text = footer_text(&app, 200);
+    assert!(text.contains("cache 99.2% · reuse 99.9%"), "{text}");
 }
 
 #[test]
@@ -569,9 +640,8 @@ fn footer_keeps_the_model_and_the_turn() {
         .map(|s| s.content.to_string())
         .collect();
     assert!(text.contains("test-model"), "{text}");
-    assert!(text.contains("2%"), "{text}");
+    assert!(text.contains("compact 2%"), "{text}");
     assert!(text.contains("turn 5"), "{text}");
-    assert!(text.contains("2%"), "{text}");
 }
 
 fn screen_text(terminal: &Terminal<TestBackend>) -> Vec<String> {
@@ -606,7 +676,7 @@ fn renders_the_feed_the_input_and_the_footer() {
     assert!(screen.contains("- one"), "{screen}");
     assert!(screen.contains("› next task"), "{screen}");
     assert!(screen.contains("test-model"), "{screen}");
-    assert!(screen.contains("turn 2"), "{screen}");
+    assert!(screen.contains("context 1.2k/128k"), "{screen}");
     assert!(rows.iter().all(|r| r.chars().count() <= 60), "{screen}");
 }
 
@@ -1630,4 +1700,273 @@ fn resuming_in_another_project_applies_all_agent_settings_and_resets_the_window(
         stall: 90,
     };
     assert_eq!(agent.settings(), expected);
+}
+
+fn tool_done(n: u32, exit: Option<i32>, output: &str) -> crate::runtime::events::ToolResult {
+    crate::runtime::events::ToolResult {
+        n,
+        head: format!("[exit {}, 0.2s]", exit.unwrap_or(0)),
+        exit,
+        timed_out: false,
+        cancelled: false,
+        elapsed: Duration::from_millis(200),
+        output: output.into(),
+        full: None,
+        error: None,
+        forget: None,
+        job: None,
+    }
+}
+
+#[test]
+fn live_grim_screenshot_gets_a_clickable_zoomable_thumbnail_without_repeats() {
+    let bin = TempBin::new("grim-live");
+    let shot = bin.dir.join("zen_shot.png");
+    std::fs::write(&shot, png_bytes(16, 9, [255, 0, 0, 255])).unwrap();
+    let shot_text = shot.to_string_lossy().into_owned();
+    let mut app = App::new("m".into(), None, 1000, String::new());
+    app.set_cwd(&bin.dir);
+    app.begin_turn("take a screenshot");
+    let capture = format!(
+        "set -e\nniri msg action focus-workspace 1\nsleep 0.8\ngrim -o HDMI-A-3 {shot_text}\nniri msg action focus-workspace 2\npython3 -c \"from PIL import Image; im=Image.open('{shot_text}'); print(im.size)\""
+    );
+    app.on_event(Event::ToolStart {
+        n: 1,
+        command: capture,
+        description: Some("Capture Zen Browser workspace screenshot".into()),
+        detach: false,
+    });
+    app.on_event(Event::ToolDone(tool_done(1, Some(0), "(16, 9)")));
+    let ocr = format!(
+        "tesseract --list-langs 2>&1; echo ---; tesseract {shot_text} stdout -l rus+eng --psm 3 2>/dev/null | head -80"
+    );
+    app.on_event(Event::ToolStart {
+        n: 2,
+        command: ocr,
+        description: Some("OCR the Zen Browser screenshot".into()),
+        detach: false,
+    });
+    app.on_event(Event::ToolDone(tool_done(2, Some(0), "text")));
+    assert_eq!(
+        app.feed.images().len(),
+        1,
+        "one screenshot, no repeated thumbnails"
+    );
+
+    let mut terminal = Terminal::new(TestBackend::new(90, 36)).unwrap();
+    terminal.draw(|frame| app.render(frame)).unwrap();
+    let rows = screen_text(&terminal);
+    assert!(rows.iter().any(|row| row.contains('▀')), "{rows:#?}");
+    assert_eq!(app.image_hits.len(), 1);
+    let (column, row) = app.image_hits[0].center();
+    app.on_mouse(mouse(MouseEventKind::Down(MouseButton::Left), column, row));
+    assert!(matches!(app.overlay, Overlay::Image(_)));
+    terminal.draw(|frame| app.render(frame)).unwrap();
+    let rows = screen_text(&terminal);
+    assert!(
+        rows.iter().any(|row| row.contains("Image 1/1")),
+        "{rows:#?}"
+    );
+    assert_eq!(app.on_key(press(KeyCode::Char('+'))), Action::None);
+    terminal.draw(|frame| app.render(frame)).unwrap();
+    let rows = screen_text(&terminal);
+    assert!(rows.iter().any(|row| row.contains("125%")), "{rows:#?}");
+    assert_eq!(app.on_key(press(KeyCode::Esc)), Action::None);
+    assert!(!app.overlay.is_open());
+}
+
+#[test]
+fn resuming_an_existing_session_shows_the_grim_thumbnail_and_opens_the_viewer() {
+    let bin = TempBin::new("grim-resume");
+    let session_dir = bin.dir.join("session");
+    std::fs::create_dir_all(&session_dir).unwrap();
+    let shot = bin.dir.join("zen_shot.png");
+    std::fs::write(&shot, png_bytes(16, 9, [0, 128, 255, 255])).unwrap();
+    let shot_text = shot.to_string_lossy().into_owned();
+    let capture = format!(
+        "set -e\nniri msg action focus-workspace 1\nsleep 0.8\ngrim -o HDMI-A-3 {shot_text}\nniri msg action focus-workspace 2\npython3 -c \"from PIL import Image; im=Image.open('{shot_text}'); print(im.size)\""
+    );
+    let ocr = format!(
+        "tesseract --list-langs 2>&1; echo ---; tesseract {shot_text} stdout -l rus+eng --psm 3 2>/dev/null | head -80"
+    );
+    let history = vec![
+        Msg::user_text("what is on the screenshot?"),
+        Msg {
+            role: Role::Assistant,
+            blocks: vec![
+                MsgBlock::Text("Taking a screenshot".into()),
+                MsgBlock::ToolUse {
+                    id: "call_grim".into(),
+                    name: "bash".into(),
+                    input: serde_json::json!({
+                        "command": capture,
+                        "description": "Capture Zen Browser workspace screenshot"
+                    }),
+                },
+            ],
+        },
+        Msg {
+            role: Role::User,
+            blocks: vec![MsgBlock::ToolResult {
+                id: "call_grim".into(),
+                n: 8,
+                content: "(16, 9)\n[exit 0, 1.4s]".into(),
+                is_error: false,
+            }],
+        },
+        Msg {
+            role: Role::Assistant,
+            blocks: vec![MsgBlock::ToolUse {
+                id: "call_ocr".into(),
+                name: "bash".into(),
+                input: serde_json::json!({
+                    "command": ocr,
+                    "description": "OCR the Zen Browser screenshot"
+                }),
+            }],
+        },
+        Msg {
+            role: Role::User,
+            blocks: vec![MsgBlock::ToolResult {
+                id: "call_ocr".into(),
+                n: 9,
+                content: "List of available languages\n[exit 0, 2.6s]".into(),
+                is_error: false,
+            }],
+        },
+    ];
+    crate::session::save_transcript(&session_dir, &history).unwrap();
+    let transcript_path = session_dir.join(crate::session::TRANSCRIPT_FILE);
+    let before = std::fs::read(&transcript_path).unwrap();
+    let loaded = crate::session::load_transcript(&session_dir).unwrap();
+    assert!(
+        !loaded.iter().any(|msg| msg
+            .blocks
+            .iter()
+            .any(|b| matches!(b, MsgBlock::Image { .. }))),
+        "the provider history stays text only"
+    );
+    let mut meta = sample_meta("resume-grim", "screenshot");
+    meta.cwd = bin.dir.clone();
+    let mut app = App::new("m".into(), None, 1000, String::new());
+    app.set_cwd(&bin.dir);
+    app.load(&session_dir, &meta, &loaded);
+    assert_eq!(
+        std::fs::read(&transcript_path).unwrap(),
+        before,
+        "loading and replaying never rewrites the session"
+    );
+    assert_eq!(
+        app.feed.images().len(),
+        1,
+        "no duplicate image for the OCR call"
+    );
+
+    let mut terminal = Terminal::new(TestBackend::new(90, 36)).unwrap();
+    terminal.draw(|frame| app.render(frame)).unwrap();
+    let rows = screen_text(&terminal);
+    assert!(rows.iter().any(|row| row.contains('▀')), "{rows:#?}");
+    assert_eq!(app.image_hits.len(), 1);
+    let (column, row) = app.image_hits[0].center();
+    app.on_mouse(mouse(MouseEventKind::Down(MouseButton::Left), column, row));
+    assert!(matches!(app.overlay, Overlay::Image(_)));
+    terminal.draw(|frame| app.render(frame)).unwrap();
+    let rows = screen_text(&terminal);
+    assert!(
+        rows.iter().any(|row| row.contains("Image 1/1")),
+        "{rows:#?}"
+    );
+    assert_eq!(app.on_key(press(KeyCode::Esc)), Action::None);
+    assert!(!app.overlay.is_open());
+}
+
+#[test]
+fn explicit_bash_image_argument_shows_a_local_image_once() {
+    let bin = TempBin::new("explicit-image");
+    let shot = bin.dir.join("shot.png");
+    std::fs::write(&shot, png_bytes(10, 10, [0, 255, 0, 255])).unwrap();
+    let mut app = App::new("m".into(), None, 1000, String::new());
+    app.set_cwd(&bin.dir);
+    app.begin_turn("show the screenshot");
+    for n in [1, 2] {
+        app.on_event(Event::ToolImage {
+            n,
+            path: shot.to_string_lossy().into_owned(),
+        });
+        app.on_event(Event::ToolStart {
+            n,
+            command: "echo saved".into(),
+            description: Some("Save screenshot".into()),
+            detach: false,
+        });
+        app.on_event(Event::ToolDone(tool_done(n, Some(0), "saved")));
+    }
+    assert_eq!(app.feed.images().len(), 1);
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    terminal.draw(|frame| app.render(frame)).unwrap();
+    assert_eq!(app.image_hits.len(), 1);
+
+    let mut resumed = App::new("m".into(), None, 1000, String::new());
+    resumed.set_cwd(&bin.dir);
+    resumed.replay(&[
+        Msg {
+            role: Role::Assistant,
+            blocks: vec![MsgBlock::ToolUse {
+                id: "call_show".into(),
+                name: "bash".into(),
+                input: serde_json::json!({
+                    "command": "echo saved",
+                    "description": "Show screenshot",
+                    "image": shot.to_string_lossy()
+                }),
+            }],
+        },
+        Msg {
+            role: Role::User,
+            blocks: vec![MsgBlock::ToolResult {
+                id: "call_show".into(),
+                n: 1,
+                content: "saved\n[exit 0, 0.2s]".into(),
+                is_error: false,
+            }],
+        },
+    ]);
+    assert_eq!(resumed.feed.images().len(), 1);
+}
+
+#[test]
+fn tool_images_ignore_symlinks_failures_and_paths_only_mentioned_in_output() {
+    let bin = TempBin::new("image-safety");
+    let shot = bin.dir.join("shot.png");
+    std::fs::write(&shot, png_bytes(10, 10, [255, 255, 0, 255])).unwrap();
+    let shot_text = shot.to_string_lossy().into_owned();
+    let link = bin.dir.join("link.png");
+    std::os::unix::fs::symlink(&shot, &link).unwrap();
+    let mut app = App::new("m".into(), None, 1000, String::new());
+    app.set_cwd(&bin.dir);
+    app.begin_turn("check");
+    let cases = [
+        (1, format!("echo {shot_text}"), Some(0), None),
+        (2, format!("cat {shot_text}"), Some(0), None),
+        (
+            3,
+            format!("true"),
+            Some(0),
+            Some(link.to_string_lossy().into_owned()),
+        ),
+        (4, format!("grim {shot_text}"), Some(1), None),
+    ];
+    for (n, command, exit, image) in cases {
+        if let Some(path) = image {
+            app.on_event(Event::ToolImage { n, path });
+        }
+        app.on_event(Event::ToolStart {
+            n,
+            command,
+            description: None,
+            detach: false,
+        });
+        app.on_event(Event::ToolDone(tool_done(n, exit, &shot.to_string_lossy())));
+    }
+    assert!(app.feed.images().is_empty());
 }

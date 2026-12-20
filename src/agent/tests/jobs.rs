@@ -973,3 +973,26 @@ async fn delayed_poll_is_rejected_before_execution_and_points_to_live_job() {
     drop(a);
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[tokio::test]
+async fn explicit_image_argument_can_show_a_local_image_without_a_command() {
+    let (mut a, root) = temp_agent("image-only");
+    let (content, err) = bash_call(
+        &mut a,
+        1,
+        serde_json::json!({
+            "description": "Show the screenshot",
+            "image": "/tmp/shot.png"
+        }),
+    )
+    .await;
+    assert!(!err, "{content}");
+    assert!(content.contains("/tmp/shot.png"), "{content}");
+    assert!(
+        a.history
+            .iter()
+            .all(|msg| msg.blocks.iter().all(|b| !matches!(b, Block::Image { .. })))
+    );
+    drop(a);
+    let _ = std::fs::remove_dir_all(root);
+}

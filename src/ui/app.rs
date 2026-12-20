@@ -56,6 +56,8 @@ pub(super) enum Action {
     Mouse(bool),
     /// A user message carrying pasted images (plain text stays `Task`).
     Message(UserMessage),
+    /// Ctrl+Enter during a turn: interrupt and send this oldest queued message.
+    Steer(UserMessage),
 }
 
 enum Phase {
@@ -1085,6 +1087,9 @@ impl App {
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
 
+        if ctrl && key.code == KeyCode::Enter && self.busy() {
+            return self.steer();
+        }
         if ctrl && key.code == KeyCode::Char('c') {
             if self.busy() {
                 return Action::Interrupt;
@@ -1429,6 +1434,28 @@ impl App {
         }
     }
 
+    /// Ctrl+Enter during a turn: a non-empty draft joins the tail of the queue,
+    /// then the oldest queued message is handed over immediately. With an empty
+    /// draft and an empty queue there is nothing to do and the turn keeps going.
+    fn steer(&mut self) -> Action {
+        let text = self.expand_pastes(&self.input.text());
+        if !text.trim().is_empty() {
+            self.pending_echo = None;
+            self.input.clear();
+            self.menu = None;
+            self.history.push(&text);
+            self.history.reset();
+            if let Err(e) = self.history.save(&self.history_path) {
+                self.flash(format!("input history: {e}"));
+            }
+            self.queue.push_back(text);
+        }
+        let Some(text) = self.queue.pop_front() else {
+            return Action::None;
+        };
+        Action::Steer(self.user_message(&text))
+    }
+
     fn submit(&mut self) -> Action {
         let text = self.expand_pastes(&self.input.text());
         if text.trim().is_empty() {
@@ -1551,7 +1578,7 @@ impl App {
         }
         if self.busy() {
             self.queue.push_back(text);
-            self.flash("queued · it goes at the next step");
+            self.flash("queued · enter sends later, ctrl+enter steers now");
             return Action::None;
         }
         let message = self.user_message(&text);

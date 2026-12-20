@@ -422,11 +422,18 @@ fn question_mark_opens_only_the_keys_and_pages_them() {
     let mut terminal = Terminal::new(TestBackend::new(80, 10)).unwrap();
     terminal.draw(|frame| app.render(frame)).unwrap();
     let screen = screen_text(&terminal).join("\n");
-    assert!(screen.contains("ctrl+r"), "{screen}");
+    assert!(screen.contains("ctrl+enter"), "{screen}");
     assert!(!screen.contains("/diff"), "{screen}");
     assert!(
         screen.contains("1/") && screen.contains("↑↓ more · esc close"),
         "{screen}"
+    );
+    app.on_key(press(KeyCode::Down));
+    terminal.draw(|frame| app.render(frame)).unwrap();
+    let second = screen_text(&terminal).join("\n");
+    assert!(
+        second.contains("ctrl+r") && second.contains("2/"),
+        "{second}"
     );
     app.on_key(press(KeyCode::Esc));
     assert!(!app.overlay.is_open());
@@ -604,7 +611,7 @@ fn a_busy_turn_shows_the_activity_and_the_queue() {
     terminal.draw(|frame| app.render(frame)).unwrap();
     let screen = screen_text(&terminal).join("\n");
     assert!(screen.contains("Running"), "{screen}");
-    assert!(screen.contains("at the next step"), "{screen}");
+    assert!(screen.contains("ctrl+enter steers"), "{screen}");
     assert!(screen.contains("esc to interrupt"), "{screen}");
 }
 
@@ -682,6 +689,51 @@ fn a_submit_during_a_turn_is_queued() {
     assert_eq!(app.submit(), Action::None);
     assert_eq!(app.queue.pop_front().as_deref(), Some("second"));
     assert!(app.input.is_blank());
+}
+
+#[test]
+fn ctrl_enter_during_a_turn_steers_one_oldest_message_fifo() {
+    let mut app = App::new("m".into(), None, 1000, String::new());
+    app.begin_turn("first");
+    app.queue.push_back("older".into());
+    app.input.set_text("newer");
+    let steer = KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL);
+    match app.on_key(steer) {
+        Action::Steer(message) => assert_eq!(message.label, "older"),
+        other => panic!("expected steering the older message, got {other:?}"),
+    }
+    assert!(app.input.is_blank());
+    assert_eq!(app.queue.front().map(String::as_str), Some("newer"));
+
+    match app.on_key(steer) {
+        Action::Steer(message) => assert_eq!(message.label, "newer"),
+        other => panic!("expected steering the queued message, got {other:?}"),
+    }
+    assert!(app.queue.is_empty());
+    assert_eq!(app.on_key(steer), Action::None);
+    assert!(app.queue.is_empty());
+}
+
+#[test]
+fn ctrl_enter_with_only_a_draft_sends_it_immediately() {
+    let mut app = App::new("m".into(), None, 1000, String::new());
+    app.begin_turn("first");
+    app.input.set_text("now");
+    let steer = KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL);
+    match app.on_key(steer) {
+        Action::Steer(message) => assert_eq!(message.label, "now"),
+        other => panic!("expected steering the draft, got {other:?}"),
+    }
+    assert!(app.input.is_blank());
+    assert!(app.queue.is_empty());
+}
+
+#[test]
+fn ctrl_enter_when_idle_still_submits_like_enter() {
+    let mut app = App::new("m".into(), None, 1000, String::new());
+    app.input.set_text("hello");
+    let steer = KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL);
+    assert_eq!(app.on_key(steer), Action::Task("hello".into()));
 }
 
 #[test]

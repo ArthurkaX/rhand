@@ -28,6 +28,7 @@ fn agent() -> Agent {
         total: Usage::default(),
         started: Instant::now(),
         cancel: Arc::new(AtomicBool::new(false)),
+        steer: Arc::new(SteerSignal::default()),
         sink: Arc::new(Mutex::new(Box::new(crate::runtime::events::Null))),
         notes: Vec::new(),
         snap_warned: false,
@@ -440,5 +441,6 @@ mod compaction;
 mod history;
 mod jobs;
 mod sessions;
+mod steer;
 mod telemetry;
 mod turns;

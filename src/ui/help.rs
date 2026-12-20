@@ -7,7 +7,11 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     ("/", "commands"),
     ("@", "mention a file"),
     ("!", "shell command"),
-    ("enter", "send"),
+    ("enter", "send; during a turn it queues"),
+    (
+        "ctrl+enter",
+        "steer: interrupt and send the oldest queued message now",
+    ),
     ("shift/alt-enter", "new line"),
     ("↑ ↓", "history"),
     ("ctrl+r", "search history"),

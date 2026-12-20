@@ -3,11 +3,18 @@ use super::*;
 impl Agent {
     pub async fn run(&mut self, task: String) -> Result<String> {
         let blocks = vec![Block::Text(task.clone())];
-        self.run_input(task.clone(), blocks, true, Some(task)).await
+        self.run_input(task.clone(), blocks, true, Some(task))
+            .await?
+            .into_answer()
     }
 
     /// Runs a user turn whose blocks may include pasted images.
     pub async fn run_user(&mut self, message: UserMessage) -> Result<String> {
+        self.run_user_outcome(message).await?.into_answer()
+    }
+
+    /// Runs a user turn, reporting steering as a typed outcome.
+    pub async fn run_user_outcome(&mut self, message: UserMessage) -> Result<TurnResult> {
         let task = user_task_text(&message.blocks);
         self.run_input(message.label, message.blocks, true, Some(task))
             .await
@@ -15,6 +22,11 @@ impl Agent {
 
     /// Runs a new turn with harness notes (and an optional queued user message).
     pub async fn run_harness(&mut self, turn: HarnessTurn) -> Result<String> {
+        self.run_harness_outcome(turn).await?.into_answer()
+    }
+
+    /// Runs a harness turn, reporting steering as a typed outcome.
+    pub async fn run_harness_outcome(&mut self, turn: HarnessTurn) -> Result<TurnResult> {
         let task = turn.user.as_ref().map(|user| user_task_text(&user.blocks));
         let label = turn
             .user
@@ -31,14 +43,14 @@ impl Agent {
         if blocks.is_empty() {
             blocks.push(Block::Text(String::new()));
         }
-        let answer = self.run_input(label, blocks, false, task).await;
+        let outcome = self.run_input(label, blocks, false, task).await;
         #[cfg(test)]
-        if answer.is_ok() && self.test_events_after_turn > 0 {
+        if matches!(&outcome, Ok(TurnResult::Answer(_))) && self.test_events_after_turn > 0 {
             self.test_events_after_turn -= 1;
             self.job_notices
                 .push("[harness] test background event".into());
         }
-        answer
+        outcome
     }
 
     pub(super) async fn run_input(
@@ -47,7 +59,7 @@ impl Agent {
         mut blocks: Vec<Block>,
         add_prefetch: bool,
         new_task: Option<String>,
-    ) -> Result<String> {
+    ) -> Result<TurnResult> {
         self.load_transcript_if_edited("between turns");
         self.checkpoint_turn(&label);
         self.task = label.clone();
@@ -85,20 +97,63 @@ impl Agent {
         let mut overflow_compacted = false;
         let mut accumulated = String::new();
         for _ in 1..=self.cfg.max_turns {
+            if self.steer_requested() {
+                return Ok(self.abort_for_steer());
+            }
             if !overflow_compacted {
                 self.prepare_request();
                 if let Some(task) = on_task_compact.take() {
-                    self.compact_context_with_task(true, Some(&task)).await?;
+                    let compacted = {
+                        let steer = self.steer_handle();
+                        let mut future =
+                            Box::pin(self.compact_context_with_task(true, Some(&task)));
+                        tokio::select! {
+                            biased;
+                            out = &mut future => Some(out),
+                            _ = steer.wait() => None,
+                        }
+                    };
+                    match compacted {
+                        Some(out) => {
+                            out?;
+                        }
+                        None => return Ok(self.abort_for_steer()),
+                    }
                 }
-                self.compact_context(false).await?;
+                let compacted = {
+                    let steer = self.steer_handle();
+                    let mut future = Box::pin(self.compact_context(false));
+                    tokio::select! {
+                        biased;
+                        out = &mut future => Some(out),
+                        _ = steer.wait() => None,
+                    }
+                };
+                match compacted {
+                    Some(out) => {
+                        out?;
+                    }
+                    None => return Ok(self.abort_for_steer()),
+                }
             }
 
             let mut retried_thinking = false;
             let (reply, metrics) = loop {
                 self.prepare_request();
-                let (result, metrics) = self
-                    .complete(RequestOptions::normal(ToolChoice::Auto))
-                    .await;
+                let completed = {
+                    let steer = self.steer_handle();
+                    let mut future =
+                        Box::pin(self.complete(RequestOptions::normal(ToolChoice::Auto)));
+                    tokio::select! {
+                        biased;
+                        out = &mut future => Some(out),
+                        _ = steer.wait() => None,
+                    }
+                };
+                let Some((result, metrics)) = completed else {
+                    self.emit(Event::TextEnd);
+                    return Ok(self.abort_for_steer());
+                };
                 match result {
                     Ok(r) => {
                         self.edited_pending = false;
@@ -245,6 +300,9 @@ impl Agent {
                     None,
                 );
                 if truncated {
+                    if self.steer_requested() {
+                        return Ok(self.abort_for_steer());
+                    }
                     continue;
                 }
                 self.emit(Event::Meter(meter));
@@ -252,14 +310,20 @@ impl Agent {
                 if text.trim().is_empty() {
                     bail!("model returned an empty reply without calling bash");
                 }
-                return Ok(text);
+                return Ok(TurnResult::Answer(text));
             }
 
             accumulated.clear();
             let tools_started = Instant::now();
             let mut results = Vec::new();
+            let mut skipped_for_steer = false;
             for (id, input) in tool_uses {
-                results.push(self.run_tool(&id, input).await);
+                if skipped_for_steer || self.steer_requested() {
+                    skipped_for_steer = true;
+                    results.push(self.steer_skipped_result(&id));
+                } else {
+                    results.push(self.run_tool(&id, input).await);
+                }
             }
             let bash_ms = Some(tools_started.elapsed().as_millis() as u64);
             if truncated {
@@ -295,8 +359,14 @@ impl Agent {
                 None,
             );
             self.emit(Event::Meter(meter));
+            if self.steer_requested() {
+                return Ok(self.abort_for_steer());
+            }
         }
 
+        if self.steer_requested() {
+            return Ok(self.abort_for_steer());
+        }
         bail!("no final answer after {} turns", self.cfg.max_turns)
     }
 
@@ -444,6 +514,35 @@ impl Agent {
             blocks,
         });
         self.persist();
+    }
+
+    /// A handle the terminal loop uses to raise Ctrl+Enter steering.
+    pub fn steer_handle(&self) -> SteerHandle {
+        SteerHandle(Arc::clone(&self.steer))
+    }
+
+    fn steer_requested(&self) -> bool {
+        self.steer.requested()
+    }
+
+    /// Stops the turn at the next safe point: all history up to here is saved,
+    /// and the terminal loop starts the steering message as the next turn.
+    pub(super) fn abort_for_steer(&mut self) -> TurnResult {
+        self.persist();
+        self.steer.reset();
+        TurnResult::Steered
+    }
+
+    /// Closes a tool call that was skipped because the user steered the model.
+    fn steer_skipped_result(&mut self, id: &str) -> Block {
+        self.calls += 1;
+        Block::ToolResult {
+            id: id.to_string(),
+            n: self.calls,
+            content: "interrupted by the user (Ctrl+Enter) to steer the model; this tool call was not run"
+                .into(),
+            is_error: true,
+        }
     }
 
     /// The provider's name, for `/status`.

@@ -302,8 +302,10 @@ impl Agent {
             let live = Arc::clone(&self.sink);
             let wait_pty = pty.clone();
             let wait_cancel = Arc::clone(&cancel);
+            let wait_steer = Arc::clone(&self.steer);
             let outcome = match tokio::task::spawn_blocking(move || {
                 let cancelled = || wait_cancel.load(Ordering::SeqCst);
+                let released = || wait_steer.requested();
                 let on_output = |text: &str| {
                     if let Ok(mut sink) = live.lock() {
                         sink.emit(Event::ToolOutput {
@@ -312,7 +314,7 @@ impl Agent {
                         });
                     }
                 };
-                wait_pty.wait(from, until, &cancelled, true, &on_output)
+                wait_pty.wait_releasable(from, until, &cancelled, &released, true, &on_output)
             })
             .await
             {
@@ -402,6 +404,40 @@ impl Agent {
                         cancelled: true,
                         elapsed: outcome.elapsed,
                         job: None,
+                        full_path,
+                    },
+                );
+            }
+
+            if self.steer.requested() {
+                let job_id = match self.ensure_job(&pty, &mut job) {
+                    Ok(job_id) => job_id,
+                    Err(e) => {
+                        pty.kill();
+                        return (
+                            self.failed(id, n, format!("failed to start the job log: {e:#}")),
+                            None,
+                        );
+                    }
+                };
+                if let Some(j) = self.jobs.iter_mut().find(|job| job.id == job_id) {
+                    j.offset = from;
+                }
+                let full_path = self.job_log_path(job, buffer.lost());
+                let tail = format!(
+                    "{}\n[steered by the user (Ctrl+Enter); the command keeps running]",
+                    running_line(job_id, pty.pid, outcome.elapsed)
+                );
+                return self.tool_result_from_output(
+                    id,
+                    n,
+                    ToolOutput {
+                        text: buffer.text(),
+                        tail,
+                        exit: None,
+                        cancelled: false,
+                        elapsed: outcome.elapsed,
+                        job: Some(job_id),
                         full_path,
                     },
                 );
@@ -669,8 +705,10 @@ impl Agent {
             let live = Arc::clone(&self.sink);
             let wait_pty = pty.clone();
             let wait_cancel = Arc::clone(&cancel);
+            let wait_steer = Arc::clone(&self.steer);
             let outcome = match tokio::task::spawn_blocking(move || {
                 let cancelled = || wait_cancel.load(Ordering::SeqCst);
+                let released = || wait_steer.requested();
                 let on_output = |text: &str| {
                     if let Ok(mut sink) = live.lock() {
                         sink.emit(Event::ToolOutput {
@@ -679,7 +717,7 @@ impl Agent {
                         });
                     }
                 };
-                wait_pty.wait(from, until, &cancelled, true, &on_output)
+                wait_pty.wait_releasable(from, until, &cancelled, &released, true, &on_output)
             })
             .await
             {
@@ -770,6 +808,28 @@ impl Agent {
                         cancelled: true,
                         elapsed: outcome.elapsed,
                         job: None,
+                        full_path,
+                    },
+                );
+            }
+
+            if self.steer.requested() {
+                self.reset_job_monitor(job_id, end, Instant::now());
+                let full_path = buffer.lost().then_some(log);
+                let tail = format!(
+                    "{}\n[steered by the user (Ctrl+Enter); the job keeps running]",
+                    running_line(job_id, pty.pid, outcome.elapsed)
+                );
+                return self.tool_result_from_output(
+                    id,
+                    n,
+                    ToolOutput {
+                        text: buffer.text(),
+                        tail,
+                        exit: None,
+                        cancelled: false,
+                        elapsed: outcome.elapsed,
+                        job: Some(job_id),
                         full_path,
                     },
                 );

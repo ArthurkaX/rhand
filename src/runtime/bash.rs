@@ -413,11 +413,27 @@ impl PtyRun {
     /// cancellation. With `cancel_kills` the command's group is killed on
     /// cancellation (a foreground command); otherwise it keeps running (a
     /// background job the turn merely waits on).
+    #[allow(dead_code)]
     pub fn wait(
         &self,
         from: usize,
         until: Instant,
         cancelled: &dyn Fn() -> bool,
+        cancel_kills: bool,
+        on_output: &dyn Fn(&str),
+    ) -> WaitOutcome {
+        self.wait_releasable(from, until, cancelled, &|| false, cancel_kills, on_output)
+    }
+
+    /// Like [`Self::wait`], but `released` stops the wait without touching the
+    /// process. The caller can then hand the still-running PTY to a job.
+    #[allow(clippy::too_many_arguments)]
+    pub fn wait_releasable(
+        &self,
+        from: usize,
+        until: Instant,
+        cancelled: &dyn Fn() -> bool,
+        released: &dyn Fn() -> bool,
         cancel_kills: bool,
         on_output: &dyn Fn(&str),
     ) -> WaitOutcome {
@@ -470,6 +486,19 @@ impl PtyRun {
                         running: true,
                     };
                 }
+            }
+            if !saw_cancel && released() {
+                let (output, end) = state.output_since(from);
+                let elapsed = self.started.elapsed();
+                drop(state);
+                return WaitOutcome {
+                    output,
+                    end_offset: end,
+                    exit_code: None,
+                    cancelled: false,
+                    elapsed,
+                    running: true,
+                };
             }
             if saw_cancel
                 && let Some(deadline) = cancel_deadline

@@ -111,11 +111,76 @@ pub struct RuntimeSettings {
     pub stall: u64,
 }
 
+/// The signal behind Ctrl+Enter steering: the terminal loop raises it while
+/// the agent's turn future is running, and the agent notices it at its next
+/// await point (provider stream, bash wait, or between steps).
+#[derive(Default)]
+pub struct SteerSignal {
+    requested: AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+impl SteerSignal {
+    pub fn requested(&self) -> bool {
+        self.requested.load(Ordering::SeqCst)
+    }
+
+    pub fn reset(&self) {
+        self.requested.store(false, Ordering::SeqCst);
+    }
+}
+
+/// A cheap handle the interface keeps to raise and reset the steer signal.
+#[derive(Clone)]
+pub struct SteerHandle(Arc<SteerSignal>);
+
+impl SteerHandle {
+    pub fn request(&self) {
+        self.0.requested.store(true, Ordering::SeqCst);
+        self.0.notify.notify_one();
+    }
+
+    pub fn reset(&self) {
+        self.0.requested.store(false, Ordering::SeqCst);
+    }
+
+    pub fn requested(&self) -> bool {
+        self.0.requested()
+    }
+
+    async fn wait(&self) {
+        loop {
+            if self.requested() {
+                return;
+            }
+            self.0.notify.notified().await;
+        }
+    }
+}
+
 /// A turn started by harness events, optionally together with a user message.
 #[derive(Clone, Debug)]
 pub struct HarnessTurn {
     pub notes: String,
     pub user: Option<UserMessage>,
+}
+
+/// How a turn ended: with its final answer or interrupted by steering.
+#[derive(Debug, PartialEq, Eq)]
+pub enum TurnResult {
+    Answer(String),
+    Steered,
+}
+
+impl TurnResult {
+    fn into_answer(self) -> Result<String> {
+        match self {
+            Self::Answer(answer) => Ok(answer),
+            Self::Steered => Err(anyhow::anyhow!(
+                "the turn was interrupted by Ctrl+Enter steering"
+            )),
+        }
+    }
 }
 
 enum JobKind {
@@ -238,6 +303,8 @@ pub struct Agent {
     started: Instant,
     /// Set to stop the command of the current turn (Ctrl-C).
     cancel: Arc<AtomicBool>,
+    /// Set by Ctrl+Enter to interrupt the turn and hand over one queued message.
+    steer: Arc<SteerSignal>,
     /// Where turn events go: stderr when headless, the feed in the TUI.
     sink: Arc<Mutex<Box<dyn Sink>>>,
     /// Harness notes delivered to the model before the next user message (/undo, /context).
@@ -367,6 +434,7 @@ impl Agent {
             total,
             started: Instant::now(),
             cancel: Arc::new(AtomicBool::new(false)),
+            steer: Arc::new(SteerSignal::default()),
             sink: Arc::new(Mutex::new(sink)),
             notes: Vec::new(),
             snap_warned: false,

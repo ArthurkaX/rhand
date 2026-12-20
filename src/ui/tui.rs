@@ -1,6 +1,7 @@
 //! The terminal loop: raw mode, the alternate screen, the tick and the select
 //! between the agent's turn, terminal events and the event channel.
 
+use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -9,10 +10,13 @@ use std::time::Duration;
 
 use std::io::Write;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use anyhow::{Context, Result};
-use crossterm::event::{Event as TermEvent, EventStream, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    Event as TermEvent, EventStream, KeyCode, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags,
+    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+};
 use crossterm::{cursor, execute, terminal};
 use futures_util::StreamExt;
 use ratatui::Terminal;
@@ -20,7 +24,7 @@ use ratatui::backend::CrosstermBackend;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::MissedTickBehavior;
 
-use crate::agent::{Agent, HarnessTurn, TranscriptLoad, UserMessage};
+use crate::agent::{Agent, HarnessTurn, TranscriptLoad, TurnResult, UserMessage};
 use crate::runtime::events::Event;
 use crate::session;
 use crate::ui::app::{Action, App, TurnOutcome};
@@ -211,6 +215,7 @@ async fn event_loop(
     restart: &Restart,
 ) -> Result<()> {
     let mut next: Option<PendingTurn> = None;
+    let mut steered: VecDeque<UserMessage> = VecDeque::new();
     let mut dirty = true;
     loop {
         if app.wants_quit() || app.wants_restart() {
@@ -222,7 +227,8 @@ async fn event_loop(
                 PendingTurn::Harness(harness) => app.begin_harness_turn(harness),
             }
             draw(terminal, app)?;
-            let outcome = run_turn(agent, app, terminal, events, rx, tick, &turn).await?;
+            let (outcome, more) = run_turn(agent, app, terminal, events, rx, tick, &turn).await?;
+            steered.extend(more);
             drain(rx, app);
             let quit = app.wants_quit();
             app.end_turn(&outcome);
@@ -232,7 +238,8 @@ async fn event_loop(
             if quit || app.wants_restart() {
                 return Ok(());
             }
-            next = pending_turn(agent, app.next_queued());
+            let user = steered.pop_front().or_else(|| app.next_queued());
+            next = pending_turn(agent, user);
             dirty = true;
             continue;
         }
@@ -250,6 +257,10 @@ async fn event_loop(
                             next = pending_turn(agent, Some(UserMessage::text(task)));
                         }
                         Action::Message(message) => {
+                            agent.poll_jobs();
+                            next = pending_turn(agent, Some(message));
+                        }
+                        Action::Steer(message) => {
                             agent.poll_jobs();
                             next = pending_turn(agent, Some(message));
                         }
@@ -542,18 +553,21 @@ async fn run_turn(
     rx: &mut UnboundedReceiver<Event>,
     tick: &mut tokio::time::Interval,
     turn: &PendingTurn,
-) -> Result<TurnOutcome> {
+) -> Result<(TurnOutcome, VecDeque<UserMessage>)> {
+    let steer = agent.steer_handle();
+    steer.reset();
+    let mut pending: VecDeque<UserMessage> = VecDeque::new();
     let outcome = {
         let future = async {
             match turn {
-                PendingTurn::User(user) => agent.run_user(user.clone()).await,
-                PendingTurn::Harness(turn) => agent.run_harness(turn.clone()).await,
+                PendingTurn::User(user) => agent.run_user_outcome(user.clone()).await,
+                PendingTurn::Harness(turn) => agent.run_harness_outcome(turn.clone()).await,
             }
         };
         tokio::pin!(future);
         loop {
             tokio::select! {
-                result = &mut future => break TurnOutcome::Done(result),
+                result = &mut future => break Some(result),
                 Some(event) = rx.recv() => {
                     // Coalesce a burst of streamed deltas into one frame.
                     app.on_event(event);
@@ -566,9 +580,13 @@ async fn run_turn(
                         Some(Ok(event)) => match app.on_term(event) {
                             Action::Quit => {
                                 app.request_quit();
-                                break TurnOutcome::Interrupted;
+                                break None;
                             }
-                            Action::Interrupt => break TurnOutcome::Interrupted,
+                            Action::Interrupt => break None,
+                            Action::Steer(message) => {
+                                pending.push_back(message);
+                                steer.request();
+                            }
                             Action::Clear => {
                                 terminal.clear()?;
                             }
@@ -578,7 +596,7 @@ async fn run_turn(
                             _ => {}
                         },
                         Some(Err(e)) => return Err(e).context("reading terminal events"),
-                        None => break TurnOutcome::Interrupted,
+                        None => break None,
                     }
                     draw(terminal, app)?;
                 }
@@ -586,10 +604,16 @@ async fn run_turn(
             }
         }
     };
-    if matches!(outcome, TurnOutcome::Interrupted) {
-        agent.interrupt_turn();
-    }
-    Ok(outcome)
+    let outcome = match outcome {
+        None => {
+            agent.interrupt_turn();
+            TurnOutcome::Interrupted
+        }
+        Some(Ok(TurnResult::Answer(answer))) => TurnOutcome::Done(Ok(answer)),
+        Some(Ok(TurnResult::Steered)) => TurnOutcome::Interrupted,
+        Some(Err(error)) => TurnOutcome::Done(Err(error)),
+    };
+    Ok((outcome, pending))
 }
 
 /// Applies every queued event; true when there was at least one.
@@ -658,9 +682,39 @@ fn draw(terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>, app: &mut Ap
     Ok(())
 }
 
+/// 0 = not probed, 1 = unsupported, 2 = supported.
+static KEYBOARD_ENHANCED: AtomicU8 = AtomicU8::new(0);
+/// Whether this enter pushed the kitty keyboard flags, so restore pops them.
+static KEYBOARD_PUSHED: AtomicBool = AtomicBool::new(false);
+
+fn keyboard_enhancement_supported() -> bool {
+    match KEYBOARD_ENHANCED.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let supported = matches!(
+                crossterm::terminal::supports_keyboard_enhancement(),
+                Ok(true)
+            );
+            KEYBOARD_ENHANCED.store(if supported { 2 } else { 1 }, Ordering::Relaxed);
+            supported
+        }
+    }
+}
+
 fn enter() -> Result<Terminal<CrosstermBackend<std::io::Stdout>>> {
     terminal::enable_raw_mode().context("enabling raw mode")?;
     let mut out = std::io::stdout();
+    KEYBOARD_PUSHED.store(false, Ordering::Relaxed);
+    if keyboard_enhancement_supported()
+        && execute!(
+            out,
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        )
+        .is_ok()
+    {
+        KEYBOARD_PUSHED.store(true, Ordering::Relaxed);
+    }
     let entered = execute!(
         out,
         terminal::EnterAlternateScreen,
@@ -669,6 +723,9 @@ fn enter() -> Result<Terminal<CrosstermBackend<std::io::Stdout>>> {
         cursor::Hide
     );
     if let Err(e) = entered {
+        if KEYBOARD_PUSHED.swap(false, Ordering::Relaxed) {
+            let _ = execute!(out, PopKeyboardEnhancementFlags);
+        }
         let _ = terminal::disable_raw_mode();
         return Err(e).context("entering the alternate screen");
     }
@@ -703,6 +760,9 @@ fn set_mouse(on: bool) -> Result<()> {
 
 fn restore() {
     let mut out = std::io::stdout();
+    if KEYBOARD_PUSHED.swap(false, Ordering::Relaxed) {
+        let _ = execute!(out, PopKeyboardEnhancementFlags);
+    }
     let _ = execute!(
         out,
         crossterm::event::DisableBracketedPaste,

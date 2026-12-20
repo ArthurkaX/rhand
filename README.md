@@ -81,7 +81,7 @@ Options: `--config <path>`, `-p, --provider anthropic|openai`, `-m, --model <id>
  ● Running…  8s · ↓ 120 tokens · esc to interrupt
  │  $ cargo test · 8s
  │    error[E0308]: mismatched types
- ↳ a message typed during the turn · at the next step · ↑ takes it back
+ ↳ a message typed during the turn · waits · ctrl+enter steers · ↑ takes it back
 ──────────────────────────────────────────────────────────────────────────────
  › fix the failing test
 ──────────────────────────────────────────────────────────────────────────────
@@ -103,7 +103,17 @@ the input history (kept in `${XDG_STATE_HOME:-~/.local/state}/rhand/input_histor
 this folder's messages first) and, on an empty input during a turn, takes back the
 last queued message. Tab or Enter completes `/commands` and `@files` (prefixes
 first, then names containing what was typed; folders stay open); a message typed
-while the model works is queued for the next step. Big pastes become
+while the model works is queued and waits for the turn to finish or for the next
+Ctrl-Enter. During a turn Ctrl-Enter appends a non-empty draft to the tail of
+that queue and immediately interrupts the current generation and sends the model
+exactly one oldest queued message (FIFO); it also sends the oldest queued message
+with an empty input, while an empty input and empty queue do nothing. The rest
+of the queue waits for normal turn completion or another Ctrl-Enter. History and
+finished work stay; a running bash command is moved to a background job without
+killing it, with its job id and output reported to the model and matching tool
+call/result pairs kept. Ctrl-Enter needs a terminal that reports it distinctly
+(rhand enables the kitty keyboard protocol when the terminal supports it; in
+others Ctrl-Enter may arrive as plain Enter). Big pastes become
 `[Pasted text #N +M lines]` placeholders, are removed whole and expand on send.
 `!command` runs in the shell here without the model seeing it.
 

@@ -3,6 +3,12 @@ name = "rhand"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
+description = "An observable, steerable coding subagent for the terminal"
+license = "MIT"
+repository = "https://github.com/ArthurkaX/rhand"
+readme = "README.md"
+keywords = ["coding-agent", "llm", "cli", "tui", "openai"]
+categories = ["command-line-utilities", "development-tools"]
 
 [dependencies]
 anyhow = "1.0.105"

@@ -1,10 +1,12 @@
 # rhand (`rh`)
 
-A coding agent for the terminal, written in Rust. You give it a task in a project folder; the model reads, edits and runs things through a single `bash` tool until the task is done.
+An observable, steerable coding subagent for the terminal, written in Rust. You give it a task in a project folder; the model reads, edits and runs things through a single `bash` tool until the task is done.
+
+rhand is designed to run in a live, persistent terminal — for example inside herdr with its `hc` CLI — where a parent agent delegates tasks to it and tracks its status, while a human can inspect or attach to the same session at any time to watch, interrupt, or steer. It also works as a standalone full-screen TUI or as a headless command.
 
 ## Why
 
-rhand follows the [Freehand](https://github.com/microsoft/FreeHand) approach: one tool, a short prompt, a meter after every turn (context, tokens, cost, time), and a model that manages its own context. rhand packs that into native binaries and adds a full-screen TUI, resumable sessions, per-turn undo, background jobs with a watchdog, and telemetry. A few ideas come from [a0lite](https://github.com/agent0ai/a0lite). The design principles are in [PLAN.md](PLAN.md).
+rhand follows the [FreeHand](https://github.com/microsoft/FreeHand) approach: one tool, a short prompt, a meter after every turn (context, tokens, cost, time), and a model that manages its own context. rhand packs that into native binaries and adds a full-screen TUI, resumable sessions, per-turn undo, background jobs with a watchdog, and telemetry. A few ideas come from [a0lite](https://github.com/agent0ai/a0lite).
 
 There is no sandbox or approval step: commands run with your user's permissions.
 
@@ -13,19 +15,38 @@ There is no sandbox or approval step: commands run with your user's permissions.
 You need Linux, `bash`, `git`, Rust 1.100 or newer, and an API key for Anthropic or an OpenAI-compatible service.
 
 ```
-gh repo clone ArthurkaX/rhand && cd rhand    # private: needs access
+git clone https://github.com/ArthurkaX/rhand.git && cd rhand
 cargo build --release
 ln -s "$PWD/target/release/rh" ~/.local/bin/rh
-export ANTHROPIC_API_KEY=...                 # or see Configuration
+export ANTHROPIC_API_KEY=...                 # or see Connecting providers
 ```
 
-## Use
+## Using it as a subagent
+
+Start rhand interactively in a pane managed by herdr (or any terminal host that runs `hc`):
 
 ```
 cd your-project
-rh                                              # full-screen TUI
-rh "add a --dry-run flag to the convert command"   # one task, headless
-rh -c                                           # resume the latest session here
+rh
+```
+
+rhand stays alive in that terminal, keeps its own session and context, and reports its state on stdout using OSC 7501:
+
+```
+ESC ] 7501;state=<idle|working|done|error>:app=rhand BEL
+```
+
+`idle` is reported at start and while waiting for input, `working` during a turn, `done` after a successful turn, and `error` after a failed one. A parent agent can delegate work with `hc send` and watch the state sequence rather than parsing the transcript. If a task needs clarification or correction, the human can attach to the live terminal at any time, type a message into the running session, or interrupt the turn with Esc.
+
+Headless `rh "task"` runs do not send OSC reports; use an interactive rhand session when a parent needs to observe status.
+
+Standalone use is the same binary:
+
+```
+cd your-project
+rh                                                # full-screen TUI
+rh "add a --dry-run flag to the convert command"  # one task, headless
+rh -c                                             # resume the latest session here
 ```
 
 The model's text, the commands, short output previews and the meter go to stderr; the final answer goes to stdout. Full command output and background job logs are kept in `${XDG_STATE_HOME:-~/.local/state}/rhand/sessions/<timestamp>/`.
@@ -33,10 +54,6 @@ The model's text, the commands, short output previews and the meter go to stderr
 Options: `--config <path>`, `-p, --provider anthropic|openai`, `-m, --model <id>`, `-c, --continue` (resume the latest session in this folder), `-r, --resume [id]` (resume a session; without an id a picker opens), `--stats [session-id ...]` (print per-step telemetry for the given or recent sessions in this folder).
 
 `rh-viz` (second binary in the crate) is a read-only web monitor for active sessions: run `cargo run --bin rh-viz` (or `rh-viz --port <port>`) and open `http://127.0.0.1:7717/`. It shows the context breakdown and a per-message token map, updating live over SSE, and can also list recent sessions.
-
-`bench/compare.sh NAME TASKS [AUTOCOMPACT]` runs the same tasks through freehand and rh behind logging proxies and prints what each sent (needs `local-proxy` on :18080; runs go to `~/Scratch/rhand/bench/`).
-
-`bench/prefetch-ab.sh NAME TASKS [CONFIG]` runs the tasks with prefetch on/off and compares telemetry (`CHECK=...` runs a quality check).
 
 ## Repository layout
 
@@ -50,7 +67,6 @@ Options: `--config <path>`, `-p, --provider anthropic|openai`, `-m, --model <id>
 | `src/util/` | clipboard, base64 and text helpers |
 | `src/*.rs` | history, sessions, compaction, prefetch, snapshots (undo), telemetry, the meter |
 | `src/bin/rh_viz.rs`, `src/viz/` | the `rh-viz` web monitor |
-| `bench/` | scripts that compare rh with freehand and prefetch on with off |
 
 ## Interactive mode
 
@@ -129,9 +145,123 @@ text, the commands, short output previews and the meter go to stderr, the final
 answer to stdout. On a pipe without a task it keeps the old line-based REPL
 (`rh> `, one history across tasks).
 
+## Connecting providers
+
+rhand talks to the Anthropic Messages API and to any OpenAI-compatible Chat Completions API (OpenAI, OpenRouter, Ollama, vLLM, llama.cpp, LiteLLM, or a custom gateway/proxy). Pick `provider = "anthropic"` or `provider = "openai"` in the config file, or pass `-p anthropic|openai` on the command line.
+
+### Anthropic
+
+```toml
+# ~/.config/rhand/config.toml
+provider = "anthropic"
+model = "claude-opus-5-5"          # default
+# base_url = "https://api.anthropic.com"
+# api_key = "..."                  # or api_key_file / api_key_env, default ANTHROPIC_API_KEY
+# max_tokens = 32000
+# effort = "high"                  # output_config.effort: low, medium, high, xhigh, max
+```
+
+`ANTHROPIC_API_KEY` is used when no key is set in the config, and `ANTHROPIC_AUTH_TOKEN` is accepted as a bearer token.
+
+### Any OpenAI-compatible service
+
+`base_url` is the root of the API, including the version segment your service expects (usually `/v1`); rhand appends `/chat/completions` for requests and `/models` for model discovery.
+
+```toml
+# ~/.config/rhand/config.toml
+provider = "openai"
+base_url = "https://api.openai.com/v1"
+model = "gpt-5"
+api_key_env = "OPENAI_API_KEY"     # or api_key = "..." / api_key_file = "..."
+```
+
+Common setups:
+
+```toml
+# OpenRouter
+provider = "openai"
+base_url = "https://openrouter.ai/api/v1"
+model = "anthropic/claude-sonnet-4"
+api_key_env = "OPENROUTER_API_KEY"
+```
+
+```toml
+# Ollama (OpenAI-compatible endpoint)
+provider = "openai"
+base_url = "http://127.0.0.1:11434/v1"
+model = "qwen3-coder"
+api_key = "ollama"                 # Ollama ignores the key; rhand needs a non-empty value
+```
+
+```toml
+# vLLM
+provider = "openai"
+base_url = "http://127.0.0.1:8000/v1"
+model = "Qwen/Qwen3-Coder-30B-A3B-Instruct"
+api_key = "local"
+```
+
+```toml
+# llama.cpp server (llama-server)
+provider = "openai"
+base_url = "http://127.0.0.1:8080/v1"
+model = "qwen3-coder"
+api_key = "local"
+```
+
+```toml
+# Custom gateway or proxy that fronts another provider
+provider = "openai"
+base_url = "http://127.0.0.1:18080/v1"
+model = "my-provider/my-model"
+api_key = "gateway-token"
+
+[headers]
+x-custom-session = "ses_example"
+x-custom-source = "rhand"
+```
+
+For a local server that does not check credentials, any non-empty `api_key` (or `api_key_env` pointing at one) avoids an empty `Authorization` header.
+
+### API keys
+
+The key is resolved in this order, closest wins:
+
+1. `api_key` in the config file.
+2. `api_key_file`, a path such as `~/.config/rhand/key`; the file is read and trimmed.
+3. The environment variable named by `api_key_env` (defaults to `OPENAI_API_KEY` for OpenAI-compatible services and `ANTHROPIC_API_KEY` for Anthropic).
+
+For OpenAI-compatible providers the key is sent as `Authorization: Bearer <key>`.
+
+### Custom headers
+
+`[headers]` is a table of arbitrary HTTP headers sent with every provider request, including `GET /models`:
+
+```toml
+[headers]
+x-custom-session = "ses_example"
+x-custom-source = "rhand"
+```
+
+This is useful for gateways, proxies, or hosted services that require extra routing, session, or metadata headers. Header names and values are validated when the config is loaded.
+
+### Model discovery
+
+In the interactive TUI, `/model` opens a picker. For an OpenAI-compatible service the list is fetched from `GET <base_url>/models` using the same key and custom headers, accepting `{"data": [{"id": "..."}]}` (and some gateways' `{"models": [...]}` shape). If discovery fails, the picker still lets you enter a model manually. `-m, --model <id>` overrides the configured model for one run.
+
+### Effort
+
+`effort` selects the reasoning effort sent to the provider; `/effort` changes it interactively, and remembered choices become a config layer. Values are `low`, `medium`, `high`, `xhigh`, and `max` (the default is `high`). For OpenAI-compatible models rhand sends `reasoning_effort`; for DeepSeek models it also sends `thinking` (`{"type": "enabled"}`), and `none` / `off` disables thinking. `compact_effort` sets a separate effort for compaction summaries and otherwise follows `effort`.
+
+## Configuration
+
+Layers, the closest winning: the global `$XDG_CONFIG_HOME/rhand/config.toml` (default `~/.config/rhand/config.toml`, or `--config`), the last `/model` `/effort` `/autocompact` choices, the nearest `.rhand/config.toml` in the working folder or above it, the session's own model, effort and autocompact (kept in `session.json`, restored by `-c`, `-r` and `/resume`), then `-m`/`-p`. A folder config cannot set `provider`, `base_url`, `api_key*` or `[headers]`; they are ignored with a warning.
+
+Other keys: `prefetch` (project context block in task messages; on by default; `prefetch = false` disables it), `theme = "auto" | "dark" | "light"` (the terminal background decides when it is `auto`), `context_window`, `autocompact = 300000` (or `"off"`; the old `compact_at` is ignored with a warning), `compact_effort` (reasoning effort for compaction summaries; defaults to `effort`), `compact_on_task_at = 0.4` (compacts the previous work with the new task when the context is above this share of `autocompact`; `autocompact = "off"` disables it), `max_turns` (300), `output_limit` (40000 chars), `check_interval` (60 s; how often bash returns control when `watch = false`), `watch` (true; rules watch the command and wake the model on a suspicious line, `stall` or `watch_max`; false returns at every check), `react` (10 s; a suspicious line must stay without new output this long), `stall` (300 s without new output), `watch_max` (1800 s in total), `price = { input = 4.0, output = 20.0, cache_read = 0.2, cache_write = 5.0 }` in USD per million tokens. The old `default_timeout` is parsed for compatibility and ignored.
+
 ## Telemetry
 
-Every provider request appends one JSON line to `<session>/telemetry.jsonl` (fields and approximations are documented in `src/telemetry.rs`). `rh --stats [session-id ...]` prints per-step and aggregate timings, and `bench/telemetry.py <session-dir>...` compares sessions. Optional values are `null`/`-` when unobserved, distinct from a real zero.
+Every provider request appends one JSON line to `<session>/telemetry.jsonl` (fields and approximations are documented in `src/telemetry.rs`). `rh --stats [session-id ...]` prints per-step and aggregate timings. Optional values are `null`/`-` when unobserved, distinct from a real zero.
 
 ## Project prefetch
 
@@ -149,40 +279,6 @@ was. `rh -c` resumes the latest session in the current folder, `rh -r <id>`
 resumes one by id (or opens the picker without an id), and a resumed session
 takes the agent to the folder it was made in. A session that never got a task is
 removed on exit.
-
-The interactive interface reports its state to Herdr with `ESC ] 7501;state=<idle|working|done|error>:app=rhand BEL`: `idle` at start and while waiting for input, `working` during a turn, `done` after a successful turn, `error` after a failed one. `rh "task"` stays headless and sends no reports.
-
-## Configuration
-
-Layers, the closest winning: the global `$XDG_CONFIG_HOME/rhand/config.toml` (default `~/.config/rhand/config.toml`, or `--config`), the last `/model` `/effort` `/autocompact` choices, the nearest `.rhand/config.toml` in the working folder or above it, the session's own model, effort and autocompact (kept in `session.json`, restored by `-c`, `-r` and `/resume`), then `-m`/`-p`. A folder config cannot set `provider`, `base_url`, `api_key*` or `[headers]`; they are ignored with a warning.
-
-```toml
-# Anthropic Messages API
-provider = "anthropic"
-model = "claude-opus-5-5"          # default
-# base_url = "https://api.anthropic.com"
-# api_key = "..."                  # or api_key_file / api_key_env, default ANTHROPIC_API_KEY
-# max_tokens = 32000
-# effort = "high"                  # output_config.effort
-```
-
-```toml
-# OpenAI-compatible endpoint (OpenAI, local proxies, local servers)
-provider = "openai"
-base_url = "https://api.openai.com/v1"
-model = "gpt-5"
-api_key_env = "OPENAI_API_KEY"     # or api_key = "..."
-```
-
-Other keys: `prefetch` (project context block in task messages; on by default; `prefetch = false` disables it), `theme = "auto" | "dark" | "light"` (the terminal background decides when it is `auto`), `api_key_file = "~/.config/rhand/key"` (the key is read from the file and trimmed; priority is `api_key` > `api_key_file` > `api_key_env`), `context_window`, `autocompact = 300000` (or `"off"`; the old `compact_at` is ignored with a warning), `compact_effort` (reasoning effort for compaction summaries; defaults to `effort`), `compact_on_task_at = 0.4` (compacts the previous work with the new task when the context is above this share of `autocompact`; `autocompact = "off"` disables it), `max_turns` (300), `output_limit` (40000 chars), `check_interval` (60 s; how often bash returns control when `watch = false`), `watch` (true; rules watch the command and wake the model on a suspicious line, `stall` or `watch_max`; false returns at every check), `react` (10 s; a suspicious line must stay without new output this long), `stall` (300 s without new output), `watch_max` (1800 s in total), `price = { input = 4.0, output = 20.0, cache_read = 0.2, cache_write = 5.0 }` in USD per million tokens. The old `default_timeout` is parsed for compatibility and ignored.
-
-`[headers]` is a table of arbitrary HTTP headers sent by every provider with every request, including `GET /models` (for example custom session headers):
-
-```toml
-[headers]
-x-custom-session = "ses_example_12345"
-x-custom-session-2 = "ses_example_12345"
-```
 
 ## The tool
 

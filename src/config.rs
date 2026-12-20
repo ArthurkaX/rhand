@@ -785,21 +785,21 @@ mod tests {
         let path = temp(
             "headers.toml",
             "provider = \"openai\"\nmodel = \"gpt-5\"\napi_key = \"k\"\n\
-             [headers]\nx-custom-session = \"ses_example_12345\"\n\
-             x-custom-session-2 = \"ses_example_12345\"\n",
+             [headers]\nx-custom-session = \"ses_example\"\n\
+             x-custom-source = \"rh-test\"\n",
         );
         let cfg = load_file(&path).unwrap();
         assert_eq!(
             cfg.headers
                 .get("x-custom-session")
                 .and_then(|v| v.to_str().ok()),
-            Some("ses_example_12345")
+            Some("ses_example")
         );
         assert_eq!(
             cfg.headers
-                .get("x-custom-session-2")
+                .get("x-custom-source")
                 .and_then(|v| v.to_str().ok()),
-            Some("ses_example_12345")
+            Some("rh-test")
         );
         let _ = std::fs::remove_file(path);
     }

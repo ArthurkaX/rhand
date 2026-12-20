@@ -506,12 +506,9 @@ mod tests {
     static COUNTER: AtomicU32 = AtomicU32::new(0);
 
     fn scratch(name: &str) -> PathBuf {
-        let home = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
         let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let dir = home
-            .join("Scratch/rhand/tmp/snapshots-tests")
+        let dir = std::env::temp_dir()
+            .join("rhand-tests/snapshots-tests")
             .join(format!("{}-{n}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("work")).unwrap();

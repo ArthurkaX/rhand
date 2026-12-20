@@ -12,12 +12,9 @@ struct TempBin {
 
 impl TempBin {
     fn new(name: &str) -> Self {
-        let home = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
         let n = TEMP_COUNTER.fetch_add(1, Ordering::SeqCst);
-        let dir = home
-            .join("Scratch/rhand/tmp/app-tests")
+        let dir = std::env::temp_dir()
+            .join("rhand-tests/app-tests")
             .join(format!("{}-{n}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();

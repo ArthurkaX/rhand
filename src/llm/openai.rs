@@ -1,4 +1,4 @@
-//! OpenAI-compatible Chat Completions API (OpenAI, local proxies, local servers).
+//! OpenAI-compatible Chat Completions API (OpenAI, custom gateways/proxies, local servers).
 
 use anyhow::{Context, Result, bail};
 use futures_util::StreamExt;

@@ -99,11 +99,8 @@ fn compaction_history() -> Vec<Msg> {
 fn temp_agent(name: &str) -> (Agent, PathBuf) {
     static COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    let root = home
-        .join("Scratch/rhand/tmp/agent-tests")
+    let root = std::env::temp_dir()
+        .join("rhand-tests/agent-tests")
         .join(format!("{}-{n}-{name}", std::process::id()));
     let session_dir = root.join("session");
     let work = root.join("work");

@@ -1,5 +1,59 @@
 use super::*;
 
+// Match a literal delay followed by a status probe. Leave shell scripts,
+// condition loops and delays used as test fixtures alone.
+pub(super) fn delayed_poll(command: &str) -> bool {
+    let command = command.trim_start();
+    let Some(pos) = command.find([';', '\n', '&']) else {
+        return false;
+    };
+    let (delay, rest) = command.split_at(pos);
+    let Some(rest) = rest
+        .strip_prefix("&&")
+        .or_else(|| rest.strip_prefix([';', '\n']))
+    else {
+        return false;
+    };
+    let mut words = delay.split_whitespace();
+    if !matches!(
+        words.next(),
+        Some("sleep" | "/bin/sleep" | "/usr/bin/sleep")
+    ) {
+        return false;
+    }
+    let Some(duration) = words.next() else {
+        return false;
+    };
+    let number = duration
+        .strip_suffix(['s', 'm', 'h', 'd'])
+        .unwrap_or(duration);
+    if words.next().is_some() || !number.parse::<f64>().is_ok_and(|n| n > 0.0) {
+        return false;
+    }
+    let probe = rest
+        .trim_start()
+        .split([' ', '\t', '\n', ';', '|', '&', '>', '<'])
+        .next();
+    matches!(
+        probe,
+        Some(
+            "tail"
+                | "head"
+                | "cat"
+                | "ps"
+                | "pgrep"
+                | "grep"
+                | "rg"
+                | "stat"
+                | "ls"
+                | "wc"
+                | "test"
+                | "["
+                | "[["
+        )
+    )
+}
+
 impl Agent {
     pub(super) async fn run_tool(&mut self, id: &str, input: Value) -> Block {
         let parsed: BashInput = match serde_json::from_value(input) {
@@ -66,13 +120,8 @@ impl Agent {
         if let Block::ToolResult { content, .. } = &mut block {
             self.prepend_job_notices(content);
         }
-        let running_blocks = if job_id.is_none() {
-            let exclude = result.as_ref().and_then(|tool| tool.job);
-            self.running_job_blocks(exclude)
-        } else {
-            None
-        };
-        if let Some(blocks) = running_blocks
+        let exclude = job_id.or_else(|| result.as_ref().and_then(|tool| tool.job));
+        if let Some(blocks) = self.running_job_blocks(exclude)
             && let Block::ToolResult { content, .. } = &mut block
         {
             if !content.is_empty() {
@@ -124,6 +173,12 @@ impl Agent {
         n: u32,
         parsed: BashInput,
     ) -> (Block, Option<ToolResult>) {
+        if delayed_poll(&parsed.command) {
+            let message = "Delayed polling rejected before execution. For a running job use \
+                bash(job=N) with its listed ID. Otherwise check now or run one bounded \
+                command that waits for the condition.";
+            return (self.failed(id, n, message.into()), None);
+        }
         if parsed.background {
             return self.run_background(id, n, parsed).await;
         }
@@ -928,8 +983,7 @@ impl Agent {
     }
 
     /// Status blocks for every still-running background job, with the last
-    /// three lines of its log. Used for ordinary bash results while other
-    /// jobs keep running; a `job=N` wait result does not get these blocks.
+    /// three lines of its log. Exclude the job already reported by this call.
     pub(super) fn running_job_blocks(&mut self, exclude: Option<u32>) -> Option<String> {
         let mut blocks = Vec::new();
         for job in &mut self.jobs {
@@ -939,10 +993,22 @@ impl Agent {
             if job.poll_finish().is_some() {
                 continue;
             }
-            if !matches!(job.kind, JobKind::Pty(_)) {
+            let JobKind::Pty(pty) = &job.kind else {
                 continue;
-            }
+            };
             let mut block = job_block_header(job.id, job.started.elapsed());
+            block.push_str(&format!(" pgid {}", pty.pid));
+            if let Ok(meta) = job.log.metadata()
+                && meta.len() > 0
+                && let Ok(modified) = meta.modified()
+                && let Ok(age) = modified.elapsed()
+            {
+                block.push_str(&format!(", last output {} ago", format_elapsed(age)));
+            }
+            block.push_str(&format!(
+                "; wait with bash(job={}) or continue other work",
+                job.id
+            ));
             let tail = job_log_tail(&job.log, 3);
             if !tail.is_empty() {
                 block.push('\n');

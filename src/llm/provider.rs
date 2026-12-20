@@ -298,6 +298,7 @@ pub trait Provider: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<Reply>> + 'a>>;
 }
 
+const WAIT_NOTE: &str = "Job completion is reported automatically. Use bash(job=N) to wait or continue independent work. For external conditions run one bounded command that waits for the condition itself. Delayed polling (sleep followed by a status check) is rejected.";
 const BACKGROUND_NOTE: &str = "With background: true the command starts as job N in the PTY and the call returns at once with [started job N pgid P; log PATH]; use it for a long-running server, a watcher or a parallel build. With wake_on_output: true new output lines wake you after 1 s of silence (batched up to ~2 KB; the rest stays in the log); job exit and input/failure rules wake you too. A background watcher loop is acceptable only with background: true; infinite loops in the foreground are still a bad idea.";
 
 /// The description shown to the model for the bash tool.
@@ -319,10 +320,7 @@ pub fn tool_description(
              follows for {}, and it also wakes after {} without output or {} in total. If it is \
              still running you get its output and [running ...; job N ...] with a [watch: reason] \
              line; then call bash with job=N to wait again (the harness watches it again), do \
-             something else, or kill -- -PGID. To wait for something, start ONE command that \
-             waits for the condition itself (e.g. timeout 600 bash -c 'until CHECK; do sleep 5; \
-             done'), then wait for it with job=N. Do not split waiting into repeated \"sleep N; \
-             check\" calls — it saves nothing.\n{note}",
+             something else, or kill -- -PGID. {WAIT_NOTE}\n{note}",
             cwd.display(),
             duration_label(react),
             duration_label(stall),
@@ -337,10 +335,7 @@ pub fn tool_description(
          tail of its output, the elapsed time, and job N with its pgid; the command keeps \
          running in the background with output in its job log. Call bash with job=N to wait up \
          to another {check_interval} seconds and get new output or the exit code; decide for \
-         yourself whether to wait, do something else, or kill -- -PGID. To wait for something, \
-         start ONE command that waits for the condition itself (e.g. timeout 600 bash -c \
-         'until CHECK; do sleep 5; done'), then wait for it with job=N. Do not split waiting \
-         into repeated \"sleep N; check\" calls — it saves nothing.\n{note}",
+         yourself whether to wait, do something else, or kill -- -PGID. {WAIT_NOTE}\n{note}",
         cwd.display(),
         note = BACKGROUND_NOTE
     )
@@ -536,8 +531,7 @@ mod tests {
         assert!(d.contains("NO time limit"), "{d}");
         assert!(d.contains("Every 45 seconds"), "{d}");
         assert!(d.contains("another 45 seconds"), "{d}");
-        assert!(d.contains("Do not split waiting"), "{d}");
-        assert!(d.contains("saves nothing"), "{d}");
+        assert!(d.contains(WAIT_NOTE), "{d}");
         assert!(d.contains("job N with its pgid"), "{d}");
         assert!(d.contains("job=N"), "{d}");
         assert!(d.contains("kill -- -PGID"), "{d}");
@@ -554,13 +548,7 @@ mod tests {
             "{d}"
         );
         assert!(d.contains("infinite loops in the foreground"), "{d}");
-        assert!(
-            d.contains(
-                "start ONE command that waits for the condition itself (e.g. timeout 600 bash -c \
-                 'until CHECK; do sleep 5; done'), then wait for it with job=N."
-            ),
-            "{d}"
-        );
+
         assert!(!d.contains("tail --pid"), "{d}");
     }
 
@@ -589,15 +577,8 @@ mod tests {
         assert!(d.contains("[watch: reason]"), "{d}");
         assert!(d.contains("job=N"), "{d}");
         assert!(d.contains("kill -- -PGID"), "{d}");
-        assert!(d.contains("Do not split waiting"), "{d}");
-        assert!(d.contains("saves nothing"), "{d}");
-        assert!(
-            d.contains(
-                "start ONE command that waits for the condition itself (e.g. timeout 600 bash -c \
-                 'until CHECK; do sleep 5; done'), then wait for it with job=N."
-            ),
-            "{d}"
-        );
+        assert!(d.contains(WAIT_NOTE), "{d}");
+
         assert!(!d.contains("Every 45 seconds"), "{d}");
         assert!(!d.contains("intermediate check"), "{d}");
         assert!(!d.contains("another 45 seconds"), "{d}");

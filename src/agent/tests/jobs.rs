@@ -393,6 +393,10 @@ async fn ordinary_bash_result_lists_running_jobs_with_log_tail() {
     assert!(block.starts_with("[job 1 running "), "{block}");
     assert!(!block.contains("expected"), "{block}");
     assert!(!block.contains(" over"), "{block}");
+    assert!(
+        block.contains("last output ") && block.contains("bash(job=1)"),
+        "{block}"
+    );
     assert!(block.contains("l2\nl3\nl4"), "{block}");
     assert!(!block.contains("l1"), "{block}");
 
@@ -918,6 +922,54 @@ async fn silent_command_finishes_without_a_watch_wake() {
     assert!(content.contains("[exit 0,"), "{content}");
     assert!(!content.contains("[watch:"), "{content}");
     assert!(!content.contains("[running "), "{content}");
+    drop(a);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn delayed_poll_recognizes_probes_but_preserves_real_delays() {
+    for cmd in [
+        "sleep 20; tail -8 build.log; ps -p 247826",
+        " sleep 2s && ps aux",
+        "sleep .5\npgrep cargo",
+    ] {
+        assert!(super::super::jobs::delayed_poll(cmd), "{cmd}");
+    }
+    for cmd in [
+        "sleep 5",
+        "sleep 0; cat log",
+        "sleep 1 & ps",
+        "sleep 1; echo ready",
+        "until check; do sleep 5; done",
+        "echo 'sleep 10; tail log'",
+    ] {
+        assert!(!super::super::jobs::delayed_poll(cmd), "{cmd}");
+    }
+}
+
+#[tokio::test]
+async fn delayed_poll_is_rejected_before_execution_and_points_to_live_job() {
+    let (mut a, root) = temp_agent("reject-poll");
+    let (started, err) = bash_call(
+        &mut a,
+        1,
+        serde_json::json!({"command":"sleep 30","background":true,"description":"build"}),
+    )
+    .await;
+    assert!(!err, "{started}");
+    let (msg, err) = bash_call(
+        &mut a,
+        2,
+        serde_json::json!({"command":"sleep .01; ps; touch poll-ran","description":"check build"}),
+    )
+    .await;
+    a.shutdown_jobs();
+    assert!(err && msg.contains("Delayed polling rejected"), "{msg}");
+    assert!(
+        msg.contains("bash(job=1)") && msg.contains("pgid "),
+        "{msg}"
+    );
+    assert!(!a.cwd.join("poll-ran").exists());
     drop(a);
     let _ = std::fs::remove_dir_all(root);
 }

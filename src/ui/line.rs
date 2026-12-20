@@ -24,17 +24,23 @@ impl Span {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LogLine {
     pub spans: Vec<Span>,
+    /// Thumbnail top-left cells on this line: (column, image ordinal in the feed).
+    pub thumbs: Vec<(usize, usize)>,
 }
 
 impl LogLine {
     pub fn new(text: impl Into<String>, style: Style) -> Self {
         Self {
             spans: vec![Span::new(text, style)],
+            thumbs: Vec::new(),
         }
     }
 
     pub fn from_spans(spans: Vec<Span>) -> Self {
-        Self { spans }
+        Self {
+            spans,
+            thumbs: Vec::new(),
+        }
     }
 
     pub fn push(&mut self, text: impl Into<String>, style: Style) {

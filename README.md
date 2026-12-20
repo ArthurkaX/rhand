@@ -115,6 +115,16 @@ call/result pairs kept. Ctrl-Enter needs a terminal that reports it distinctly
 (rhand enables the kitty keyboard protocol when the terminal supports it; in
 others Ctrl-Enter may arrive as plain Enter). Big pastes become
 `[Pasted text #N +M lines]` placeholders, are removed whole and expand on send.
+Pasted images become `[Image #N]` markers with 6x3-cell thumbnails above the
+input (removing the marker removes its thumbnail), and history shows thumbnails
+for image blocks, including after `/resume`. Click a thumbnail or press Alt-I to
+open the full-screen viewer; ↑/↓ or ←/→ switches images, the mouse wheel or
+`+`/`-` zooms, `0` fits, and Esc closes the viewer without interrupting the
+agent. Terminals that advertise Kitty graphics (Ghostty, Kitty, WezTerm, herdr)
+get native images; everywhere else uses coloured half-block characters. Set
+`RH_IMAGE_PROTOCOL=kitty` or `RH_IMAGE_PROTOCOL=halfblocks` to force one. Images
+are limited to 12 MiB, 8192x8192 and 9 million pixels, decoding is bounded, and
+thumbnails/placements are released on scroll and resize.
 `!command` runs in the shell here without the model seeing it.
 
 `?` on an empty input shows the keys sheet in the lower part of the screen (↑/↓

@@ -27,6 +27,7 @@ use crate::ui::format::{
     bar_width, code_blocks, duration, label_text, levels_text, send_to_clipboard, tokens_text,
     tool_result,
 };
+use crate::ui::image::{self, ImageRef};
 use crate::ui::input::{self, Completion, Editor, History};
 use crate::ui::line;
 #[cfg(test)]
@@ -36,6 +37,7 @@ use crate::ui::overlay::{Outcome, Overlay, Request};
 use crate::ui::repl::{State, Status};
 use crate::ui::theme;
 
+mod images;
 mod nav;
 mod render;
 mod text;
@@ -154,6 +156,7 @@ fn watch_limit(seconds: u64) -> String {
 struct PendingImage {
     media_type: String,
     data: Vec<u8>,
+    image: ImageRef,
 }
 
 pub struct App {
@@ -234,6 +237,9 @@ pub struct App {
     /// Pasted images standing behind `[Image #N]` markers.
     images: HashMap<u32, PendingImage>,
     next_image: u32,
+    image_store: image::ImageStore,
+    image_hits: Vec<image::Hit>,
+    image_placements: Vec<image::Placement>,
 }
 
 impl App {
@@ -298,6 +304,9 @@ impl App {
             next_paste: 0,
             images: HashMap::new(),
             next_image: 0,
+            image_store: image::ImageStore::default(),
+            image_hits: Vec::new(),
+            image_placements: Vec::new(),
         }
     }
 
@@ -353,6 +362,12 @@ impl App {
         self.images.clear();
         self.next_image = 0;
         self.scroll = 0;
+        self.image_store.clear();
+        self.image_hits.clear();
+        self.image_placements.clear();
+        if matches!(self.overlay, Overlay::Image(_)) {
+            self.overlay = Overlay::None;
+        }
     }
 
     /// Shows a session: clears the feed and replays its history.
@@ -374,6 +389,7 @@ impl App {
                 Role::User => {
                     let mut display = String::new();
                     let mut compacted = false;
+                    let mut images = Vec::new();
                     for block in &msg.blocks {
                         match block {
                             MsgBlock::Text(text) => {
@@ -393,9 +409,10 @@ impl App {
                                 }
                                 display.push_str(text);
                             }
-                            MsgBlock::Image { .. } => {
+                            MsgBlock::Image { media_type, data } => {
                                 image_no += 1;
                                 display.push_str(&format!("[Image #{image_no}]"));
+                                images.push(ImageRef::from_base64(media_type.clone(), data));
                             }
                             MsgBlock::ToolResult {
                                 id,
@@ -423,10 +440,14 @@ impl App {
                             });
                         }
                         self.feed.push(Item::User(display));
+                        if !images.is_empty() {
+                            self.feed.push(Item::Images(images));
+                        }
                         in_turn = true;
                     }
                 }
                 Role::Assistant => {
+                    let mut images = Vec::new();
                     for block in &msg.blocks {
                         match block {
                             MsgBlock::Text(text) => {
@@ -473,8 +494,13 @@ impl App {
                                 self.feed.start_tool(*n, command, description, detach);
                                 self.feed.finish_tool(*n, result);
                             }
-                            MsgBlock::Image { .. } => {}
+                            MsgBlock::Image { media_type, data } => {
+                                images.push(ImageRef::from_base64(media_type.clone(), data));
+                            }
                         }
+                    }
+                    if !images.is_empty() {
+                        self.feed.push(Item::Images(images));
                     }
                 }
             }
@@ -776,7 +802,15 @@ impl App {
     fn paste_image(&mut self, media_type: String, data: Vec<u8>) {
         self.next_image += 1;
         let n = self.next_image;
-        self.images.insert(n, PendingImage { media_type, data });
+        let image = ImageRef::from_bytes(media_type.clone(), data.clone());
+        self.images.insert(
+            n,
+            PendingImage {
+                media_type,
+                data,
+                image,
+            },
+        );
         self.input.insert_str(&format!("[Image #{n}] "));
         self.refresh_menu();
     }
@@ -888,13 +922,26 @@ impl App {
         self.flash = Some((text.into(), Instant::now() + Duration::from_secs(4)));
     }
 
+    #[cfg(test)]
     pub(super) fn begin_turn(&mut self, task: &str) {
+        self.begin_turn_with(task, &[]);
+    }
+
+    pub(super) fn begin_user_turn(&mut self, user: &UserMessage) {
+        self.begin_turn_with(&user.label, &user.blocks);
+    }
+
+    fn begin_turn_with(&mut self, task: &str, blocks: &[MsgBlock]) {
         self.turn_start = Some(Instant::now());
         self.last_event = Instant::now();
         self.streamed = 0;
         self.current_reply.clear();
         self.phase = Phase::Thinking;
         self.feed.push(Item::User(task.to_string()));
+        let images = images_from_blocks(blocks);
+        if !images.is_empty() {
+            self.feed.push(Item::Images(images));
+        }
         self.scroll = 0;
         self.selection = None;
         self.focused_message = None;
@@ -910,6 +957,10 @@ impl App {
         self.feed.push(Item::Harness(turn.notes.clone()));
         if let Some(user) = &turn.user {
             self.feed.push(Item::User(user.label.clone()));
+            let images = images_from_blocks(&user.blocks);
+            if !images.is_empty() {
+                self.feed.push(Item::Images(images));
+            }
         }
         self.scroll = 0;
         self.selection = None;
@@ -1087,6 +1138,10 @@ impl App {
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
 
+        if alt && key.code == KeyCode::Char('i') {
+            self.open_latest_image();
+            return Action::None;
+        }
         if ctrl && key.code == KeyCode::Enter && self.busy() {
             return self.steer();
         }
@@ -1907,6 +1962,18 @@ impl App {
             self.refresh_menu();
         }
     }
+}
+
+fn images_from_blocks(blocks: &[MsgBlock]) -> Vec<ImageRef> {
+    blocks
+        .iter()
+        .filter_map(|block| match block {
+            MsgBlock::Image { media_type, data } => {
+                Some(ImageRef::from_base64(media_type.clone(), data))
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 #[derive(Debug)]

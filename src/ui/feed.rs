@@ -9,6 +9,7 @@ use ratatui::style::Style;
 use crate::runtime::events::ToolResult;
 use crate::ui::format::duration;
 use crate::ui::help;
+use crate::ui::image::{self, ImageRef};
 use crate::ui::line::{self, LogLine, Span};
 use crate::ui::markdown;
 use crate::ui::theme;
@@ -78,6 +79,8 @@ pub enum Item {
         receipt: Receipt,
         elapsed: Duration,
     },
+    /// Images attached to a message or produced by a tool/reply.
+    Images(Vec<ImageRef>),
     /// Your own `!` command: run here, not by the model.
     Shell {
         command: String,
@@ -124,6 +127,26 @@ impl Feed {
         self.cache = None;
         self.marks.clear();
         self.bands.clear();
+    }
+
+    pub(super) fn image_count(&self) -> usize {
+        self.items
+            .iter()
+            .map(|item| match item {
+                Item::Images(images) => images.len(),
+                _ => 0,
+            })
+            .sum()
+    }
+
+    pub(super) fn images(&self) -> Vec<ImageRef> {
+        let mut out = Vec::new();
+        for item in &self.items {
+            if let Item::Images(images) = item {
+                out.extend(images.iter().cloned());
+            }
+        }
+        out
     }
 
     pub fn user_marks(&self) -> &[usize] {
@@ -257,6 +280,7 @@ impl Feed {
         let mut bands = Vec::new();
         let mut in_turn = false;
         let mut printed = false;
+        let mut image_index = 0usize;
         for item in &self.items {
             match item {
                 Item::User(text) => {
@@ -277,6 +301,10 @@ impl Feed {
                     harness_band(&mut lines, text, width);
                     in_turn = true;
                     printed = true;
+                }
+                Item::Images(images) => {
+                    image_band(&mut lines, images, width, image_index);
+                    image_index += images.len();
                 }
                 Item::Receipt { receipt, elapsed } => {
                     if in_turn && printed {
@@ -327,6 +355,37 @@ fn pieces(parts: &[(&str, Style)]) -> LogLine {
         line.push((*text).to_string(), *style);
     }
     line
+}
+
+fn image_band(lines: &mut Vec<LogLine>, images: &[ImageRef], width: usize, image_base: usize) {
+    if images.is_empty() {
+        return;
+    }
+    let prefix = 2usize;
+    let cell = image::THUMB_COLS as usize;
+    let gap = 2usize;
+    let cap = ((width.saturating_sub(prefix) + gap) / (cell + gap)).max(1);
+    for (chunk_start, chunk) in images.chunks(cap).enumerate() {
+        let top_line = lines.len();
+        for row in 0..image::THUMB_ROWS as usize {
+            let mut line = LogLine::new(" ".repeat(prefix), Style::default());
+            for (i, image) in chunk.iter().enumerate() {
+                if i > 0 {
+                    line.push(" ".repeat(gap), Style::default());
+                }
+                for span in image::thumb_row(image, row) {
+                    line.push(span.text, span.style);
+                }
+            }
+            lines.push(line);
+        }
+        let start = chunk_start * cap;
+        for i in 0..chunk.len() {
+            lines[top_line]
+                .thumbs
+                .push((prefix + i * (cell + gap), image_base + start + i));
+        }
+    }
 }
 
 fn user_band(lines: &mut Vec<LogLine>, text: &str, width: usize) {

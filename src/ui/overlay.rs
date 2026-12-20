@@ -13,6 +13,7 @@ use ratatui::widgets::{Clear, Paragraph};
 
 use crate::session::{self, Entry};
 use crate::ui::help;
+use crate::ui::image::{ImageViewer, ViewerStep};
 use crate::ui::input::Editor;
 use crate::ui::line;
 
@@ -55,6 +56,7 @@ pub(super) enum Overlay {
     Confirm(Confirm),
     Select(Select),
     Help(Help),
+    Image(ImageViewer),
 }
 
 impl Overlay {
@@ -241,6 +243,7 @@ impl Overlay {
             Overlay::Prompt(_) => 4,
             Overlay::Confirm(_) => 8,
             Overlay::Help(_) => max,
+            Overlay::Image(_) => max,
         };
         wanted.min(max)
     }
@@ -316,6 +319,13 @@ impl Overlay {
                 }
                 HelpStep::Close => Outcome::None,
             },
+            Overlay::Image(mut viewer) => match viewer.key(key) {
+                ViewerStep::Keep => {
+                    *self = Overlay::Image(viewer);
+                    Outcome::None
+                }
+                ViewerStep::Close => Outcome::None,
+            },
         }
     }
 
@@ -331,6 +341,7 @@ impl Overlay {
             Overlay::Confirm(confirm) => confirm.view(width),
             Overlay::Select(select) => select.view(width, height),
             Overlay::Help(help) => help.view(width, height),
+            Overlay::Image(_) => return,
         };
         frame.render_widget(Clear, area);
         let mut out = Vec::new();

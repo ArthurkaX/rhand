@@ -4,8 +4,25 @@ impl App {
     pub(in crate::ui) fn render(&mut self, frame: &mut Frame) {
         let area = frame.area();
         let width = area.width as usize;
+        self.image_placements.clear();
+        self.image_hits.clear();
         if area.height < 6 || width < 20 {
             frame.render_widget(Paragraph::new("rh: the terminal is too small"), area);
+            return;
+        }
+
+        if matches!(self.overlay, Overlay::Image(_)) {
+            let Overlay::Image(mut viewer) = std::mem::replace(&mut self.overlay, Overlay::None)
+            else {
+                return;
+            };
+            viewer.render(
+                frame,
+                area,
+                &mut self.image_store,
+                &mut self.image_placements,
+            );
+            self.overlay = Overlay::Image(viewer);
             return;
         }
 
@@ -39,11 +56,18 @@ impl App {
         let activity_h = self.activity_height();
         let menu_h = self.menu_height();
         let bottom = if menu_h > 0 { menu_h } else { 1 };
+        let pending = self.pending_images();
+        let attachments_h = if pending.is_empty() {
+            0
+        } else {
+            image::THUMB_ROWS
+        };
         let rows = Layout::vertical([
             Constraint::Min(1),
             Constraint::Length(1),
             Constraint::Length(if busy { activity_h + 1 } else { 0 }),
             Constraint::Length(1),
+            Constraint::Length(attachments_h),
             Constraint::Length(input_h),
             Constraint::Length(1),
             Constraint::Length(bottom),
@@ -65,19 +89,23 @@ impl App {
         let rule_style = if shell { line::shell() } else { line::rule() };
         let rule = TextLine::from(TextSpan::styled("─".repeat(width), rule_style));
         frame.render_widget(Paragraph::new(rule.clone()), rows[3]);
-        if self.search.is_some() {
-            self.render_search(frame, rows[4]);
-        } else {
-            self.render_input(frame, rows[4], &input_rows, cursor_row, shell);
+        if attachments_h > 0 {
+            let feed_count = self.feed.image_count();
+            self.render_pending_images(frame, rows[4], &pending, feed_count);
         }
-        frame.render_widget(Paragraph::new(rule), rows[5]);
+        if self.search.is_some() {
+            self.render_search(frame, rows[5]);
+        } else {
+            self.render_input(frame, rows[5], &input_rows, cursor_row, shell);
+        }
+        frame.render_widget(Paragraph::new(rule), rows[6]);
 
         if menu_h > 0 {
             let lines = self.menu_lines(width);
-            frame.render_widget(Paragraph::new(lines), rows[6]);
+            frame.render_widget(Paragraph::new(lines), rows[7]);
         } else {
             let footer = self.footer(width);
-            frame.render_widget(Paragraph::new(footer), rows[6]);
+            frame.render_widget(Paragraph::new(footer), rows[7]);
         }
     }
 
@@ -120,12 +148,99 @@ impl App {
                 line, selection, index, &matches, query_len, current, focused,
             )
         }));
+        let thumbs: Vec<(usize, usize, usize)> = lines[start..end]
+            .iter()
+            .enumerate()
+            .flat_map(|(offset, line)| {
+                line.thumbs
+                    .iter()
+                    .map(move |&(col, image_index)| (offset, col, image_index))
+            })
+            .collect();
+        let feed_images = self.feed.images();
+        for (offset, col, image_index) in thumbs {
+            let Some(image) = feed_images.get(image_index) else {
+                continue;
+            };
+            let x = self.feed_area.x + col as u16;
+            let y = self.feed_area.y + (pad + offset) as u16;
+            let bottom = self.feed_area.y + self.feed_area.height;
+            if y >= bottom || x >= self.feed_area.x + self.feed_area.width {
+                continue;
+            }
+            let visible_h = image::THUMB_ROWS.min(bottom - y);
+            self.image_hits.push(image::Hit::new(
+                x,
+                y,
+                image::THUMB_COLS,
+                visible_h,
+                image_index,
+            ));
+            if visible_h == image::THUMB_ROWS
+                && x.saturating_add(image::THUMB_COLS) <= self.feed_area.x + self.feed_area.width
+            {
+                self.image_placements
+                    .push(image::Placement::thumbnail(image.clone(), x, y));
+            }
+        }
         if self.scroll > 0 && !out.is_empty() {
             let hint = format!("  ↓ {} newer lines · PgDn or Ctrl-End", self.scroll);
             *out.last_mut().expect("a visible line") =
                 TextLine::from(TextSpan::styled(line::cut(&hint, width), line::dim()));
         }
         out
+    }
+
+    fn render_pending_images(
+        &mut self,
+        frame: &mut Frame,
+        area: Rect,
+        images: &[image::ImageRef],
+        base: usize,
+    ) {
+        if images.is_empty() || area.height == 0 {
+            return;
+        }
+        let pitch = image::THUMB_COLS + image::THUMB_GAP;
+        let cap = (((area.width + image::THUMB_GAP) / pitch) as usize)
+            .max(1)
+            .min(images.len());
+        let shown = &images[..cap];
+        let mut lines = Vec::new();
+        for row in 0..image::THUMB_ROWS as usize {
+            let mut spans = Vec::new();
+            for (i, image) in shown.iter().enumerate() {
+                if i > 0 {
+                    spans.push(TextSpan::styled(
+                        " ".repeat(image::THUMB_GAP as usize),
+                        Style::default(),
+                    ));
+                }
+                for span in image::thumb_row(image, row) {
+                    spans.push(TextSpan::styled(span.text, span.style));
+                }
+            }
+            lines.push(TextLine::from(spans));
+        }
+        frame.render_widget(Paragraph::new(lines), area);
+        if area.height < image::THUMB_ROWS {
+            return;
+        }
+        for (i, image) in shown.iter().enumerate() {
+            let x = area.x + i as u16 * pitch;
+            if x.saturating_add(image::THUMB_COLS) > area.x + area.width {
+                break;
+            }
+            self.image_hits.push(image::Hit::new(
+                x,
+                area.y,
+                image::THUMB_COLS,
+                image::THUMB_ROWS,
+                base + i,
+            ));
+            self.image_placements
+                .push(image::Placement::thumbnail(image.clone(), x, area.y));
+        }
     }
 
     fn render_search(&mut self, frame: &mut Frame, area: Rect) {

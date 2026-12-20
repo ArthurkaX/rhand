@@ -21,6 +21,7 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     ("esc esc", "rewind, or clear"),
     ("ctrl+o", "command output"),
     ("ctrl+v", "paste from the clipboard"),
+    ("alt+i", "open the latest image viewer"),
     ("pgup pgdn", "scroll"),
     ("ctrl+f", "search"),
     ("alt+↑ ↓", "your messages"),

@@ -1,4 +1,5 @@
 use super::*;
+use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use std::os::unix::fs::PermissionsExt;
@@ -123,6 +124,229 @@ fn replaying_a_session_shows_image_markers_and_continues_numbering() {
         data: b"x".to_vec(),
     }));
     assert_eq!(app.input.text(), "[Image #2] ");
+}
+
+fn png_bytes(width: u32, height: u32, color: [u8; 4]) -> Vec<u8> {
+    let image = ::image::RgbaImage::from_pixel(width, height, ::image::Rgba(color));
+    let mut out = std::io::Cursor::new(Vec::new());
+    ::image::DynamicImage::ImageRgba8(image)
+        .write_to(&mut out, ::image::ImageFormat::Png)
+        .unwrap();
+    out.into_inner()
+}
+
+fn mouse(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+    MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    }
+}
+
+#[test]
+fn pending_image_thumbnails_sit_above_the_input_and_click_opens_the_viewer() {
+    let mut app = App::new("m".into(), None, 1000, String::new());
+    app.paste_content(Some(crate::util::clipboard::Content::Image {
+        media_type: "image/png".into(),
+        data: png_bytes(8, 8, [255, 0, 0, 255]),
+    }));
+    let mut terminal = Terminal::new(TestBackend::new(60, 18)).unwrap();
+    terminal.draw(|frame| app.render(frame)).unwrap();
+    let rows = screen_text(&terminal);
+    let thumbnail_rows: Vec<&String> = rows.iter().filter(|row| row.contains('▀')).collect();
+    assert!(
+        thumbnail_rows.len() >= 3,
+        "three rows of half-block cells above the input: {rows:#?}"
+    );
+    let (column, row) = app
+        .image_hits
+        .first()
+        .expect("the pending thumbnail is clickable")
+        .center();
+    app.on_mouse(mouse(MouseEventKind::Down(MouseButton::Left), column, row));
+    assert!(matches!(app.overlay, Overlay::Image(_)));
+    terminal.draw(|frame| app.render(frame)).unwrap();
+    let rows = screen_text(&terminal);
+    assert!(
+        rows.iter().any(|row| row.contains("Image 1/1")),
+        "{rows:#?}"
+    );
+    assert!(
+        rows.iter().any(|row| row.contains("esc close")),
+        "{rows:#?}"
+    );
+    assert_eq!(app.on_key(press(KeyCode::Esc)), Action::None);
+    assert!(!app.overlay.is_open());
+}
+
+#[test]
+fn replayed_images_get_history_thumbnails_and_alt_i_opens_the_viewer() {
+    let history = vec![Msg {
+        role: Role::User,
+        blocks: vec![
+            MsgBlock::Text("look ".into()),
+            MsgBlock::Image {
+                media_type: "image/png".into(),
+                data: crate::util::base64::encode(&png_bytes(8, 8, [0, 128, 255, 255])),
+            },
+            MsgBlock::Text(" now".into()),
+        ],
+    }];
+    let mut app = App::new("m".into(), None, 1000, String::new());
+    app.replay(&history);
+    app.begin_turn("busy");
+    let mut terminal = Terminal::new(TestBackend::new(70, 24)).unwrap();
+    terminal.draw(|frame| app.render(frame)).unwrap();
+    let rows = screen_text(&terminal);
+    assert!(
+        rows.iter().any(|row| row.contains('▀')),
+        "history thumbnails use coloured half-blocks: {rows:#?}"
+    );
+    assert!(app.image_hits.iter().any(|hit| hit.index() == 0));
+    let alt_i = KeyEvent::new(KeyCode::Char('i'), KeyModifiers::ALT);
+    assert_eq!(app.on_key(alt_i), Action::None);
+    assert!(matches!(app.overlay, Overlay::Image(_)));
+    terminal.draw(|frame| app.render(frame)).unwrap();
+    let rows = screen_text(&terminal);
+    assert!(
+        rows.iter().any(|row| row.contains("Image 1/1")),
+        "{rows:#?}"
+    );
+    assert_eq!(app.on_key(press(KeyCode::Esc)), Action::None);
+    assert!(!app.overlay.is_open());
+    assert!(
+        app.busy(),
+        "closing the viewer with Esc must not interrupt the running agent"
+    );
+}
+
+#[test]
+fn assistant_image_blocks_also_get_history_thumbnails() {
+    let history = vec![Msg {
+        role: Role::Assistant,
+        blocks: vec![
+            MsgBlock::Text("Here is the result".into()),
+            MsgBlock::Image {
+                media_type: "image/png".into(),
+                data: crate::util::base64::encode(&png_bytes(8, 8, [128, 0, 255, 255])),
+            },
+        ],
+    }];
+    let mut app = App::new("m".into(), None, 1000, String::new());
+    app.replay(&history);
+    let mut terminal = Terminal::new(TestBackend::new(70, 24)).unwrap();
+    terminal.draw(|frame| app.render(frame)).unwrap();
+    let rows = screen_text(&terminal);
+    assert!(rows.iter().any(|row| row.contains('▀')), "{rows:#?}");
+    assert_eq!(app.image_hits.len(), 1);
+    let alt_i = KeyEvent::new(KeyCode::Char('i'), KeyModifiers::ALT);
+    assert_eq!(app.on_key(alt_i), Action::None);
+    assert!(matches!(app.overlay, Overlay::Image(_)));
+}
+
+#[test]
+fn the_image_viewer_switches_zooms_and_returns_to_the_feed() {
+    let history = vec![Msg {
+        role: Role::User,
+        blocks: vec![
+            MsgBlock::Image {
+                media_type: "image/png".into(),
+                data: crate::util::base64::encode(&png_bytes(8, 8, [255, 0, 0, 255])),
+            },
+            MsgBlock::Image {
+                media_type: "image/png".into(),
+                data: crate::util::base64::encode(&png_bytes(8, 8, [0, 255, 0, 255])),
+            },
+        ],
+    }];
+    let mut app = App::new("m".into(), None, 1000, String::new());
+    app.replay(&history);
+    let mut terminal = Terminal::new(TestBackend::new(70, 24)).unwrap();
+    terminal.draw(|frame| app.render(frame)).unwrap();
+    assert_eq!(app.on_key(press(KeyCode::Char('i'))), Action::None);
+    assert!(!matches!(app.overlay, Overlay::Image(_)));
+    let alt_i = KeyEvent::new(KeyCode::Char('i'), KeyModifiers::ALT);
+    assert_eq!(app.on_key(alt_i), Action::None);
+    terminal.draw(|frame| app.render(frame)).unwrap();
+    let rows = screen_text(&terminal);
+    assert!(
+        rows.iter().any(|row| row.contains("Image 2/2")),
+        "{rows:#?}"
+    );
+    assert_eq!(app.on_key(press(KeyCode::Left)), Action::None);
+    terminal.draw(|frame| app.render(frame)).unwrap();
+    let rows = screen_text(&terminal);
+    assert!(
+        rows.iter().any(|row| row.contains("Image 1/2")),
+        "{rows:#?}"
+    );
+    app.on_mouse(mouse(MouseEventKind::ScrollUp, 0, 0));
+    terminal.draw(|frame| app.render(frame)).unwrap();
+    let rows = screen_text(&terminal);
+    assert!(rows.iter().any(|row| row.contains("125%")), "{rows:#?}");
+    assert_eq!(app.on_key(press(KeyCode::Char('0'))), Action::None);
+    terminal.draw(|frame| app.render(frame)).unwrap();
+    let rows = screen_text(&terminal);
+    assert!(rows.iter().any(|row| row.contains("100%")), "{rows:#?}");
+    assert_eq!(app.on_key(press(KeyCode::Esc)), Action::None);
+    assert!(!app.overlay.is_open());
+    terminal.draw(|frame| app.render(frame)).unwrap();
+    let rows = screen_text(&terminal);
+    assert!(
+        !rows.iter().any(|row| row.contains("esc close")),
+        "{rows:#?}"
+    );
+    assert!(rows.iter().any(|row| row.contains('▀')), "{rows:#?}");
+}
+
+#[test]
+fn resizing_recomputes_thumbnail_hits_and_placements() {
+    let history = vec![Msg {
+        role: Role::User,
+        blocks: vec![MsgBlock::Image {
+            media_type: "image/png".into(),
+            data: crate::util::base64::encode(&png_bytes(8, 8, [255, 0, 0, 255])),
+        }],
+    }];
+    let mut app = App::new("m".into(), None, 1000, String::new());
+    app.replay(&history);
+    let mut terminal = Terminal::new(TestBackend::new(70, 24)).unwrap();
+    terminal.draw(|frame| app.render(frame)).unwrap();
+    assert_eq!(app.image_hits.len(), 1);
+    let before = app.image_placements.len();
+    terminal.backend_mut().resize(40, 18);
+    terminal.draw(|frame| app.render(frame)).unwrap();
+    assert_eq!(app.image_hits.len(), 1);
+    assert_eq!(app.image_placements.len(), before);
+    let (column, row) = app.image_hits[0].center();
+    assert!(column < 40 && row < 18);
+}
+
+#[test]
+fn scrolling_images_out_of_view_clears_their_hitboxes_and_placements() {
+    let mut app = App::new("m".into(), None, 1000, String::new());
+    app.feed.push(Item::User("look".into()));
+    app.feed
+        .push(Item::Images(vec![crate::ui::image::ImageRef::from_bytes(
+            "image/png".into(),
+            png_bytes(8, 8, [255, 255, 0, 255]),
+        )]));
+    for n in 0..20 {
+        app.feed.push(Item::Assistant {
+            text: format!("line {n}\nline {n}\nline {n}"),
+            done: true,
+        });
+    }
+    let mut terminal = Terminal::new(TestBackend::new(60, 12)).unwrap();
+    app.scroll = 1000;
+    terminal.draw(|frame| app.render(frame)).unwrap();
+    assert!(!app.image_hits.is_empty());
+    assert!(!app.image_placements.is_empty());
+    app.scroll = 0;
+    terminal.draw(|frame| app.render(frame)).unwrap();
+    assert!(app.image_hits.is_empty());
+    assert!(app.image_placements.is_empty());
 }
 
 #[test]

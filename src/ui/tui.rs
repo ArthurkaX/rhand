@@ -223,7 +223,7 @@ async fn event_loop(
         }
         if let Some(turn) = next.take() {
             match &turn {
-                PendingTurn::User(user) => app.begin_turn(&user.label),
+                PendingTurn::User(user) => app.begin_user_turn(user),
                 PendingTurn::Harness(harness) => app.begin_harness_turn(harness),
             }
             draw(terminal, app)?;
@@ -271,9 +271,10 @@ async fn event_loop(
                         Action::Quit => return Ok(()),
                         Action::Clear => {
                             terminal.clear()?;
+                            app.reset_terminal_images();
                         }
                         Action::EditInput(draft) => edit_input(app, terminal, &draft)?,
-                        Action::Suspend => suspend(terminal)?,
+                        Action::Suspend => suspend(terminal, app)?,
                         Action::Mouse(on) => set_mouse(on)?,
                         Action::Interrupt | Action::None => {}
                     },
@@ -324,6 +325,7 @@ async fn apply_requests(
                 app.set_cwd(&snapshot.cwd);
                 app.set_provider(agent.provider_name());
                 app.load(&snapshot.dir, &snapshot.meta, &snapshot.history);
+                app.reset_terminal_images();
                 app.banner();
                 app.notify("new session");
             }
@@ -332,6 +334,7 @@ async fn apply_requests(
                     let snapshot = agent.snapshot();
                     app.set_cwd(&snapshot.cwd);
                     app.load(&snapshot.dir, &snapshot.meta, &snapshot.history);
+                    app.reset_terminal_images();
                     app.banner();
                     app.notify(format!("forked to {}", session::id_of(&dir)));
                 }
@@ -360,6 +363,7 @@ async fn apply_requests(
                     app.set_provider(agent.provider_name());
                     apply_agent_settings(app, agent);
                     app.load(&snapshot.dir, &snapshot.meta, &snapshot.history);
+                    app.reset_terminal_images();
                     app.banner();
                 }
                 Err(e) => app.show_error(format!("{e:#}")),
@@ -435,6 +439,7 @@ async fn apply_requests(
                     app.set_cwd(&snapshot.cwd);
                     app.set_provider(agent.provider_name());
                     app.load(&snapshot.dir, &snapshot.meta, &snapshot.history);
+                    app.reset_terminal_images();
                     app.set_input(&text);
                     app.notify("rewound · the message is back in the input");
                 }
@@ -460,6 +465,7 @@ fn edit_context(
     let edited = run_editor(&path);
     *terminal = enter()?;
     terminal.clear()?;
+    app.reset_terminal_images();
     if let Err(e) = edited {
         app.show_error(format!("The editor could not be started: {e:#}"));
         return Ok(());
@@ -473,6 +479,7 @@ fn edit_context(
     let snapshot = agent.snapshot();
     app.set_cwd(&snapshot.cwd);
     app.load(&snapshot.dir, &snapshot.meta, &snapshot.history);
+    app.reset_terminal_images();
     match outcome {
         TranscriptLoad::Loaded {
             before,
@@ -506,6 +513,7 @@ fn edit_input(
     let edited = run_editor(&path);
     *terminal = enter()?;
     terminal.clear()?;
+    app.reset_terminal_images();
     let text = std::fs::read_to_string(&path).unwrap_or_default();
     let _ = std::fs::remove_file(&path);
     if let Err(e) = edited {
@@ -517,11 +525,15 @@ fn edit_input(
 }
 
 /// Ctrl-Z: back to the shell until `fg`, then the screen again.
-fn suspend(terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>) -> Result<()> {
+fn suspend(
+    terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
+    app: &mut App,
+) -> Result<()> {
     restore();
     let _ = nix::sys::signal::raise(nix::sys::signal::Signal::SIGTSTP);
     *terminal = enter()?;
     terminal.clear()?;
+    app.reset_terminal_images();
     Ok(())
 }
 
@@ -589,9 +601,10 @@ async fn run_turn(
                             }
                             Action::Clear => {
                                 terminal.clear()?;
+                                app.reset_terminal_images();
                             }
                             Action::EditInput(draft) => edit_input(app, terminal, &draft)?,
-                            Action::Suspend => suspend(terminal)?,
+                            Action::Suspend => suspend(terminal, app)?,
                             Action::Mouse(on) => set_mouse(on)?,
                             _ => {}
                         },
@@ -679,6 +692,7 @@ fn drain(rx: &mut UnboundedReceiver<Event>, app: &mut App) -> bool {
 
 fn draw(terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>, app: &mut App) -> Result<()> {
     terminal.draw(|frame| app.render(frame))?;
+    app.present_images().context("drawing terminal images")?;
     Ok(())
 }
 
@@ -759,6 +773,7 @@ fn set_mouse(on: bool) -> Result<()> {
 }
 
 fn restore() {
+    crate::ui::image::reset_terminal();
     let mut out = std::io::stdout();
     if KEYBOARD_PUSHED.swap(false, Ordering::Relaxed) {
         let _ = execute!(out, PopKeyboardEnhancementFlags);

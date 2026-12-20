@@ -5,6 +5,7 @@ use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use super::text::strip_marks;
 use super::{App, Selection};
 use crate::ui::format::send_to_clipboard;
+use crate::ui::overlay::Overlay;
 
 impl App {
     /// Alt-↑/↓ or Ctrl-↑/↓: scroll to the start of one of your messages
@@ -52,11 +53,23 @@ impl App {
     }
 
     pub(super) fn on_mouse(&mut self, mouse: MouseEvent) {
+        if matches!(self.overlay, Overlay::Image(_)) {
+            match mouse.kind {
+                MouseEventKind::ScrollUp => self.viewer_zoom(true),
+                MouseEventKind::ScrollDown => self.viewer_zoom(false),
+                _ => {}
+            }
+            return;
+        }
         self.focused_message = None;
         match mouse.kind {
             MouseEventKind::ScrollUp => self.scroll_up(3),
             MouseEventKind::ScrollDown => self.scroll_down(3),
             MouseEventKind::Down(MouseButton::Left) => {
+                if let Some(index) = self.image_hit(mouse.column, mouse.row) {
+                    self.open_image_viewer_at(Some(index));
+                    return;
+                }
                 if let Some(point) = self.feed_point(mouse.column, mouse.row) {
                     self.selection = Some(Selection {
                         anchor: point,

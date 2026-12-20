@@ -6,7 +6,7 @@ rhand is designed to run in a live, persistent terminal — for example inside h
 
 ## Why
 
-rhand follows the [FreeHand](https://github.com/microsoft/FreeHand) approach: one tool, a short prompt, a meter after every turn (context, tokens, cost, time), and a model that manages its own context. rhand packs that into native binaries and adds a full-screen TUI, resumable sessions, per-turn undo, background jobs with a watchdog, and telemetry. A few ideas come from [a0lite](https://github.com/agent0ai/a0lite).
+rhand follows the [FreeHand](https://github.com/microsoft/FreeHand) approach: one tool, a short prompt, a meter after every turn (context, tokens, cost, time), and a model that manages its own context. rhand packs that into native binaries and adds a full-screen TUI, resumable sessions, per-turn undo, background jobs with a watchdog, and telemetry.
 
 There is no sandbox or approval step: commands run with your user's permissions.
 

@@ -12,6 +12,13 @@ use std::path::PathBuf;
 /// Reasoning effort levels offered by `/effort` when the service publishes none.
 pub const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 
+/// Autocompact budget when no config layer or choice sets one.
+const DEFAULT_AUTOCOMPACT: u64 = 300_000;
+/// Share of the autocompact budget above which a new task compacts first.
+const DEFAULT_COMPACT_ON_TASK_AT: f64 = 0.75;
+/// Reasoning effort of compaction summaries.
+const DEFAULT_COMPACT_EFFORT: &str = "low";
+
 /// `/autocompact` choice or `autocompact` config value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Autocompact {
@@ -208,7 +215,7 @@ pub struct File {
     api_key_env: Option<String>,
     max_tokens: Option<u32>,
     effort: Option<String>,
-    /// Reasoning effort for compaction summaries; unset follows `effort`.
+    /// Reasoning effort for compaction summaries; unset means `low`.
     compact_effort: Option<String>,
     /// Share of the autocompact threshold that triggers compaction on a new task.
     compact_on_task_at: Option<f64>,
@@ -359,8 +366,13 @@ impl File {
         if self.compact_at.is_some() {
             eprintln!("[rh] warning: compact_at is ignored; use autocompact = 300000 or \"off\"");
         }
-        let autocompact = self.autocompact.and_then(Autocompact::threshold);
-        let compact_on_task_at = self.compact_on_task_at.unwrap_or(0.4);
+        let autocompact = self
+            .autocompact
+            .unwrap_or(Autocompact::Limit(DEFAULT_AUTOCOMPACT))
+            .threshold();
+        let compact_on_task_at = self
+            .compact_on_task_at
+            .unwrap_or(DEFAULT_COMPACT_ON_TASK_AT);
         if !compact_on_task_at.is_finite() || compact_on_task_at <= 0.0 || compact_on_task_at > 1.0
         {
             bail!(
@@ -381,6 +393,15 @@ impl File {
             }
         }
 
+        // Reasoning switched off with `effort` stays off for summaries too.
+        let reasoning_off = self
+            .effort
+            .as_deref()
+            .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "none" | "off"));
+        let compact_effort = self
+            .compact_effort
+            .or_else(|| (!reasoning_off).then(|| DEFAULT_COMPACT_EFFORT.into()));
+
         Ok(Config {
             provider,
             model,
@@ -394,7 +415,7 @@ impl File {
             max_tokens: self.max_tokens.unwrap_or(32_000),
             // As in freehand: reasoning effort `high` unless the config says otherwise.
             effort: self.effort.or(Some("high".into())),
-            compact_effort: self.compact_effort,
+            compact_effort,
             compact_on_task_at,
             theme,
             context_window,
@@ -598,6 +619,26 @@ mod tests {
 
     fn load_file(cfg: &std::path::Path) -> Result<Config> {
         load(Some(cfg.to_path_buf()), None, None)
+    }
+
+    #[test]
+    fn compact_effort_defaults_to_low_unless_reasoning_is_off() {
+        for (name, effort, expected) in [
+            ("unset", "", Some("low")),
+            ("max", "effort = \"max\"\n", Some("low")),
+            ("none", "effort = \"none\"\n", None),
+        ] {
+            let cfg = temp(
+                &format!("compact-effort-default-{name}.toml"),
+                &format!("provider = \"openai\"\nmodel = \"gpt-5\"\napi_key = \"k\"\n{effort}"),
+            );
+            assert_eq!(
+                load_file(&cfg).unwrap().compact_effort.as_deref(),
+                expected,
+                "{name}"
+            );
+            let _ = std::fs::remove_file(cfg);
+        }
     }
 
     #[test]
@@ -851,7 +892,8 @@ mod tests {
             "compact-at.toml",
             "provider = \"openai\"\nmodel = \"gpt-5\"\napi_key = \"k\"\ncompact_at = 0.8\n",
         );
-        assert_eq!(load_file(&old).unwrap().autocompact, None);
+        // The ignored key leaves the default budget in place.
+        assert_eq!(load_file(&old).unwrap().autocompact, Some(300_000));
         let _ = std::fs::remove_file(old);
         let bad = temp(
             "autocompact-bad.toml",
@@ -867,7 +909,7 @@ mod tests {
             "compact-on-task-default.toml",
             "provider = \"openai\"\nmodel = \"gpt-5\"\napi_key = \"k\"\n",
         );
-        assert_eq!(load_file(&default).unwrap().compact_on_task_at, 0.4);
+        assert_eq!(load_file(&default).unwrap().compact_on_task_at, 0.75);
         let _ = std::fs::remove_file(default);
         for (name, value, expected) in [
             ("compact-on-task-half.toml", "0.5", 0.5),

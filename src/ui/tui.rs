@@ -720,15 +720,6 @@ fn enter() -> Result<Terminal<CrosstermBackend<std::io::Stdout>>> {
     terminal::enable_raw_mode().context("enabling raw mode")?;
     let mut out = std::io::stdout();
     KEYBOARD_PUSHED.store(false, Ordering::Relaxed);
-    if keyboard_enhancement_supported()
-        && execute!(
-            out,
-            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
-        )
-        .is_ok()
-    {
-        KEYBOARD_PUSHED.store(true, Ordering::Relaxed);
-    }
     let entered = execute!(
         out,
         terminal::EnterAlternateScreen,
@@ -737,11 +728,19 @@ fn enter() -> Result<Terminal<CrosstermBackend<std::io::Stdout>>> {
         cursor::Hide
     );
     if let Err(e) = entered {
-        if KEYBOARD_PUSHED.swap(false, Ordering::Relaxed) {
-            let _ = execute!(out, PopKeyboardEnhancementFlags);
-        }
         let _ = terminal::disable_raw_mode();
         return Err(e).context("entering the alternate screen");
+    }
+    // Kitty keyboard stacks are separate for main and alternate screens, so push
+    // after entering the alternate screen (and restore pops before leaving it).
+    if keyboard_enhancement_supported()
+        && execute!(
+            out,
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        )
+        .is_ok()
+    {
+        KEYBOARD_PUSHED.store(true, Ordering::Relaxed);
     }
     static HOOK: std::sync::Once = std::sync::Once::new();
     HOOK.call_once(|| {

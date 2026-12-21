@@ -272,3 +272,29 @@ async fn meter_carries_current_cache_share_and_previous_prompt_reuse() {
     );
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[tokio::test]
+async fn refusal_and_content_filter_are_distinct_in_errors_and_telemetry() {
+    for (stop, telemetry_error, message) in [
+        ("refusal", "model refused", "model refused to continue"),
+        (
+            "content_filter",
+            "content filter",
+            "provider content filter blocked the reply",
+        ),
+    ] {
+        let (mut a, root) = temp_agent(&format!("stop-{stop}"));
+        let (provider, _calls) =
+            ScriptedProvider::new(vec![reply(vec![Block::Text("blocked".into())], stop)]);
+        a.provider = Box::new(provider);
+        let err = a.run("task".into()).await.unwrap_err();
+        let rendered = format!("{err:#}");
+        assert!(rendered.starts_with(message), "{rendered}");
+        assert!(rendered.contains("blocked"), "{rendered}");
+        let records = telemetry::load(&a.session.dir);
+        assert_eq!(records.len(), 1);
+        assert!(records[0].ok);
+        assert_eq!(records[0].error.as_deref(), Some(telemetry_error));
+        let _ = std::fs::remove_dir_all(root);
+    }
+}

@@ -212,7 +212,15 @@ impl Agent {
             };
             overflow_compacted = false;
 
-            if reply.stop_reason.as_deref() == Some("refusal") {
+            let blocked = match reply.stop_reason.as_deref() {
+                Some("refusal") => Some(("model refused", "model refused to continue")),
+                Some("content_filter") => Some((
+                    "content filter",
+                    "provider content filter blocked the reply",
+                )),
+                _ => None,
+            };
+            if let Some((telemetry_error, message)) = blocked {
                 self.record_telemetry(
                     "step",
                     self.turns_done + 1,
@@ -222,11 +230,11 @@ impl Agent {
                     None,
                     0,
                     Some(&prefix),
-                    Some("model refused".into()),
+                    Some(telemetry_error.into()),
                 );
                 let text = reply.text();
                 bail!(
-                    "model refused to continue{}",
+                    "{message}{}",
                     if text.is_empty() {
                         String::new()
                     } else {

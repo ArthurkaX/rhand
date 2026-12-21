@@ -376,7 +376,8 @@ fn map_finish(reason: &str) -> &'static str {
     match reason {
         "tool_calls" | "function_call" => "tool_use",
         "length" => "max_tokens",
-        "content_filter" | "refusal" => "refusal",
+        "content_filter" => "content_filter",
+        "refusal" => "refusal",
         _ => "end_turn",
     }
 }
@@ -817,7 +818,8 @@ mod tests {
     fn finish_reasons_map_to_neutral_ones() {
         assert_eq!(map_finish("tool_calls"), "tool_use");
         assert_eq!(map_finish("length"), "max_tokens");
-        assert_eq!(map_finish("content_filter"), "refusal");
+        assert_eq!(map_finish("content_filter"), "content_filter");
+        assert_eq!(map_finish("refusal"), "refusal");
         assert_eq!(map_finish("stop"), "end_turn");
     }
 

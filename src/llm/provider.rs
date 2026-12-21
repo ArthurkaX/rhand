@@ -455,7 +455,22 @@ pub fn apply_custom_headers(headers: &mut HeaderMap, custom: &HeaderMap) {
     }
 }
 
-/// POSTs a streaming request, retrying 429/5xx/529 up to 5 attempts.
+const MAX_ATTEMPTS: u32 = 5;
+
+fn retryable_status(status: reqwest::StatusCode) -> bool {
+    status.as_u16() == 429 || status.is_server_error() || status.as_u16() == 529
+}
+
+fn transient_transport_error(err: &reqwest::Error) -> bool {
+    err.is_connect() || err.is_timeout()
+}
+
+fn retry_backoff(attempt: u32, retry_after: Option<u64>) -> Duration {
+    Duration::from_secs(retry_after.unwrap_or(2u64.pow(attempt)).min(60))
+}
+
+/// POSTs a streaming request, retrying 429/5xx/529 and transient transport
+/// errors up to 5 attempts.
 pub async fn send_with_retries(
     client: &reqwest::Client,
     url: &str,
@@ -467,13 +482,29 @@ pub async fn send_with_retries(
     let mut attempt = 0u32;
     loop {
         attempt += 1;
-        let resp = client
+        let resp = match client
             .post(url)
             .headers(headers.clone())
             .body(payload.to_vec())
             .send()
             .await
-            .with_context(|| format!("sending request to {label}"))?;
+        {
+            Ok(resp) => resp,
+            Err(err) if transient_transport_error(&err) && attempt < MAX_ATTEMPTS => {
+                let backoff = retry_backoff(attempt, None);
+                let text = format!(
+                    "{label}: {err}, retry {attempt}/{MAX_ATTEMPTS} in {}s",
+                    backoff.as_secs()
+                );
+                progress(Progress::Retry {
+                    seconds: backoff.as_secs(),
+                    text: &text,
+                });
+                tokio::time::sleep(backoff).await;
+                continue;
+            }
+            Err(err) => return Err(err).with_context(|| format!("sending request to {label}")),
+        };
         let status = resp.status();
         if status.is_success() {
             return Ok(resp);
@@ -485,12 +516,10 @@ pub async fn send_with_retries(
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.trim().parse::<u64>().ok());
         let text = resp.text().await.unwrap_or_default();
-        let retryable =
-            status.as_u16() == 429 || status.is_server_error() || status.as_u16() == 529;
-        if retryable && attempt < 5 {
-            let backoff = Duration::from_secs(retry_after.unwrap_or(2u64.pow(attempt)).min(60));
+        if retryable_status(status) && attempt < MAX_ATTEMPTS {
+            let backoff = retry_backoff(attempt, retry_after);
             let text = format!(
-                "{label}: {status}, retry {attempt}/5 in {}s",
+                "{label}: {status}, retry {attempt}/{MAX_ATTEMPTS} in {}s",
                 backoff.as_secs()
             );
             progress(Progress::Retry {
@@ -514,6 +543,54 @@ pub async fn send_with_retries(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retries_only_transient_statuses_with_bounded_backoff() {
+        assert!(retryable_status(reqwest::StatusCode::TOO_MANY_REQUESTS));
+        assert!(retryable_status(reqwest::StatusCode::INTERNAL_SERVER_ERROR));
+        assert!(retryable_status(
+            reqwest::StatusCode::from_u16(529).unwrap()
+        ));
+        assert!(!retryable_status(reqwest::StatusCode::BAD_REQUEST));
+        assert_eq!(retry_backoff(1, None), Duration::from_secs(2));
+        assert_eq!(retry_backoff(4, None), Duration::from_secs(16));
+        assert_eq!(retry_backoff(1, Some(120)), Duration::from_secs(60));
+        assert_eq!(retry_backoff(1, Some(7)), Duration::from_secs(7));
+    }
+
+    #[tokio::test]
+    async fn classifies_connect_and_timeout_as_transient() {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_addr = closed.local_addr().unwrap();
+        drop(closed);
+        let client = reqwest::Client::new();
+        let connect = client
+            .get(format!("http://{closed_addr}/"))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(connect.is_connect(), "{connect:?}");
+        assert!(transient_transport_error(&connect));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hold = tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let timeout_client = reqwest::Client::builder()
+            .timeout(Duration::from_millis(50))
+            .build()
+            .unwrap();
+        let timeout = timeout_client
+            .get(format!("http://{addr}/"))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(timeout.is_timeout(), "{timeout:?}");
+        assert!(transient_transport_error(&timeout));
+        hold.abort();
+    }
 
     #[test]
     fn usage_overwrites_only_present_fields() {

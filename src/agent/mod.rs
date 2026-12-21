@@ -674,7 +674,11 @@ impl Agent {
                     None,
                     0,
                     Some(&prefix),
-                    None,
+                    match reply.stop_reason.as_deref() {
+                        Some("refusal") => Some("model refused".into()),
+                        Some("content_filter") => Some("content filter".into()),
+                        _ => None,
+                    },
                 ),
                 Err(e) => self.record_telemetry(
                     "compaction",
@@ -698,12 +702,17 @@ impl Agent {
                         .any(|block| matches!(block, Block::ToolUse { .. }));
                     let incomplete = matches!(
                         reply.stop_reason.as_deref(),
-                        Some("max_tokens" | "refusal" | "model_context_window_exceeded")
+                        Some(
+                            "max_tokens"
+                                | "refusal"
+                                | "content_filter"
+                                | "model_context_window_exceeded"
+                        )
                     );
                     if summary.is_empty() || calls || incomplete {
                         self.save_meta_only();
                         self.compaction_failed(
-                            "the summary was empty, incomplete, refused, or contained tool calls",
+                            "the summary was empty, incomplete, refused, filtered, or contained tool calls",
                         );
                         return Ok(false);
                     }

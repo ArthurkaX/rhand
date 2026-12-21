@@ -195,7 +195,7 @@ async fn real_main() -> Result<()> {
         .build()
         .context("building HTTP client")?;
 
-    let task = args.task.join(" ");
+    let task = args.joined_task();
     // In a terminal the TUI opens even with a task, which becomes its first
     // message; headless runs need a pipe or `--print`.
     let interactive = !(args.print && !task.is_empty())
@@ -373,6 +373,11 @@ fn session_agent(
 }
 
 impl Args {
+    /// The positional task words joined into the prompt text.
+    fn joined_task(&self) -> String {
+        self.task.join(" ")
+    }
+
     /// The startup data `/restart` needs; `-m` is left out on purpose.
     fn restart(&self, exe: PathBuf, cwd: &std::path::Path) -> ui::tui::Restart {
         ui::tui::Restart {

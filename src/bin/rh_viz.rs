@@ -184,6 +184,57 @@ struct SessionDetail {
     card: SessionCard,
     breakdown: Breakdown,
     messages: Vec<MessageView>,
+    timeline: Vec<ContextPoint>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct ContextPoint {
+    turn: u32,
+    context: u64,
+    compact: bool,
+    prune: bool,
+}
+
+#[derive(Deserialize)]
+struct Record {
+    turn: u32,
+    kind: String,
+    ok: bool,
+    usage: Usage,
+}
+
+// Mark the first measured reply after maintenance. A split summary can
+// generate multiple telemetry rows, none of which measure the main context.
+fn timeline(reader: impl std::io::BufRead) -> Vec<ContextPoint> {
+    let mut points = Vec::new();
+    let (mut compact, mut prune) = (false, false);
+    for line in reader.lines().map_while(Result::ok) {
+        let Ok(row) = serde_json::from_str::<Record>(&line) else {
+            continue;
+        };
+        if !row.ok {
+            continue;
+        }
+        match row.kind.as_str() {
+            "compaction" => compact = true,
+            "prune" => prune = true,
+            "step" => {
+                let u = row.usage;
+                let context = u.input + u.cache_read + u.cache_write + u.output;
+                if context > 0 {
+                    points.push(ContextPoint {
+                        turn: row.turn,
+                        context,
+                        compact,
+                        prune,
+                    });
+                    (compact, prune) = (false, false);
+                }
+            }
+            _ => {}
+        }
+    }
+    points
 }
 
 fn state_home() -> PathBuf {
@@ -523,6 +574,9 @@ fn build_detail_in(dir: &Path, remembered: Auto, proc_root: &Path) -> Result<Ses
         card,
         breakdown,
         messages,
+        timeline: std::fs::File::open(dir.join("telemetry.jsonl"))
+            .map(|file| timeline(std::io::BufReader::new(file)))
+            .unwrap_or_default(),
     })
 }
 
@@ -536,11 +590,12 @@ fn mtime_nanos(path: &Path) -> Option<u128> {
         .map(|d| d.as_nanos())
 }
 
-/// Mtimes of `session.json` and `transcript.json` (plus `rh.pid` and the
+/// Mtimes of telemetry, `session.json` and `transcript.json` (plus `rh.pid` and the
 /// active flag), so the SSE loop re-reads a session only when something moved.
 fn detail_key(dir: &Path, proc_root: &Path) -> String {
     format!(
-        "{:?}|{:?}|{:?}|{}",
+        "{:?}|{:?}|{:?}|{:?}|{}",
+        mtime_nanos(&dir.join("telemetry.jsonl")),
         mtime_nanos(&dir.join("session.json")),
         mtime_nanos(&dir.join("transcript.json")),
         mtime_nanos(&dir.join(PID_FILE)),
@@ -843,6 +898,33 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn timeline_uses_main_usage_and_groups_maintenance() {
+        let mut log = String::new();
+        for (kind, ok) in [
+            ("step", true),
+            ("compaction", true),
+            ("compaction", true),
+            ("step", false),
+            ("step", true),
+            ("prune", true),
+            ("step", true),
+        ] {
+            log.push_str(
+                &json!({"turn":1,"kind":kind,"ok":ok,
+                "usage":{"input":1,"cache_read":2,"cache_write":4,"output":8}})
+                .to_string(),
+            );
+            log.push('\n');
+        }
+        log.push_str("{");
+        let points = timeline(log.as_bytes());
+        assert_eq!(points.len(), 3);
+        assert_eq!(points[0].context, 15);
+        assert!(!points[0].compact && points[1].compact);
+        assert!(!points[1].prune && points[2].prune && !points[2].compact);
     }
 
     #[test]

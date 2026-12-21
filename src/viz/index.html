@@ -16,6 +16,8 @@
     --ok: #3fb950;
     --warn: #d29922;
     --bad: #f85149;
+    --compact: #db61a2;
+    --prune: #d29922;
   }
   * { box-sizing: border-box; }
   body {
@@ -129,6 +131,39 @@
   .block-info strong { color: var(--text); }
   .block-content { margin: 0; padding: 10px; max-height: 320px; overflow: auto; white-space: pre-wrap; word-break: break-word; font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace; color: #d0d7de; }
   .block-content:empty { display: none; }
+  .panel-head { display: flex; align-items: baseline; justify-content: space-between; gap: 6px 14px; flex-wrap: wrap; margin-bottom: 8px; }
+  .panel-head h2 { margin: 0; }
+  .legend { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 14px; color: var(--muted); font-size: 11px; }
+  .legend-item { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+  .legend-count { color: var(--muted); opacity: .8; }
+  .legend-line { position: relative; display: inline-block; width: 18px; height: 2px; background: var(--accent); border-radius: 2px; }
+  .legend-line::after { content: ""; position: absolute; left: 5px; top: -2px; width: 6px; height: 6px; border-radius: 50%; background: var(--accent); }
+  .legend-diamond, .legend-triangle { display: inline-block; flex: 0 0 auto; }
+  .legend-diamond { width: 8px; height: 8px; background: var(--compact); transform: rotate(45deg); }
+  .legend-triangle { width: 0; height: 0; border-left: 5px solid transparent; border-right: 5px solid transparent; border-top: 9px solid var(--prune); }
+  .chart-wrap { position: relative; width: 100%; min-height: 90px; }
+  .chart-svg { display: block; width: 100%; height: auto; overflow: visible; cursor: crosshair; touch-action: pan-y; user-select: none; }
+  .chart-empty { padding: 34px 8px; text-align: center; }
+  .chart-grid { stroke: #21262d; stroke-width: 1; shape-rendering: crispEdges; }
+  .chart-axis { stroke: var(--border); stroke-width: 1; shape-rendering: crispEdges; }
+  .chart-tick { fill: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+  .chart-axis-title { fill: var(--muted); font-size: 10px; letter-spacing: .06em; }
+  .chart-line { fill: none; stroke: var(--accent); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+  .chart-dot { fill: var(--accent); stroke: var(--panel); stroke-width: 1.5; }
+  .chart-event-stem { stroke-width: 1; opacity: .5; }
+  .chart-event-stem.compact { stroke: var(--compact); }
+  .chart-event-stem.prune { stroke: var(--prune); }
+  .chart-compact { fill: var(--compact); stroke: var(--panel); stroke-width: 1.5; }
+  .chart-prune { fill: var(--prune); stroke: var(--panel); stroke-width: 1.5; }
+  .chart-guide { stroke: var(--muted); stroke-width: 1; stroke-dasharray: 3 3; opacity: .55; pointer-events: none; }
+  .chart-hover-ring { fill: none; stroke: var(--accent); stroke-width: 1; opacity: .35; pointer-events: none; }
+  .chart-hover-dot { fill: var(--accent); stroke: #fff; stroke-width: 2; pointer-events: none; }
+  .chart-tooltip { white-space: nowrap; }
+  .tip-title { color: var(--muted); font-size: 10px; text-transform: uppercase; letter-spacing: .04em; }
+  .tip-value { font-weight: 600; font-size: 12px; margin-top: 1px; }
+  .tip-delta { color: var(--muted); margin-top: 1px; }
+  .tip-events { display: flex; align-items: center; gap: 8px; margin-top: 4px; }
+  .tip-event { display: inline-flex; align-items: center; gap: 4px; }
   @media (max-width: 760px) {
     .layout { grid-template-columns: 1fr; }
     aside { position: static; max-height: 220px; border-right: 0; border-bottom: 1px solid var(--border); }
@@ -149,6 +184,14 @@
     <section id="session" hidden>
       <div id="session-head"></div>
       <div id="threshold-box" class="threshold-box"></div>
+      <section class="panel" id="timeline-panel">
+        <div class="panel-head">
+          <h2>Context over turns</h2>
+          <div id="timeline-legend" class="legend"></div>
+        </div>
+        <div id="chart-wrap" class="chart-wrap"></div>
+        <div id="chart-foot" class="foot"></div>
+      </section>
       <section class="panel">
         <h2>Breakdown by type</h2>
         <div id="stack" class="stack"></div>
@@ -170,6 +213,7 @@
     </section>
   </main>
 </div>
+<div id="chart-tooltip" class="tooltip chart-tooltip"></div>
 <script>
 const COLORS = {
   system: '#8b949e',
@@ -200,6 +244,10 @@ let detail = null;
 let showRecent = localStorage.getItem('rhviz.recent') === '1';
 let events = null;
 let selectedBlock = null; // {msg, index}
+let chartGeom = null;
+let chartPointer = null; // last client position while hovering the chart
+let chartHoverIdx = null;
+let lastChartWidth = 0;
 
 const sessionsEl = document.getElementById('sessions');
 const emptyEl = document.getElementById('empty');
@@ -214,6 +262,10 @@ const tooltipEl = document.getElementById('tooltip');
 const blockInfoEl = document.getElementById('block-info');
 const blockContentEl = document.getElementById('block-content');
 const recentEl = document.getElementById('recent');
+const legendEl = document.getElementById('timeline-legend');
+const chartWrapEl = document.getElementById('chart-wrap');
+const chartFootEl = document.getElementById('chart-foot');
+const chartTooltipEl = document.getElementById('chart-tooltip');
 recentEl.checked = showRecent;
 
 function visibleSessions() {
@@ -250,6 +302,10 @@ function selectSession(id) {
   selected = id;
   detail = null;
   selectedBlock = null;
+  chartGeom = null;
+  chartHoverIdx = null;
+  chartPointer = null;
+  chartTooltipEl.style.display = 'none';
   if (id) localStorage.setItem('rhviz.selected', id);
   else localStorage.removeItem('rhviz.selected');
   renderSessions();
@@ -304,6 +360,8 @@ function connectEvents() {
 
 function renderMain() {
   if (!detail) {
+    chartGeom = null;
+    chartTooltipEl.style.display = 'none';
     sessionEl.hidden = true;
     emptyEl.hidden = false;
     if (!selected) {
@@ -317,6 +375,7 @@ function renderMain() {
   sessionEl.hidden = false;
   renderHead();
   renderThreshold();
+  renderTimeline();
   renderBreakdown();
   renderMap();
   renderSelectedBlock();
@@ -385,6 +444,354 @@ function renderThreshold() {
   thresholdEl.append(row, progress);
 }
 
+const SVG_NS = 'http://www.w3.org/2000/svg';
+
+function svgEl(tag, attrs, text) {
+  const node = document.createElementNS(SVG_NS, tag);
+  if (attrs) for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, String(v));
+  if (text !== undefined && text !== null) node.textContent = text;
+  return node;
+}
+
+function niceStep(raw) {
+  if (!(raw > 0)) return 1;
+  const mag = Math.pow(10, Math.floor(Math.log10(raw)));
+  const norm = raw / mag;
+  const factor = [1, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10].find((f) => norm <= f + 1e-9) || 10;
+  return factor * mag;
+}
+
+function fmtTokensShort(n) {
+  n = Number(n) || 0;
+  const trim = (v) => Number.isInteger(v) ? String(v) : String(Math.round(v * 10) / 10);
+  if (n >= 1e9) return trim(n / 1e9) + 'B';
+  if (n >= 1e6) return trim(n / 1e6) + 'M';
+  if (n >= 1e3) return trim(n / 1e3) + 'k';
+  return String(Math.round(n));
+}
+
+function timelinePoints() {
+  const raw = detail && Array.isArray(detail.timeline) ? detail.timeline : [];
+  const points = [];
+  for (const p of raw) {
+    const turn = Number(p && p.turn);
+    const context = Number(p && p.context);
+    if (!Number.isFinite(turn) || !Number.isFinite(context) || context < 0) continue;
+    points.push({
+      turn,
+      context,
+      compact: Boolean(p && p.compact),
+      prune: Boolean(p && p.prune),
+    });
+  }
+  return points;
+}
+
+function renderTimelineLegend(points) {
+  legendEl.replaceChildren();
+  const add = (swatchClass, label, count) => {
+    const item = el('span', 'legend-item');
+    item.append(el('span', swatchClass), document.createTextNode(label));
+    if (count > 0) item.append(el('span', 'legend-count', ' · ' + fmt(count)));
+    legendEl.append(item);
+  };
+  const compactCount = points.reduce((n, p) => n + (p.compact ? 1 : 0), 0);
+  const pruneCount = points.reduce((n, p) => n + (p.prune ? 1 : 0), 0);
+  add('legend-line', 'context', 0);
+  add('legend-diamond', 'compact', compactCount);
+  add('legend-triangle', 'prune', pruneCount);
+}
+
+function xTickValues(points, minTurn, maxTurn, target) {
+  if (minTurn === maxTurn) return [minTurn];
+  const uniq = [];
+  let last = null;
+  for (const p of points) {
+    if (p.turn !== last) {
+      uniq.push(p.turn);
+      last = p.turn;
+    }
+  }
+  if (uniq.length <= target) return uniq;
+  const span = maxTurn - minTurn;
+  if (uniq.length <= target * 2 || span <= target * 2) {
+    const out = [];
+    for (let i = 0; i < target; i++) {
+      const idx = Math.round(i * (uniq.length - 1) / Math.max(1, target - 1));
+      if (!out.includes(uniq[idx])) out.push(uniq[idx]);
+    }
+    return out;
+  }
+  const step = Math.max(1, Math.round(niceStep(span / target)));
+  const out = [];
+  const start = Math.ceil(minTurn / step) * step;
+  for (let t = start; t <= maxTurn; t += step) {
+    if (!Number.isFinite(t)) break;
+    out.push(t);
+    if (out.length > 50) break;
+  }
+  if (!out.length) return [minTurn, maxTurn];
+  if (out[0] - minTurn >= step * 0.6) out.unshift(minTurn);
+  if (maxTurn - out[out.length - 1] >= step * 0.6) out.push(maxTurn);
+  return out;
+}
+
+function hideChartHover(clearPointer) {
+  if (chartGeom && chartGeom.hoverG) chartGeom.hoverG.setAttribute('visibility', 'hidden');
+  chartTooltipEl.style.display = 'none';
+  chartHoverIdx = null;
+  if (clearPointer !== false) chartPointer = null;
+}
+
+function showChartHover(index, clientX, clientY, keepPointer) {
+  if (!chartGeom) return;
+  const g = chartGeom;
+  const p = g.points[index];
+  if (!p) return;
+  chartHoverIdx = index;
+  if (keepPointer === true) chartPointer = { x: clientX, y: clientY };
+  const x = g.xs[index];
+  const y = g.ys[index];
+  g.hoverG.setAttribute('visibility', 'visible');
+  g.hoverGuide.setAttribute('x1', x);
+  g.hoverGuide.setAttribute('x2', x);
+  g.hoverRing.setAttribute('cx', x);
+  g.hoverRing.setAttribute('cy', y);
+  g.hoverDot.setAttribute('cx', x);
+  g.hoverDot.setAttribute('cy', y);
+
+  chartTooltipEl.replaceChildren();
+  chartTooltipEl.append(el('div', 'tip-title', 'Turn ' + fmt(p.turn)));
+  chartTooltipEl.append(el('div', 'tip-value', fmt(p.context) + ' tokens'));
+  const prev = index > 0 ? g.points[index - 1] : null;
+  if (prev) {
+    const delta = p.context - prev.context;
+    const abs = Math.abs(delta);
+    const sign = delta > 0 ? '+' : delta < 0 ? '-' : '';
+    let text = 'Δ ' + sign + fmt(abs) + ' vs turn ' + fmt(prev.turn);
+    if (prev.context > 0) {
+      const pct = Math.round(abs * 1000 / prev.context) / 10;
+      text += ' (' + sign + fmtPct(pct) + ')';
+    }
+    chartTooltipEl.append(el('div', 'tip-delta', text));
+  }
+  if (p.compact || p.prune) {
+    const row = el('div', 'tip-events');
+    for (const [flag, cls, label] of [[p.compact, 'legend-diamond', 'compact'], [p.prune, 'legend-triangle', 'prune']]) {
+      if (!flag) continue;
+      const item = el('span', 'tip-event');
+      item.append(el('span', cls), document.createTextNode(label));
+      row.append(item);
+    }
+    chartTooltipEl.append(row);
+  }
+  chartTooltipEl.style.display = 'block';
+  positionTooltip(chartTooltipEl, clientX, clientY);
+}
+
+function updateChartHoverFromPointer(clientX, clientY, keepPointer) {
+  if (!chartGeom || !chartGeom.svg) return;
+  const g = chartGeom;
+  const rect = g.svg.getBoundingClientRect();
+  if (!rect.width || !rect.height) return hideChartHover(true);
+  const vx = (clientX - rect.left) * g.width / rect.width;
+  const vy = (clientY - rect.top) * g.height / rect.height;
+  if (vx < g.left - 10 || vx > g.left + g.pw + 10 || vy < g.top - 16 || vy > g.top + g.ph + 12) {
+    return hideChartHover(keepPointer !== true);
+  }
+  let best = 0;
+  let bestDist = Infinity;
+  for (let i = 0; i < g.xs.length; i++) {
+    const dist = Math.abs(g.xs[i] - vx);
+    if (dist < bestDist) {
+      bestDist = dist;
+      best = i;
+    }
+  }
+  showChartHover(best, clientX, clientY, keepPointer);
+}
+
+function renderTimeline() {
+  const points = timelinePoints();
+  renderTimelineLegend(points);
+  chartGeom = null;
+  chartWrapEl.replaceChildren();
+  chartTooltipEl.style.display = 'none';
+  if (!points.length) {
+    chartHoverIdx = null;
+    chartPointer = null;
+    chartWrapEl.append(el('div', 'empty-small chart-empty', 'No telemetry yet — the chart appears after the first successful turn.'));
+    chartFootEl.textContent = '';
+    return;
+  }
+
+  const measuredWidth = Math.round(chartWrapEl.clientWidth || 0);
+  lastChartWidth = measuredWidth;
+  const width = measuredWidth >= 160 ? measuredWidth : 640;
+  const height = width < 480 ? 220 : 250;
+  const left = width < 420 ? 44 : 56;
+  const right = width < 420 ? 16 : 20;
+  const top = 26;
+  const bottom = 38;
+  const pw = Math.max(40, width - left - right);
+  const ph = Math.max(60, height - top - bottom);
+
+  let minTurn = Infinity;
+  let maxTurn = -Infinity;
+  let maxContext = 1;
+  for (const p of points) {
+    if (p.turn < minTurn) minTurn = p.turn;
+    if (p.turn > maxTurn) maxTurn = p.turn;
+    if (p.context > maxContext) maxContext = p.context;
+  }
+  const d0 = minTurn === maxTurn ? minTurn - 0.5 : minTurn;
+  const d1 = minTurn === maxTurn ? maxTurn + 0.5 : maxTurn;
+  const xOf = (turn) => left + ((turn - d0) / (d1 - d0)) * pw;
+
+  const targetY = width < 480 ? 3 : 4;
+  const yStep = Math.max(1, Math.round(niceStep(maxContext / targetY)));
+  const yMax = Math.max(yStep, Math.ceil(maxContext / yStep) * yStep);
+  const yOf = (value) => top + ph * (1 - value / yMax);
+  const baseY = top + ph;
+
+  const xs = points.map((p) => xOf(p.turn));
+  const ys = points.map((p) => yOf(p.context));
+
+  const svg = svgEl('svg', {
+    class: 'chart-svg',
+    viewBox: `0 0 ${width} ${height}`,
+    width,
+    height,
+    role: 'img',
+    'aria-label': `Context tokens over ${points.length} turn${points.length === 1 ? '' : 's'}`,
+  });
+  const defs = svgEl('defs');
+  const grad = svgEl('linearGradient', { id: 'chart-area-fill', x1: '0', y1: '0', x2: '0', y2: '1' });
+  grad.append(
+    svgEl('stop', { offset: '0%', 'stop-color': '#58a6ff', 'stop-opacity': '0.26' }),
+    svgEl('stop', { offset: '100%', 'stop-color': '#58a6ff', 'stop-opacity': '0.02' }),
+  );
+  defs.append(grad);
+  svg.append(defs);
+  svg.append(svgEl('rect', { x: 0, y: 0, width, height, fill: 'transparent' }));
+
+  for (let v = 0; v <= yMax + yStep * 1e-6; v += yStep) {
+    const y = yOf(v);
+    svg.append(svgEl('line', { class: 'chart-grid', x1: left, x2: left + pw, y1: y, y2: y }));
+    svg.append(svgEl('text', {
+      class: 'chart-tick', x: left - 8, y, 'text-anchor': 'end', 'dominant-baseline': 'middle',
+    }, fmtTokensShort(v)));
+  }
+  svg.append(svgEl('text', { class: 'chart-axis-title', x: left, y: 12, 'text-anchor': 'start' }, 'TOKENS'));
+
+  const targetX = Math.max(2, Math.floor(pw / 64));
+  for (const turn of xTickValues(points, minTurn, maxTurn, targetX)) {
+    const x = xOf(turn);
+    svg.append(svgEl('line', { class: 'chart-axis', x1: x, x2: x, y1: baseY, y2: baseY + 5 }));
+    svg.append(svgEl('text', { class: 'chart-tick', x, y: baseY + 18, 'text-anchor': 'middle' }, fmt(turn)));
+  }
+  svg.append(svgEl('line', { class: 'chart-axis', x1: left, x2: left + pw, y1: baseY, y2: baseY }));
+  svg.append(svgEl('line', { class: 'chart-axis', x1: left, x2: left, y1: top, y2: baseY }));
+  svg.append(svgEl('text', { class: 'chart-axis-title', x: left + pw, y: height - 5, 'text-anchor': 'end' }, 'TURN'));
+
+  if (points.length > 1) {
+    let area = `M ${xs[0].toFixed(2)} ${baseY} `;
+    for (let i = 0; i < points.length; i++) area += `L ${xs[i].toFixed(2)} ${ys[i].toFixed(2)} `;
+    area += `L ${xs[xs.length - 1].toFixed(2)} ${baseY} Z`;
+    svg.append(svgEl('path', { d: area, fill: 'url(#chart-area-fill)' }));
+    let line = `M ${xs[0].toFixed(2)} ${ys[0].toFixed(2)}`;
+    for (let i = 1; i < points.length; i++) line += ` L ${xs[i].toFixed(2)} ${ys[i].toFixed(2)}`;
+    svg.append(svgEl('path', { class: 'chart-line', d: line }));
+  }
+
+  const many = points.length > 180;
+  for (let i = 0; i < points.length; i++) {
+    const isLast = i === points.length - 1;
+    const event = points[i].compact || points[i].prune;
+    if (many && !isLast && !event) continue;
+    const r = points.length === 1 ? 4.5 : isLast ? 3.5 : 2.8;
+    svg.append(svgEl('circle', { class: 'chart-dot', cx: xs[i], cy: ys[i], r }));
+  }
+
+  for (let i = 0; i < points.length; i++) {
+    const p = points[i];
+    if (!p.compact && !p.prune) continue;
+    const px = xs[i];
+    const py = ys[i];
+    const kinds = [];
+    if (p.compact) kinds.push('compact');
+    if (p.prune) kinds.push('prune');
+    const below = py - 13 < top + 6;
+    const my = below ? py + 14 : py - 13;
+    const stemClass = 'chart-event-stem ' + (p.compact ? 'compact' : 'prune');
+    svg.append(svgEl('line', {
+      class: stemClass, x1: px, x2: px,
+      y1: below ? py + 2.5 : py - 2.5,
+      y2: below ? my - 5 : my + 5,
+    }));
+    const spread = kinds.length > 1 ? 5.5 : 0;
+    kinds.forEach((kind, k) => {
+      const cx = px + (kinds.length > 1 ? (k === 0 ? -spread : spread) : 0);
+      const s = 4.8;
+      if (kind === 'compact') {
+        const pts = `${cx},${my - s} ${cx + s},${my} ${cx},${my + s} ${cx - s},${my}`;
+        svg.append(svgEl('polygon', { class: 'chart-compact', points: pts }));
+      } else {
+        const pts = `${cx - s},${my - s} ${cx + s},${my - s} ${cx},${my + s}`;
+        svg.append(svgEl('polygon', { class: 'chart-prune', points: pts }));
+      }
+    });
+  }
+
+  const hoverG = svgEl('g', { class: 'chart-hover-layer', visibility: 'hidden' });
+  const hoverGuide = svgEl('line', { class: 'chart-guide', y1: top, y2: baseY });
+  const hoverRing = svgEl('circle', { class: 'chart-hover-ring', r: 8 });
+  const hoverDot = svgEl('circle', { class: 'chart-hover-dot', r: 4.5 });
+  hoverG.append(hoverGuide, hoverRing, hoverDot);
+  svg.append(hoverG);
+
+  chartWrapEl.append(svg);
+  chartGeom = {
+    points, xs, ys, width, height, left, right, top, bottom, pw, ph, baseY, yMax,
+    svg, hoverG, hoverGuide, hoverRing, hoverDot,
+  };
+
+  const last = points[points.length - 1];
+  const compactCount = points.reduce((n, p) => n + (p.compact ? 1 : 0), 0);
+  const pruneCount = points.reduce((n, p) => n + (p.prune ? 1 : 0), 0);
+  let foot = fmt(points.length) + ' successful turn' + (points.length === 1 ? '' : 's') +
+    ' · latest ' + fmt(last.context) + ' tokens';
+  if (compactCount) foot += ' · ' + fmt(compactCount) + ' compact' + (compactCount === 1 ? '' : 's');
+  if (pruneCount) foot += ' · ' + fmt(pruneCount) + ' prune' + (pruneCount === 1 ? '' : 's');
+  foot += ' · hover for exact values';
+  chartFootEl.textContent = foot;
+
+  if (chartPointer && chartHoverIdx !== null) {
+    updateChartHoverFromPointer(chartPointer.x, chartPointer.y, true);
+  } else {
+    chartHoverIdx = null;
+  }
+}
+
+chartWrapEl.addEventListener('pointermove', (ev) => {
+  if (!chartGeom) return;
+  updateChartHoverFromPointer(ev.clientX, ev.clientY, true);
+});
+chartWrapEl.addEventListener('pointerdown', (ev) => {
+  if (!chartGeom) return;
+  updateChartHoverFromPointer(ev.clientX, ev.clientY, true);
+});
+chartWrapEl.addEventListener('pointerleave', () => hideChartHover(true));
+chartWrapEl.addEventListener('pointercancel', () => hideChartHover(true));
+
+const chartObserver = new ResizeObserver((entries) => {
+  if (!detail) return;
+  const w = Math.round(entries[0].contentRect.width || 0);
+  if (!w || w === lastChartWidth) return;
+  renderTimeline();
+});
+chartObserver.observe(chartWrapEl);
+
 function renderBreakdown() {
   stackEl.replaceChildren();
   tableWrapEl.replaceChildren();
@@ -430,15 +837,18 @@ function showTip(ev, b) {
   tooltipEl.style.display = 'block';
   moveTip(ev);
 }
-function moveTip(ev) {
+function positionTooltip(tip, clientX, clientY) {
   const pad = 12;
-  let x = ev.clientX + pad;
-  let y = ev.clientY + pad;
-  const rect = tooltipEl.getBoundingClientRect();
-  if (x + rect.width > window.innerWidth - 4) x = ev.clientX - rect.width - pad;
-  if (y + rect.height > window.innerHeight - 4) y = ev.clientY - rect.height - pad;
-  tooltipEl.style.left = Math.max(4, x) + 'px';
-  tooltipEl.style.top = Math.max(4, y) + 'px';
+  let x = clientX + pad;
+  let y = clientY + pad;
+  const rect = tip.getBoundingClientRect();
+  if (x + rect.width > window.innerWidth - 4) x = clientX - rect.width - pad;
+  if (y + rect.height > window.innerHeight - 4) y = clientY - rect.height - pad;
+  tip.style.left = Math.max(4, x) + 'px';
+  tip.style.top = Math.max(4, y) + 'px';
+}
+function moveTip(ev) {
+  positionTooltip(tooltipEl, ev.clientX, ev.clientY);
 }
 function hideTip() {
   tooltipEl.style.display = 'none';

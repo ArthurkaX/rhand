@@ -53,7 +53,7 @@ The model's text, the commands, short output previews and the meter go to stderr
 
 Options: `--config <path>`, `-p, --provider anthropic|openai`, `-m, --model <id>`, `-c, --continue` (resume the latest session in this folder), `-r, --resume [id]` (resume a session; without an id a picker opens), `--stats [session-id ...]` (print per-step telemetry for the given or recent sessions in this folder).
 
-`rh-viz` (second binary in the crate) is a read-only web monitor for active sessions: run `cargo run --bin rh-viz` (or `rh-viz --port <port>`) and open `http://127.0.0.1:7717/`. It shows the context breakdown and a per-message token map, updating live over SSE, and can also list recent sessions.
+`rh-viz` (second binary in the crate) is a read-only web monitor for active sessions: run `cargo run --bin rh-viz` (or `rh-viz --port <port>`) and open `http://127.0.0.1:7717/`. It shows the context history over turns (with compaction and prune markers), the context breakdown and a per-message token map, updating live over SSE, and can also list recent sessions.
 
 ## Repository layout
 

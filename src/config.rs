@@ -952,14 +952,9 @@ mod tests {
         remembered: Choices,
         session: Choices,
     ) -> Config {
-        let dir = std::env::temp_dir().join(format!(
-            "rh-layers-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        static COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("rh-layers-{}-{n}", std::process::id()));
         let work = dir.join("repo/sub");
         std::fs::create_dir_all(&work).unwrap();
         let global_path = dir.join("global.toml");

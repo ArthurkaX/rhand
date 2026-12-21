@@ -325,20 +325,22 @@ impl OutputBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::clock::{Clock, ManualClock};
 
-    fn watch() -> Watch {
+    fn watch(clock: &ManualClock) -> Watch {
         Watch::new(
             Duration::from_secs(10),
             Duration::from_secs(300),
             Duration::from_secs(1800),
-            Instant::now(),
+            clock.now(),
         )
     }
 
     #[test]
     fn input_waits_for_quiet_then_wakes() {
-        let start = Instant::now();
-        let mut w = watch();
+        let clock = ManualClock::new();
+        let start = clock.now();
+        let mut w = watch(&clock);
         w.feed("Password: ", start);
         assert!(w.check(start + Duration::from_secs(9)).is_none());
         let break_ = w.check(start + Duration::from_secs(10)).unwrap();
@@ -347,8 +349,9 @@ mod tests {
 
     #[test]
     fn continued_output_cancels_the_match() {
-        let start = Instant::now();
-        let mut w = watch();
+        let clock = ManualClock::new();
+        let start = clock.now();
+        let mut w = watch(&clock);
         w.feed("Traceback (most recent call last):\n", start);
         w.feed("  File x\n", start + Duration::from_secs(2));
         assert!(w.check(start + Duration::from_secs(20)).is_none());
@@ -356,14 +359,15 @@ mod tests {
 
     #[test]
     fn failure_and_ready_lines_are_detected() {
-        let start = Instant::now();
-        let mut w = watch();
+        let clock = ManualClock::new();
+        let start = clock.now();
+        let mut w = watch(&clock);
         w.feed("FATAL: cannot start\n", start);
         assert_eq!(
             w.check(start + Duration::from_secs(10)).unwrap().reason(),
             "failure: FATAL: cannot start"
         );
-        let mut w = watch();
+        let mut w = watch(&clock);
         w.feed("Server started\n", start);
         assert_eq!(
             w.check(start + Duration::from_secs(10)).unwrap().reason(),
@@ -373,8 +377,9 @@ mod tests {
 
     #[test]
     fn error_alone_is_not_a_pattern() {
-        let start = Instant::now();
-        let mut w = watch();
+        let clock = ManualClock::new();
+        let start = clock.now();
+        let mut w = watch(&clock);
         w.feed("some error happened\n", start);
         assert!(w.check(start + Duration::from_secs(11)).is_none());
     }

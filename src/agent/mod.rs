@@ -515,6 +515,151 @@ impl Agent {
         Some(limit as f64 * self.cfg.compact_on_task_at)
     }
 
+    /// Context size at which batch archival pruning runs inside a task.
+    fn prune_trigger_limit(&self) -> Option<f64> {
+        let settings = self.compaction_settings();
+        if !settings.enabled {
+            return None;
+        }
+        let window = (self.cfg.context_window > 0).then_some(self.cfg.context_window);
+        let limit = compaction::threshold(window, &settings)?;
+        Some(limit as f64 * compaction::PRUNE_TRIGGER_RATIO)
+    }
+
+    /// Lower on-task compaction threshold used after batch archival ran in the previous task.
+    fn pruned_on_task_limit(&self) -> Option<f64> {
+        let settings = self.compaction_settings();
+        if !settings.enabled {
+            return None;
+        }
+        let window = (self.cfg.context_window > 0).then_some(self.cfg.context_window);
+        let limit = compaction::threshold(window, &settings)?;
+        Some(limit as f64 * compaction::PRUNED_ON_TASK_RATIO)
+    }
+
+    /// Durably writes a tool result's original content to `<session>/output/`
+    /// without ever overwriting an existing full log.
+    fn archive_tool_output(&self, n: u32, content: &str) -> Result<PathBuf> {
+        use std::io::Write;
+        let dir = self.session.dir.join("output");
+        std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+        let primary = dir.join(format!("{n:03}.txt"));
+        let mut attempt = 0u32;
+        loop {
+            let candidate = if attempt == 0 {
+                primary.clone()
+            } else {
+                dir.join(format!("{n:03}.archived-{attempt}.txt"))
+            };
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(mut file) => {
+                    file.write_all(content.as_bytes())
+                        .with_context(|| format!("writing {}", candidate.display()))?;
+                    file.sync_all()
+                        .with_context(|| format!("syncing {}", candidate.display()))?;
+                    return Ok(candidate);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    attempt += 1;
+                }
+                Err(e) => {
+                    return Err(e).with_context(|| format!("creating {}", candidate.display()));
+                }
+            }
+        }
+    }
+
+    /// Batch-archives old successful `ToolResult` blocks when context reaches 65%
+    /// of the effective autocompact budget and net savings are at least 25%.
+    /// Leaves `self.history` completely untouched if savings are too small or any
+    /// archive write fails.
+    pub(super) fn prune_tool_results(&mut self) -> bool {
+        let Some(trigger) = self.prune_trigger_limit() else {
+            return false;
+        };
+        let before = self.context_tokens();
+        if (before as f64) < trigger {
+            return false;
+        }
+        let candidates = compaction::prune_candidates(
+            &self.history,
+            compaction::PRUNE_TAIL_TOKENS,
+            compaction::PRUNE_MIN_RESULT_TOKENS,
+        );
+        if candidates.is_empty() {
+            return false;
+        }
+        // Estimate net savings before touching disk.
+        let estimated_stub_tokens = 200u64;
+        let est_saved: u64 = candidates
+            .iter()
+            .map(|c| c.tokens.saturating_sub(estimated_stub_tokens))
+            .sum();
+        if (est_saved as f64) < (before as f64) * compaction::PRUNE_MIN_SAVINGS_RATIO {
+            return false;
+        }
+
+        // Durably archive all originals first.
+        let mut replacements: Vec<(usize, usize, String)> = Vec::with_capacity(candidates.len());
+        let mut saved: u64 = 0;
+        for cand in &candidates {
+            let content = match &self.history[cand.msg_index].blocks[cand.block_index] {
+                Block::ToolResult { content, .. } => content.clone(),
+                _ => continue,
+            };
+            let path = match self.archive_tool_output(cand.n, &content) {
+                Ok(path) => path,
+                Err(e) => {
+                    self.emit(Event::Notice(format!(
+                        "tool-output archival failed; history unchanged: {e:#}"
+                    )));
+                    return false;
+                }
+            };
+            let stub = compaction::archived_stub(&path, &content, cand.tokens);
+            let new_tokens = est_tokens(&stub);
+            saved = saved.saturating_add(cand.tokens.saturating_sub(new_tokens));
+            replacements.push((cand.msg_index, cand.block_index, stub));
+        }
+
+        if (saved as f64) < (before as f64) * compaction::PRUNE_MIN_SAVINGS_RATIO {
+            return false;
+        }
+
+        let count = replacements.len() as u32;
+        for (msg_index, block_index, stub) in replacements {
+            if let Block::ToolResult { content, .. } =
+                &mut self.history[msg_index].blocks[block_index]
+            {
+                *content = stub;
+            }
+        }
+        self.meta.pruned_since_task = true;
+        self.last_context = 0;
+        self.measured_at = 0;
+        let after = self.context_tokens();
+        self.persist();
+        self.record_telemetry(
+            "prune",
+            self.turns_done,
+            &StreamMetrics::default(),
+            Usage::default(),
+            true,
+            None,
+            count,
+            None,
+            None,
+        );
+        self.emit(Event::Notice(format!(
+            "archived {count} old tool outputs: {before} → {after} tokens ({saved} saved)"
+        )));
+        true
+    }
+
     /// Whether the last substantive message is an assistant answer with no tool call.
     fn previous_work_finished(&self) -> bool {
         if self.meta.unfinished_turn {
@@ -577,7 +722,12 @@ impl Agent {
         if !force && limit.is_none_or(|limit| before <= limit) {
             return Ok(false);
         }
-        let Some(prepared) = compaction::prepare(&self.history, settings.keep_recent_tokens) else {
+        let prepared = if next_task.is_some() {
+            compaction::prepare_on_task(&self.history, compaction::ON_TASK_KEEP_TOKENS)
+        } else {
+            compaction::prepare(&self.history, settings.keep_recent_tokens)
+        };
+        let Some(prepared) = prepared else {
             return Ok(false);
         };
         let original_sha = self.transcript_sha.clone();
@@ -758,6 +908,9 @@ impl Agent {
             return Ok(false);
         }
         self.history = replacement;
+        if next_task.is_some() {
+            self.meta.pruned_since_task = false;
+        }
         self.last_context = 0;
         self.measured_at = 0;
         self.edited_pending = true;

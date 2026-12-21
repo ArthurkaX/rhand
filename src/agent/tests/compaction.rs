@@ -555,3 +555,114 @@ async fn standard_compact_prompt_has_no_next_task_block() {
     assert!(prompt.ends_with(compaction::FORMAT), "{prompt}");
     let _ = std::fs::remove_dir_all(root);
 }
+
+fn prunable_history(result_len: usize, tail_len: usize) -> Vec<Msg> {
+    let big = format!(
+        "HEAD_DATA\n{}\nTAIL_DATA\n[exit 0, 0.5s]",
+        "x".repeat(result_len)
+    );
+    vec![
+        Msg::user_text("old task"),
+        Msg {
+            role: Role::Assistant,
+            blocks: vec![Block::ToolUse {
+                id: "c1".into(),
+                name: "bash".into(),
+                input: serde_json::json!({"command": "cat big"}),
+            }],
+        },
+        Msg {
+            role: Role::User,
+            blocks: vec![Block::ToolResult {
+                id: "c1".into(),
+                n: 1,
+                content: big,
+                is_error: false,
+            }],
+        },
+        Msg::assistant_text("t".repeat(tail_len)),
+    ]
+}
+
+#[test]
+fn batch_prune_archives_without_overwriting_and_records_telemetry() {
+    let (mut a, root) = temp_agent("prune-ok");
+    a.history = prunable_history(160_000, 160_000);
+    // Pre-existing full log in output/001.txt must not be overwritten.
+    let output_dir = a.session.dir.join("output");
+    std::fs::create_dir_all(&output_dir).unwrap();
+    let existing = output_dir.join("001.txt");
+    std::fs::write(&existing, "ORIGINAL_FULL_LOG").unwrap();
+
+    a.cfg.autocompact = Some(100_000);
+    a.cfg.context_window = 1_000_000;
+    assert!(a.prune_tool_results());
+    assert!(a.meta.pruned_since_task);
+    assert_eq!(
+        std::fs::read_to_string(&existing).unwrap(),
+        "ORIGINAL_FULL_LOG"
+    );
+    assert!(output_dir.join("001.archived-1.txt").is_file());
+    let Block::ToolResult { content, .. } = &a.history[2].blocks[0] else {
+        panic!("expected ToolResult");
+    };
+    assert!(compaction::is_archived_tool_result(content));
+    assert!(content.contains("001.archived-1.txt"));
+    let steps = telemetry::load(&a.session.dir);
+    assert!(steps.iter().any(|s| s.kind == "prune" && s.ok));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn batch_prune_keeps_history_on_io_failure_and_respects_thresholds_and_off() {
+    // I/O failure: make output a regular file instead of a directory.
+    let (mut a, root) = temp_agent("prune-io-fail");
+    a.history = prunable_history(160_000, 160_000);
+    let original = a.history.clone();
+    std::fs::write(a.session.dir.join("output"), "not a dir").unwrap();
+    a.cfg.autocompact = Some(100_000);
+    a.cfg.context_window = 1_000_000;
+    assert!(!a.prune_tool_results());
+    assert!(!a.meta.pruned_since_task);
+    assert_eq!(a.history.len(), original.len());
+    assert_eq!(a.history[2].blocks, original[2].blocks);
+    let _ = std::fs::remove_dir_all(root);
+
+    // autocompact = off disables batch pruning.
+    let (mut a, root) = temp_agent("prune-off");
+    a.history = prunable_history(160_000, 160_000);
+    a.cfg.autocompact = None;
+    assert!(!a.prune_tool_results());
+    let _ = std::fs::remove_dir_all(root);
+
+    // Below 65% threshold does not prune.
+    let (mut a, root) = temp_agent("prune-below-threshold");
+    a.history = prunable_history(160_000, 160_000);
+    a.cfg.autocompact = Some(500_000);
+    a.cfg.context_window = 1_000_000;
+    assert!(!a.prune_tool_results());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn post_prune_on_task_compact_triggers_above_20_percent_and_resets_flag() {
+    let (mut a, root) = temp_agent("on-task-post-prune");
+    set_on_task_context(&mut a, 65_000, 300_000);
+    a.meta.pruned_since_task = true;
+    let (provider, calls) =
+        ScriptedProvider::new(vec![text_reply("short summary"), text_reply("done")]);
+    a.provider = Box::new(provider);
+    assert_eq!(a.run("go ahead".into()).await.unwrap(), "done");
+    let calls = calls.lock().unwrap();
+    assert_eq!(
+        calls.len(),
+        2,
+        "expected summary + main call for short continuation after prune"
+    );
+    assert!(all_text(&calls[0]).contains("<next-task>\ngo ahead\n</next-task>"));
+    assert!(
+        !a.meta.pruned_since_task,
+        "flag must reset after deep compaction"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}

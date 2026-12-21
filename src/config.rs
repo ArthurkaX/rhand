@@ -15,7 +15,7 @@ pub const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 /// Autocompact budget when no config layer or choice sets one.
 const DEFAULT_AUTOCOMPACT: u64 = 300_000;
 /// Share of the autocompact budget above which a new task compacts first.
-const DEFAULT_COMPACT_ON_TASK_AT: f64 = 0.75;
+const DEFAULT_COMPACT_ON_TASK_AT: f64 = 0.4;
 /// Reasoning effort of compaction summaries.
 const DEFAULT_COMPACT_EFFORT: &str = "low";
 
@@ -909,7 +909,7 @@ mod tests {
             "compact-on-task-default.toml",
             "provider = \"openai\"\nmodel = \"gpt-5\"\napi_key = \"k\"\n",
         );
-        assert_eq!(load_file(&default).unwrap().compact_on_task_at, 0.75);
+        assert_eq!(load_file(&default).unwrap().compact_on_task_at, 0.4);
         let _ = std::fs::remove_file(default);
         for (name, value, expected) in [
             ("compact-on-task-half.toml", "0.5", 0.5),

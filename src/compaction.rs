@@ -7,6 +7,21 @@ use crate::history::{Block, Msg, Role, est_msg_tokens};
 
 pub const RESERVE_TOKENS: u64 = 16_384;
 pub const KEEP_RECENT_TOKENS: u64 = 20_000;
+/// Fraction of the effective autocompact budget that triggers batch tool-output archival.
+pub const PRUNE_TRIGGER_RATIO: f64 = 0.65;
+/// Minimum net savings (as a fraction of current context) required to apply batch archival.
+pub const PRUNE_MIN_SAVINGS_RATIO: f64 = 0.25;
+/// Recent estimated tokens protected from batch tool-output archival.
+pub const PRUNE_TAIL_TOKENS: u64 = 40_000;
+/// Minimum estimated content tokens for a successful ToolResult to be archived.
+pub const PRUNE_MIN_RESULT_TOKENS: u64 = 1_000;
+/// Fraction of the effective autocompact budget that triggers deep on-task compaction
+/// after batch archival ran in the previous task (20% = 60k at 300k).
+pub const PRUNED_ON_TASK_RATIO: f64 = 0.20;
+/// Token budget for the retained tail during deep inter-task compaction.
+pub const ON_TASK_KEEP_TOKENS: u64 = 4_000;
+/// Prefix identifying a tool result whose full output was archived to disk.
+pub const ARCHIVED_MARKER: &str = "[archived tool output:";
 /// Freehand caps a summary at 16384 output tokens unless the configured cap is lower.
 pub const SUMMARY_MAX_TOKENS: u32 = 16_384;
 pub const MIN_SUMMARY_TOKENS: u32 = 256;
@@ -278,7 +293,7 @@ pub fn serialize(items: &[Msg]) -> String {
 
 /// Longest task text placed in the `<next-task>` block, in characters.
 pub const NEXT_TASK_MAX_CHARS: usize = 4_000;
-const NEXT_TASK_INSTRUCTION: &str = "The user will send this task next. Preserve in detail everything needed for it (files, decisions, constraints, unfinished work) and compress what is unrelated to it. Do not perform or answer the task. If it is unrelated to the previous work, summarize the previous work briefly, but keep all still-active user instructions.";
+const NEXT_TASK_INSTRUCTION: &str = "The user will send this task next. If it may continue or refer to the previous work (including short or ambiguous replies like \"yes\", \"go ahead\", \"continue\"), preserve in detail the previous proposal, decisions, files, constraints, unfinished work, and any details needed to act on it. If it is clearly unrelated to the previous work, compress the previous work aggressively while still keeping all active user instructions. Do not perform or answer the task.";
 
 fn next_task_block(task: &str) -> String {
     let total = task.chars().count();
@@ -373,6 +388,116 @@ pub fn estimate_history(items: &[Msg]) -> u64 {
 
 pub fn is_summary_message(content: &str) -> bool {
     content.starts_with(PREFIX)
+}
+
+/// Whether a tool result content has already been replaced by an archival stub.
+pub fn is_archived_tool_result(content: &str) -> bool {
+    content.starts_with(ARCHIVED_MARKER)
+}
+
+/// One eligible `Block::ToolResult` located inside `history[msg_index].blocks[block_index]`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PruneCandidate {
+    pub msg_index: usize,
+    pub block_index: usize,
+    pub n: u32,
+    pub tokens: u64,
+}
+
+/// Finds old successful `ToolResult` blocks eligible for batch archival without an LLM.
+///
+/// Protects:
+/// - the entire message crossing the `tail_tokens` boundary and everything newer,
+/// - error results (`is_error`),
+/// - already-archived stubs,
+/// - all non-`ToolResult` blocks (instructions, user text, assistant text, thinking, tool calls),
+/// - any history with unclosed/dangling `ToolUse` calls.
+pub fn prune_candidates(
+    items: &[Msg],
+    tail_tokens: u64,
+    min_result_tokens: u64,
+) -> Vec<PruneCandidate> {
+    let mut pending: BTreeSet<String> = BTreeSet::new();
+    for item in items {
+        let (calls, results) = calls_and_results(item);
+        for id in calls {
+            pending.insert(id);
+        }
+        for id in results {
+            pending.remove(&id);
+        }
+    }
+    if !pending.is_empty() {
+        return Vec::new();
+    }
+
+    let mut age = 0u64;
+    let mut found = Vec::new();
+    for (msg_index, msg) in items.iter().enumerate().rev() {
+        if age >= tail_tokens {
+            for (block_index, block) in msg.blocks.iter().enumerate() {
+                if let Block::ToolResult {
+                    n,
+                    content,
+                    is_error: false,
+                    ..
+                } = block
+                    && !is_archived_tool_result(content)
+                {
+                    let tokens = crate::history::est_tokens(content);
+                    if tokens >= min_result_tokens {
+                        found.push(PruneCandidate {
+                            msg_index,
+                            block_index,
+                            n: *n,
+                            tokens,
+                        });
+                    }
+                }
+            }
+        }
+        // Protect the entire message crossing the tail boundary.
+        age = age.saturating_add(est_msg_tokens(msg));
+    }
+    found.reverse();
+    found
+}
+
+/// Extracts a short excerpt of up to `limit` characters from the start or end.
+fn excerpt(text: &str, limit: usize, from_end: bool) -> String {
+    let total = text.chars().count();
+    if total <= limit {
+        return text.to_string();
+    }
+    if from_end {
+        text.chars().skip(total - limit).collect()
+    } else {
+        text.chars().take(limit).collect()
+    }
+}
+
+/// Formats the compact replacement stub for an archived successful `ToolResult`.
+pub fn archived_stub(path: &std::path::Path, content: &str, tokens: u64) -> String {
+    let bytes = content.len();
+    let status = content
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .filter(|line| line.trim_start().starts_with("[exit "))
+        .map(str::trim)
+        .unwrap_or("ok");
+    let head = excerpt(content, 200, false);
+    let tail = excerpt(content, 200, true);
+    format!(
+        "{ARCHIVED_MARKER} {} · {bytes} bytes (~{tokens} tokens) · status: {status}]\nhead:\n{head}\n...\ntail:\n{tail}",
+        path.display()
+    )
+}
+
+/// Chooses a compact cut point for deep inter-task compaction, keeping only the
+/// new user message (and the last final assistant reply if it fits within `keep_tokens`).
+pub fn prepare_on_task(items: &[Msg], keep_tokens: u64) -> Option<Prepared> {
+    prepare(items, keep_tokens).or_else(|| prepare(items, 1))
 }
 
 #[cfg(test)]
@@ -614,5 +739,66 @@ mod tests {
             "OpenAI returned 429: rate limit exceeded"
         )));
         assert!(!overflow(&anyhow::anyhow!("connection reset")));
+    }
+
+    #[test]
+    fn prune_candidates_protects_tail_errors_unclosed_and_stubs() {
+        let big = "a".repeat(8_000); // ~2000 tokens
+        let items = vec![
+            user("task"),
+            call("c1"),
+            result("c1", &big),
+            call("c2"),
+            Msg {
+                role: Role::User,
+                blocks: vec![Block::ToolResult {
+                    id: "c2".into(),
+                    n: 2,
+                    content: big.clone(),
+                    is_error: true,
+                }],
+            },
+            call("c3"),
+            result("c3", &format!("{ARCHIVED_MARKER} /tmp/x]")),
+            assistant(&"z".repeat(160_000)), // ~40k tokens tail
+        ];
+        let cands = prune_candidates(&items, PRUNE_TAIL_TOKENS, PRUNE_MIN_RESULT_TOKENS);
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].msg_index, 2);
+
+        // Unclosed call disables pruning.
+        let mut unclosed = items;
+        unclosed.push(call("dangling"));
+        assert!(prune_candidates(&unclosed, 0, PRUNE_MIN_RESULT_TOKENS).is_empty());
+    }
+
+    #[test]
+    fn archived_stub_contains_metadata_and_excerpts() {
+        let content = format!(
+            "HEAD_START\n{}\nTAIL_END\n[exit 0, 1.2s]",
+            "x".repeat(2_000)
+        );
+        let stub = archived_stub(std::path::Path::new("/tmp/out/001.txt"), &content, 500);
+        assert!(stub.starts_with(ARCHIVED_MARKER));
+        assert!(stub.contains("/tmp/out/001.txt"));
+        assert!(stub.contains("[exit 0, 1.2s]"));
+        assert!(stub.contains("HEAD_START"));
+        assert!(stub.contains("TAIL_END"));
+    }
+
+    #[test]
+    fn prepare_on_task_uses_compact_tail() {
+        let items = vec![
+            user("old task"),
+            assistant("old reply"),
+            user("prev task"),
+            assistant(&"o".repeat(20_000)), // ~5k tokens
+            user("new task"),
+            assistant("short reply"),
+        ];
+        let prepared = prepare_on_task(&items, ON_TASK_KEEP_TOKENS).unwrap();
+        assert!(prepared.kept.len() <= 3);
+        assert!(prepared.kept.iter().any(|m| text(m) == "new task"));
+        assert!(prepared.history.len() >= 2);
     }
 }

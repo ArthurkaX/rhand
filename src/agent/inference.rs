@@ -70,11 +70,16 @@ impl Agent {
         if !self.notes.is_empty() {
             self.flush_notes();
         }
-        let on_task_compact = new_task.filter(|_| {
-            self.previous_work_finished()
-                && self
+        let on_task_compact = new_task.filter(|text| {
+            !text.trim().is_empty()
+                && self.previous_work_finished()
+                && (self
                     .on_task_compact_limit()
                     .is_some_and(|limit| self.context_tokens() as f64 > limit)
+                    || (self.meta.pruned_since_task
+                        && self
+                            .pruned_on_task_limit()
+                            .is_some_and(|limit| self.context_tokens() as f64 > limit)))
         });
         if first_message {
             blocks.insert(0, Block::Text(session::context_block(&self.cwd)));
@@ -120,6 +125,7 @@ impl Agent {
                         None => return Ok(self.abort_for_steer()),
                     }
                 }
+                self.prune_tool_results();
                 let compacted = {
                     let steer = self.steer_handle();
                     let mut future = Box::pin(self.compact_context(false));

@@ -52,7 +52,7 @@ async fn telemetry_records_each_model_step_and_bash_time() {
     let _ = std::fs::remove_dir_all(root);
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn telemetry_measures_first_delta_reasoning_and_generation() {
     let (mut a, root) = temp_agent("telemetry-stream");
     a.provider = Box::new(StreamingStub);
@@ -130,7 +130,7 @@ async fn telemetry_seq_follows_the_current_session_after_switches() {
     let _ = std::fs::remove_dir_all(root);
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn cancelled_request_is_not_recorded_in_telemetry() {
     let (mut a, root) = temp_agent("telemetry-cancel");
     struct SlowProvider;
@@ -143,10 +143,7 @@ async fn cancelled_request_is_not_recorded_in_telemetry() {
             _options: RequestOptions,
             _progress: &'a mut dyn FnMut(Progress<'_>),
         ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Reply>> + 'a>> {
-            Box::pin(async move {
-                tokio::time::sleep(Duration::from_secs(30)).await;
-                unreachable!()
-            })
+            Box::pin(std::future::pending())
         }
     }
     a.provider = Box::new(SlowProvider);

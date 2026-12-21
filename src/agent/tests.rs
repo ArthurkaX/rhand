@@ -316,11 +316,11 @@ impl Provider for StreamingStub {
         progress: &'a mut dyn FnMut(Progress<'_>),
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Reply>> + 'a>> {
         Box::pin(async move {
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            tokio::task::yield_now().await;
             progress(Progress::Reasoning("thinking"));
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            tokio::task::yield_now().await;
             progress(Progress::Reasoning(" more"));
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            tokio::task::yield_now().await;
             progress(Progress::Text("done"));
             Ok(Reply {
                 blocks: vec![Block::Text("done".into())],

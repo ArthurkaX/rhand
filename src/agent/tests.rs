@@ -1,6 +1,7 @@
 use super::*;
 
 fn agent() -> Agent {
+    use crate::runtime::clock::{Clock, ManualClock};
     #[allow(deprecated)]
     rustls::crypto::ring::default_provider()
         .install_default()
@@ -26,7 +27,7 @@ fn agent() -> Agent {
         last_context: 0,
         measured_at: 0,
         total: Usage::default(),
-        started: Instant::now(),
+        started: ManualClock::new().now(),
         cancel: Arc::new(AtomicBool::new(false)),
         steer: Arc::new(SteerSignal::default()),
         sink: Arc::new(Mutex::new(Box::new(crate::runtime::events::Null))),
@@ -294,14 +295,9 @@ fn digits_after(text: &str, needle: &str) -> Option<u32> {
 }
 
 async fn gone(pid: u32) -> bool {
-    let proc = std::path::PathBuf::from(format!("/proc/{pid}"));
-    for _ in 0..40 {
-        if !proc.exists() {
-            return true;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    false
+    tokio::task::spawn_blocking(move || crate::runtime::bash::wait_pid_gone(pid))
+        .await
+        .unwrap_or(false)
 }
 
 struct StreamingStub;
@@ -417,8 +413,14 @@ async fn completed_run(a: &mut Agent) {
 
 async fn cancelled_harness_turn(a: &mut Agent, turn: HarnessTurn) {
     a.provider = Box::new(HangingProvider);
-    let outcome = tokio::time::timeout(Duration::from_millis(30), a.run_harness(turn)).await;
-    assert!(outcome.is_err(), "the harness turn was cancelled");
+    let mut running = Box::pin(a.run_harness(turn));
+    let outcome = tokio::select! {
+        biased;
+        out = &mut running => Some(out),
+        _ = tokio::task::yield_now() => None,
+    };
+    assert!(outcome.is_none(), "the harness turn was cancelled");
+    drop(running);
     a.interrupt_turn();
 }
 

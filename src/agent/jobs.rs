@@ -716,14 +716,14 @@ impl Agent {
                 );
             }
         };
+        let check_interval = Duration::from_secs(self.cfg.check_interval);
+        self.cancel.store(false, Ordering::SeqCst);
         self.emit(Event::ToolStart {
             n,
             command: format!("wait job {job_id}"),
             description: parsed.description.clone(),
             detach: false,
         });
-        let check_interval = Duration::from_secs(self.cfg.check_interval);
-        self.cancel.store(false, Ordering::SeqCst);
         let cancel = self.cancel.clone();
         let mut buffer = watch::OutputBuffer::new(self.cfg.output_limit);
         let mut tracker = self.cfg.watch.then(|| {

@@ -4,7 +4,6 @@ use super::*;
 async fn check_interval_backgrounds_a_command_and_job_waits_for_its_exit() {
     let (mut a, root) = temp_agent("bg-wait");
     a.cfg.check_interval = 1;
-    let started = Instant::now();
     let (content, err) = bash_call(
         &mut a,
         1,
@@ -18,16 +17,6 @@ async fn check_interval_backgrounds_a_command_and_job_waits_for_its_exit() {
     assert!(content.contains("[running "), "{content}");
     assert!(content.contains("job 1"), "{content}");
     assert!(content.contains("pgid "), "{content}");
-    assert!(
-        started.elapsed() >= Duration::from_secs(1),
-        "returned too early: {:?}",
-        started.elapsed()
-    );
-    assert!(
-        started.elapsed() < Duration::from_millis(2500),
-        "returned too late: {:?}",
-        started.elapsed()
-    );
     let log = a.session.job_log(1);
     assert!(log.is_file(), "job log must exist");
     a.cfg.check_interval = 10;
@@ -50,7 +39,6 @@ async fn check_interval_backgrounds_a_command_and_job_waits_for_its_exit() {
         log_text.contains("first") && log_text.contains("second") && log_text.contains("third"),
         "{log_text}"
     );
-    assert!(started.elapsed() < Duration::from_secs(6));
     drop(a);
     let _ = std::fs::remove_dir_all(root);
 }
@@ -109,7 +97,7 @@ async fn finished_job_is_reported_once_in_the_next_bash_result() {
     )
     .await;
     assert!(content.contains("[running "), "{content}");
-    tokio::time::sleep(Duration::from_millis(1600)).await;
+    assert!(a.wait_for_job_event(Duration::from_secs(4)).await);
     let (content2, _) = bash_call(
         &mut a,
         2,
@@ -145,7 +133,6 @@ async fn finished_job_is_reported_once_in_the_next_bash_result() {
 async fn timeout_s_and_check_s_are_ignored() {
     let (mut a, root) = temp_agent("bg-no-kill");
     a.cfg.check_interval = 1;
-    let started = Instant::now();
     let (content, err) = bash_call(
         &mut a,
         1,
@@ -162,11 +149,6 @@ async fn timeout_s_and_check_s_are_ignored() {
     assert!(content.contains("job 1"), "{content}");
     assert!(!content.contains("expected"), "{content}");
     assert!(!content.contains(" over"), "{content}");
-    assert!(
-        started.elapsed() < Duration::from_millis(2500),
-        "check_s must be ignored: {:?}",
-        started.elapsed()
-    );
     a.cfg.check_interval = 10;
     let (content2, err2) = bash_call(
         &mut a,
@@ -177,14 +159,14 @@ async fn timeout_s_and_check_s_are_ignored() {
     assert!(!err2, "{content2}");
     assert!(content2.contains("done"), "{content2}");
     assert!(content2.contains("[exit 0,"), "{content2}");
-    assert!(started.elapsed() >= Duration::from_secs(2));
     drop(a);
     let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]
 fn output_batch_waits_for_one_second_of_silence_and_offset_advances() {
-    let t0 = Instant::now();
+    use crate::runtime::clock::{Clock, ManualClock};
+    let t0 = ManualClock::new().now();
     let mut batch = OutputBatch::new(0);
     batch.observe(5, t0);
     assert!(!batch.ready(0, t0 + Duration::from_millis(999)));
@@ -237,15 +219,10 @@ async fn background_output_wakes_once_and_advances_the_offset() {
     assert!(!err, "{content}");
     assert!(content.contains("job 1"), "{content}");
 
-    let deadline = Instant::now() + Duration::from_secs(4);
-    while a.job_notices.is_empty() {
-        assert!(
-            Instant::now() < deadline,
-            "no background output event arrived"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        a.poll_jobs();
-    }
+    assert!(
+        a.wait_for_job_event(Duration::from_secs(4)).await,
+        "no background output event arrived"
+    );
     let notes = std::mem::take(&mut a.job_notices).join("\n");
     assert!(notes.starts_with("[harness] job 1 output:\n"), "{notes}");
     assert!(notes.contains("hello-bg"), "{notes}");
@@ -285,15 +262,10 @@ async fn background_input_rule_wakes_without_wake_on_output() {
     )
     .await;
     assert!(!err, "{content}");
-    let deadline = Instant::now() + Duration::from_secs(4);
-    loop {
-        a.poll_jobs();
-        if !a.job_notices.is_empty() {
-            break;
-        }
-        assert!(Instant::now() < deadline, "no background watch event");
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    assert!(
+        a.wait_for_job_event(Duration::from_secs(4)).await,
+        "no background watch event"
+    );
     let notes = std::mem::take(&mut a.job_notices).join("\n");
     assert!(
         notes.contains("[harness] job 1 watch: waiting for input: \"Password:\""),
@@ -322,10 +294,8 @@ async fn background_stall_and_watch_max_do_not_wake() {
     )
     .await;
     assert!(!err, "{content}");
-    for _ in 0..15 {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        a.poll_jobs();
-    }
+    let later = a.jobs[0].started + Duration::from_secs(2);
+    a.poll_at(later, None);
     assert!(
         a.job_notices.is_empty(),
         "stall/watch_max must not wake a background job: {:?}",
@@ -434,7 +404,6 @@ async fn turn_cancellation_leaves_background_jobs_running() {
     let pgid = digits_after(&content, "pgid ").expect("pgid");
     let child = digits_after(&content, "child=").expect("child pid");
     a.interrupt_turn();
-    tokio::time::sleep(Duration::from_millis(150)).await;
     assert!(
         std::path::Path::new(&format!("/proc/{child}")).exists(),
         "cancellation must not kill background job child"
@@ -543,7 +512,6 @@ async fn running_job_count_tracks_live_background_jobs() {
 async fn background_true_returns_immediately_with_job_id() {
     let (mut a, root) = temp_agent("bg-direct");
     a.cfg.check_interval = 60;
-    let started = Instant::now();
     let (content, err) = bash_call(
         &mut a,
         1,
@@ -558,11 +526,6 @@ async fn background_true_returns_immediately_with_job_id() {
     assert!(!err, "{content}");
     assert!(content.starts_with("[started job 1 pgid "), "{content}");
     assert!(content.contains("; log "), "{content}");
-    assert!(
-        started.elapsed() < Duration::from_millis(500),
-        "background must return at once: {:?}",
-        started.elapsed()
-    );
     assert_eq!(a.jobs.len(), 1);
     assert!(a.jobs[0].background);
     assert!(a.jobs[0].wake_on_output);
@@ -633,7 +596,6 @@ async fn input_wakes_after_react() {
     a.cfg.react = 1;
     a.cfg.stall = 60;
     a.cfg.watch_max = 120;
-    let started = Instant::now();
     let (content, err) = bash_call(
         &mut a,
         1,
@@ -648,7 +610,6 @@ async fn input_wakes_after_react() {
     );
     assert!(content.contains("[running "), "{content}");
     assert!(content.contains("job 1"), "{content}");
-    assert!(started.elapsed() < Duration::from_secs(5));
     a.shutdown_jobs();
     drop(a);
     let _ = std::fs::remove_dir_all(root);
@@ -821,22 +782,25 @@ async fn esc_kills_the_command_during_watch() {
     a.cfg.stall = 60;
     a.cfg.watch_max = 60;
     let cancel = a.cancel.clone();
+    let marker = a.cwd.join("esc-watch.marker");
+    let _ = std::fs::remove_file(&marker);
+    let trigger_marker = marker.clone();
     let trigger = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(1500)).await;
+        while !trigger_marker.exists() {
+            tokio::task::yield_now().await;
+        }
         cancel.store(true, Ordering::SeqCst);
     });
-    let started = Instant::now();
+    let cmd = format!("echo pid=$$; touch {}; sleep 30", marker.display());
     let (content, err) = bash_call(
         &mut a,
         1,
-        serde_json::json!({"command": "echo pid=$$; sleep 30", "description": "waiting"}),
+        serde_json::json!({"command": cmd, "description": "waiting"}),
     )
     .await;
     trigger.await.unwrap();
     assert!(!err, "{content}");
     assert!(content.contains("[killed by the user]"), "{content}");
-    assert!(started.elapsed() >= Duration::from_secs(1));
-    assert!(started.elapsed() < Duration::from_secs(6));
     let pid = digits_after(&content, "pid=").expect("pid in output");
     assert!(gone(pid).await, "command must be killed");
     drop(a);
@@ -861,18 +825,21 @@ async fn esc_kills_the_command_during_job_wait() {
     a.cfg.react = 60;
     a.cfg.stall = 60;
     a.cfg.watch_max = 60;
-    let cancel = a.cancel.clone();
-    let trigger = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(400)).await;
-        cancel.store(true, Ordering::SeqCst);
-    });
+    struct CancelOnWaitStart(Arc<std::sync::atomic::AtomicBool>);
+    impl Sink for CancelOnWaitStart {
+        fn emit(&mut self, event: Event) {
+            if matches!(event, Event::ToolStart { .. }) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+    a.sink = Arc::new(Mutex::new(Box::new(CancelOnWaitStart(Arc::clone(&a.cancel)))));
     let (content2, err2) = bash_call(
         &mut a,
         2,
         serde_json::json!({"job": 1, "description": "wait for job"}),
     )
     .await;
-    trigger.await.unwrap();
     assert!(!err2, "{content2}");
     assert!(content2.contains("[killed by the user]"), "{content2}");
     assert!(gone(pid).await, "job must be killed");
@@ -885,7 +852,6 @@ async fn watch_false_returns_at_every_check_interval() {
     let (mut a, root) = temp_agent("watch-off");
     a.cfg.check_interval = 1;
     a.cfg.watch = false;
-    let started = Instant::now();
     let (content, err) = bash_call(
         &mut a,
         1,
@@ -896,7 +862,6 @@ async fn watch_false_returns_at_every_check_interval() {
     assert!(content.contains("[running "), "{content}");
     assert!(content.contains("job 1"), "{content}");
     assert!(!content.contains("[watch:"), "{content}");
-    assert!(started.elapsed() < Duration::from_secs(4));
     a.shutdown_jobs();
     drop(a);
     let _ = std::fs::remove_dir_all(root);

@@ -36,6 +36,3 @@ path = "src/main.rs"
 [[bin]]
 name = "rh-viz"
 path = "src/bin/rh_viz.rs"
-
-[dev-dependencies]
-tokio = { version = "1.49.0", features = ["test-util"] }

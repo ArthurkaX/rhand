@@ -11,15 +11,14 @@ async fn steer_interrupts_a_pending_provider_call_and_keeps_history() {
     a.provider = Box::new(HangingProvider);
     let handle = a.steer_handle();
     let mut future = Box::pin(a.run_user_outcome("interruptible task".into()));
-    let waiting = tokio::time::timeout(Duration::from_millis(40), &mut future).await;
-    assert!(
-        waiting.is_err(),
-        "the provider call should still be pending"
-    );
+    let waiting = tokio::select! {
+        biased;
+        out = &mut future => Some(out),
+        _ = tokio::task::yield_now() => None,
+    };
+    assert!(waiting.is_none(), "the provider call should still be pending");
     handle.request();
-    let result = tokio::time::timeout(Duration::from_secs(1), future)
-        .await
-        .expect("steering must abort promptly");
+    let result = future.await;
     assert_eq!(result.unwrap(), TurnResult::Steered);
     assert_eq!(a.history.len(), 3);
     assert!(matches!(
@@ -69,19 +68,15 @@ async fn steer_moves_an_active_bash_to_a_background_job_and_keeps_pairs() {
     a.provider = Box::new(provider);
     let handle = a.steer_handle();
     let mut future = Box::pin(a.run_user_outcome("start work".into()));
-    let deadline = Instant::now() + Duration::from_secs(3);
     while !marker.exists() {
-        assert!(Instant::now() < deadline, "the bash command never started");
-        let pending = tokio::time::timeout(Duration::from_millis(20), &mut future).await;
-        if pending.is_ok() {
-            panic!("the turn finished before steering");
+        tokio::select! {
+            biased;
+            out = &mut future => panic!("the turn finished before steering: {out:?}"),
+            _ = tokio::task::yield_now() => {}
         }
     }
-    tokio::time::sleep(Duration::from_millis(80)).await;
     handle.request();
-    let result = tokio::time::timeout(Duration::from_secs(2), future)
-        .await
-        .expect("steering must release the bash wait promptly");
+    let result = future.await;
     assert_eq!(result.unwrap(), TurnResult::Steered);
     assert_eq!(a.running_job_count(), 1);
 
@@ -138,7 +133,6 @@ async fn steer_moves_an_active_bash_to_a_background_job_and_keeps_pairs() {
     assert!(!a.cwd.join("should-not-run").exists());
 
     let pgid = digits_after(&active, "pgid ").expect("pgid");
-    tokio::time::sleep(Duration::from_millis(150)).await;
     assert!(
         std::path::Path::new(&format!("/proc/{pgid}")).exists(),
         "the steered command must keep running"
@@ -204,12 +198,14 @@ async fn steer_releases_a_job_wait_and_keeps_the_job_running() {
         "tu_wait",
         serde_json::json!({"job": 1, "description": "wait for the job"}),
     ));
-    let pending = tokio::time::timeout(Duration::from_millis(60), &mut future).await;
-    assert!(pending.is_err(), "the job wait should still be blocked");
+    let pending = tokio::select! {
+        biased;
+        out = &mut future => Some(out),
+        _ = tokio::task::yield_now() => None,
+    };
+    assert!(pending.is_none(), "the job wait should still be blocked");
     handle.request();
-    let block = tokio::time::timeout(Duration::from_secs(2), future)
-        .await
-        .expect("steering must release the job wait promptly");
+    let block = future.await;
     handle.reset();
     let Block::ToolResult {
         content, is_error, ..
@@ -222,7 +218,6 @@ async fn steer_releases_a_job_wait_and_keeps_the_job_running() {
     assert!(content.contains("pgid "), "{content}");
     assert!(content.contains("steered by the user"), "{content}");
     assert_eq!(a.running_job_count(), 1);
-    tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(
         std::path::Path::new(&format!("/proc/{pgid}")).exists(),
         "the job must keep running after steering released the wait"

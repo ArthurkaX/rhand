@@ -425,9 +425,14 @@ async fn escaping_compact_on_task_keeps_the_message_and_history() {
         }
     }
     a.provider = Box::new(PendingProvider);
-    let outcome =
-        tokio::time::timeout(Duration::from_millis(50), a.run("ESCAPED_TASK".into())).await;
-    assert!(outcome.is_err(), "the turn was interrupted");
+    let mut running = Box::pin(a.run("ESCAPED_TASK".into()));
+    let outcome = tokio::select! {
+        biased;
+        out = &mut running => Some(out),
+        _ = tokio::task::yield_now() => None,
+    };
+    assert!(outcome.is_none(), "the turn was interrupted");
+    drop(running);
     let len = a.history.len();
     let last = a.history.last().unwrap();
     assert_eq!(last.role, Role::User);

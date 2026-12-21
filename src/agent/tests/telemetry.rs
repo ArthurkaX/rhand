@@ -147,8 +147,14 @@ async fn cancelled_request_is_not_recorded_in_telemetry() {
         }
     }
     a.provider = Box::new(SlowProvider);
-    let outcome = tokio::time::timeout(Duration::from_millis(20), a.run("task".into())).await;
-    assert!(outcome.is_err(), "the future must be cancelled");
+    let mut running = Box::pin(a.run("task".into()));
+    let outcome = tokio::select! {
+        biased;
+        out = &mut running => Some(out),
+        _ = tokio::task::yield_now() => None,
+    };
+    assert!(outcome.is_none(), "the future must be cancelled");
+    drop(running);
     assert!(
         telemetry::load(&a.session.dir).is_empty(),
         "a cancelled step is not written"

@@ -47,7 +47,7 @@ async fn tool_call_discards_truncated_reply_text() {
     let _ = std::fs::remove_dir_all(root);
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn idle_event_starts_a_harness_turn() {
     let (mut a, root) = temp_agent("wake-turn");
     a.cfg.watch = false;
@@ -64,15 +64,13 @@ async fn idle_event_starts_a_harness_turn() {
     )
     .await;
     assert!(!err, "{content}");
-    let deadline = Instant::now() + Duration::from_secs(4);
-    let turn = loop {
-        a.poll_jobs();
-        if let Some(turn) = a.take_harness_turn(None) {
-            break turn;
-        }
-        assert!(Instant::now() < deadline, "no idle harness event");
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    };
+    assert!(
+        a.wait_for_job_event(Duration::from_secs(4)).await,
+        "no idle harness event"
+    );
+    let turn = a
+        .take_harness_turn(None)
+        .expect("the idle job event starts a harness turn");
     assert!(
         turn.notes.starts_with("[harness] job 1 output:\n"),
         "{}",

@@ -749,14 +749,18 @@ impl Agent {
             kept,
         } = prepared;
         let mut tasks = Vec::new();
-        if !history.is_empty() || !previous.is_empty() {
+        let mut parts = Vec::new();
+        if compaction::reuse_previous(&previous, &history, &prefix, next_task) {
+            // A long task is cut inside its own turn again: the earlier summary
+            // is kept as written rather than summarized a second time.
+            parts.push(previous);
+        } else if !history.is_empty() || !previous.is_empty() {
             tasks.push((history, previous, false));
         }
         if !prefix.is_empty() {
             tasks.push((prefix, String::new(), true));
         }
 
-        let mut parts = Vec::new();
         for (messages, previous, split) in tasks {
             let content = compaction::prompt(&messages, &previous, split, next_task);
             let user = Msg::user_text(content);

@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 
-use crate::history::{Block, Msg, Role, est_msg_tokens};
+use crate::history::{Block, Msg, Role, est_msg_tokens, est_tokens};
 
 pub const RESERVE_TOKENS: u64 = 16_384;
 pub const KEEP_RECENT_TOKENS: u64 = 20_000;
@@ -149,6 +149,26 @@ fn user_start(msg: &Msg) -> bool {
 
 fn contains_assistant_or_tool(msg: &Msg) -> bool {
     msg.role == Role::Assistant
+}
+
+/// Largest earlier summary kept verbatim instead of being summarized again.
+pub const REUSE_PREVIOUS_TOKENS: u64 = 8192;
+
+/// Whether the earlier summary goes into the new one as written: nothing lies
+/// between it and the current task, only the task's own early messages are
+/// summarized, the summary is small, and no next task asks for a new focus.
+pub fn reuse_previous(
+    previous: &str,
+    history: &[Msg],
+    prefix: &[Msg],
+    next_task: Option<&str>,
+) -> bool {
+    let size = est_tokens(previous);
+    history.is_empty()
+        && !prefix.is_empty()
+        && next_task.is_none()
+        && size > 0
+        && size < REUSE_PREVIOUS_TOKENS
 }
 
 /// The slice of history that compaction replaces and the part it keeps.
@@ -800,5 +820,18 @@ mod tests {
         assert!(prepared.kept.len() <= 3);
         assert!(prepared.kept.iter().any(|m| text(m) == "new task"));
         assert!(prepared.history.len() >= 2);
+    }
+
+    #[test]
+    fn reuse_previous_only_for_a_small_summary_before_the_same_task() {
+        let prefix = vec![Msg::user_text("early step".to_string())];
+        let history = vec![Msg::user_text("older work".to_string())];
+        assert!(reuse_previous("done so far", &[], &prefix, None));
+        assert!(!reuse_previous("", &[], &prefix, None));
+        assert!(!reuse_previous("done so far", &history, &prefix, None));
+        assert!(!reuse_previous("done so far", &[], &[], None));
+        assert!(!reuse_previous("done so far", &[], &prefix, Some("next")));
+        let big = "word ".repeat(40_000);
+        assert!(!reuse_previous(&big, &[], &prefix, None));
     }
 }

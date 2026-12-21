@@ -808,6 +808,22 @@ async fn handle_conn(mut stream: TcpStream, base: PathBuf) -> Result<()> {
     Ok(())
 }
 
+/// A browser closing the socket while the server is writing (SSE reconnect,
+/// tab reload, cancelled fetch) is a normal disconnect, not a server error.
+fn is_client_disconnect(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+        .any(|e| {
+            matches!(
+                e.kind(),
+                std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+            )
+        })
+}
+
 struct Args {
     port: u16,
 }
@@ -877,7 +893,9 @@ async fn real_main() -> Result<()> {
         let (stream, _) = listener.accept().await?;
         let base = sessions_base();
         tokio::spawn(async move {
-            if let Err(e) = handle_conn(stream, base).await {
+            if let Err(e) = handle_conn(stream, base).await
+                && !is_client_disconnect(&e)
+            {
                 eprintln!("rh-viz: connection: {e:#}");
             }
         });
@@ -1160,6 +1178,25 @@ mod tests {
             "autocompact": autocompact,
         });
         std::fs::write(dir.join("session.json"), serde_json::to_vec(&meta).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn client_disconnects_are_not_reported_as_errors() {
+        use std::io::{Error, ErrorKind};
+        for kind in [
+            ErrorKind::BrokenPipe,
+            ErrorKind::ConnectionReset,
+            ErrorKind::ConnectionAborted,
+        ] {
+            let err = anyhow::Error::new(Error::new(kind, "client went away"));
+            assert!(is_client_disconnect(&err), "{kind:?}");
+            let err = err.context("connection");
+            assert!(is_client_disconnect(&err), "{kind:?} with context");
+        }
+        let err = anyhow::Error::new(Error::new(ErrorKind::PermissionDenied, "denied"));
+        assert!(!is_client_disconnect(&err));
+        let err = anyhow::anyhow!("something else");
+        assert!(!is_client_disconnect(&err));
     }
 
     #[test]

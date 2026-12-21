@@ -147,7 +147,7 @@ async fn steer_moves_an_active_bash_to_a_background_job_and_keeps_pairs() {
     let (provider, calls) = ScriptedProvider::new(vec![text_reply("new direction")]);
     a.provider = Box::new(provider);
     assert_eq!(
-        a.run_user("change course".into()).await.unwrap(),
+        a.run_user_outcome("change course".into()).await.unwrap().into_answer().unwrap(),
         "new direction"
     );
     {

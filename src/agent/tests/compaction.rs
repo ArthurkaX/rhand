@@ -377,7 +377,7 @@ async fn compact_on_task_uses_only_the_users_text() {
             },
         ],
     };
-    assert_eq!(a.run_user(message).await.unwrap(), "done");
+    assert_eq!(a.run_user_outcome(message).await.unwrap().into_answer().unwrap(), "done");
     let calls = calls.lock().unwrap();
     assert_eq!(calls.len(), 2);
     let summary = all_text(&calls[0]);

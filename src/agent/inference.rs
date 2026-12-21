@@ -8,11 +8,6 @@ impl Agent {
             .into_answer()
     }
 
-    /// Runs a user turn whose blocks may include pasted images.
-    pub async fn run_user(&mut self, message: UserMessage) -> Result<String> {
-        self.run_user_outcome(message).await?.into_answer()
-    }
-
     /// Runs a user turn, reporting steering as a typed outcome.
     pub async fn run_user_outcome(&mut self, message: UserMessage) -> Result<TurnResult> {
         let task = user_task_text(&message.blocks);

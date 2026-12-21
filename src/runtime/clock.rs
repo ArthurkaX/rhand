@@ -1,33 +1,20 @@
 //! Monotonic time source: the system clock in production, a manual clock in tests.
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
+#[cfg(test)]
+use std::time::Duration;
 
 pub trait Clock: Send + Sync {
     fn now(&self) -> Instant;
 }
 
 /// The real monotonic clock.
-#[derive(Debug)]
-pub struct SystemClock {
-    origin: Instant,
-}
+#[derive(Debug, Default)]
+pub struct SystemClock;
 
 impl SystemClock {
     pub fn new() -> Self {
-        Self {
-            origin: Instant::now(),
-        }
-    }
-
-    /// The instant this clock was created; a stable anchor for manual clocks.
-    pub fn origin(&self) -> Instant {
-        self.origin
-    }
-}
-
-impl Default for SystemClock {
-    fn default() -> Self {
-        Self::new()
+        Self
     }
 }
 
@@ -50,7 +37,7 @@ impl ManualClock {
     /// Anchored to an arbitrary fixed instant; only offsets between readings matter.
     pub fn new() -> Self {
         Self {
-            base: SystemClock::new().origin(),
+            base: SystemClock.now(),
             elapsed: std::sync::atomic::AtomicU64::new(0),
         }
     }

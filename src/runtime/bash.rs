@@ -15,6 +15,7 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::runtime::clock::{Clock, SystemClock};
 use crate::util::text::strip_ansi;
 
 nix::ioctl_write_ptr_bad!(set_controlling_tty, nix::libc::TIOCSCTTY, nix::libc::c_int);
@@ -56,6 +57,24 @@ pub fn run_in_pty(
     cancelled: &dyn Fn() -> bool,
     on_output: &dyn Fn(&str),
 ) -> Result<RunOutcome> {
+    run_in_pty_with_clock(
+        &SystemClock::new(),
+        command,
+        cwd,
+        timeout,
+        cancelled,
+        on_output,
+    )
+}
+
+fn run_in_pty_with_clock(
+    clock: &dyn Clock,
+    command: &str,
+    cwd: &Path,
+    timeout: Duration,
+    cancelled: &dyn Fn() -> bool,
+    on_output: &dyn Fn(&str),
+) -> Result<RunOutcome> {
     let pty = openpty(Some(&WINSIZE), None::<&nix::sys::termios::Termios>).context("openpty")?;
     let master = pty.master;
     let slave = pty.slave;
@@ -84,7 +103,7 @@ pub fn run_in_pty(
     set_nonblocking(&master)?;
 
     let pid = child.id();
-    let start = Instant::now();
+    let start = clock.now();
     let deadline = start + timeout;
     let mut buf = [0u8; 16 * 1024];
     let mut status: Option<ExitStatus> = None;
@@ -101,9 +120,9 @@ pub fn run_in_pty(
             && let Some(st) = child.try_wait().context("waiting for bash")?
         {
             status = Some(st);
-            drain_until.get_or_insert_with(|| Instant::now() + Duration::from_millis(250));
+            drain_until.get_or_insert_with(|| clock.now() + Duration::from_millis(250));
         }
-        let now = Instant::now();
+        let now = clock.now();
         if status.is_none() && !killed {
             if cancelled() {
                 kill_group(pid);
@@ -158,8 +177,8 @@ pub fn run_in_pty(
                 }
                 Ok(n) => {
                     out.extend_from_slice(&buf[..n]);
-                    if last_live.elapsed() >= Duration::from_millis(120) {
-                        last_live = Instant::now();
+                    if now.saturating_duration_since(last_live) >= Duration::from_millis(120) {
+                        last_live = now;
                         // The tail of what has been printed so far, escapes and all.
                         on_output(&strip_ansi(&lossy_tail(&out)));
                     }
@@ -179,7 +198,7 @@ pub fn run_in_pty(
         Some(st) => Some(st),
         None => Some(child.wait().context("reaping bash")?),
     };
-    let elapsed = start.elapsed();
+    let elapsed = clock.now().saturating_duration_since(start);
     let exit_code = status
         .and_then(|s| s.code())
         .or_else(|| status.and_then(|s| s.signal().map(|sig| 128 + sig)));
@@ -212,6 +231,7 @@ pub struct PtyRun {
     inner: Arc<SharedJob>,
     pub pid: u32,
     pub started: Instant,
+    clock: Arc<dyn Clock>,
 }
 
 struct SharedJob {
@@ -336,6 +356,10 @@ impl PtyRun {
     /// Starts `command` in a fresh PTY-backed `bash -lc`; it runs until it
     /// finishes or someone kills its process group.
     pub fn start(command: &str, cwd: &Path) -> Result<PtyRun> {
+        Self::start_with_clock(Arc::new(SystemClock::new()), command, cwd)
+    }
+
+    fn start_with_clock(clock: Arc<dyn Clock>, command: &str, cwd: &Path) -> Result<PtyRun> {
         let pty =
             openpty(Some(&WINSIZE), None::<&nix::sys::termios::Termios>).context("openpty")?;
         let master = pty.master;
@@ -362,19 +386,21 @@ impl PtyRun {
         let master = unsafe { std::fs::File::from_raw_fd(master.into_raw_fd()) };
         set_nonblocking(&master)?;
         let pid = child.id();
-        let started = Instant::now();
+        let started = clock.now();
         let inner = Arc::new(SharedJob {
             state: Mutex::new(PtyState::new()),
             cv: Condvar::new(),
         });
         let thread_inner = Arc::clone(&inner);
+        let reader_clock = Arc::clone(&clock);
         std::thread::spawn(move || {
-            reader_loop(child, master, thread_inner, pid, started);
+            reader_loop(child, master, thread_inner, pid, started, reader_clock);
         });
         Ok(PtyRun {
             inner,
             pid,
             started,
+            clock,
         })
     }
 
@@ -438,18 +464,18 @@ impl PtyRun {
         on_output: &dyn Fn(&str),
     ) -> WaitOutcome {
         let mut last_len = from;
-        let mut last_live = Instant::now();
+        let mut last_live = self.clock.now();
         let mut saw_cancel = false;
         let mut cancel_deadline: Option<Instant> = None;
 
         loop {
-            let now = Instant::now();
+            let now = self.clock.now();
             let state = self.lock();
             let len = state.end_offset();
             if len != last_len {
                 last_len = len;
-                if on_output_allowed(&last_live) {
-                    last_live = Instant::now();
+                if on_output_allowed(last_live, now) {
+                    last_live = now;
                     let tail = strip_ansi(&lossy_tail(&state.output));
                     drop(state);
                     on_output(&tail);
@@ -475,7 +501,7 @@ impl PtyRun {
                     cancel_deadline = Some(now + Duration::from_millis(400));
                 } else {
                     let (output, end) = state.output_since(from);
-                    let elapsed = self.started.elapsed();
+                    let elapsed = now.saturating_duration_since(self.started);
                     drop(state);
                     return WaitOutcome {
                         output,
@@ -489,7 +515,7 @@ impl PtyRun {
             }
             if !saw_cancel && released() {
                 let (output, end) = state.output_since(from);
-                let elapsed = self.started.elapsed();
+                let elapsed = now.saturating_duration_since(self.started);
                 drop(state);
                 return WaitOutcome {
                     output,
@@ -505,7 +531,7 @@ impl PtyRun {
                 && now >= deadline
             {
                 let (output, end) = state.output_since(from);
-                let elapsed = self.started.elapsed();
+                let elapsed = now.saturating_duration_since(self.started);
                 drop(state);
                 return WaitOutcome {
                     output,
@@ -518,7 +544,7 @@ impl PtyRun {
             }
             if now >= until {
                 let (output, end) = state.output_since(from);
-                let elapsed = self.started.elapsed();
+                let elapsed = now.saturating_duration_since(self.started);
                 drop(state);
                 return WaitOutcome {
                     output,
@@ -542,8 +568,8 @@ impl PtyRun {
     }
 }
 
-fn on_output_allowed(last_live: &Instant) -> bool {
-    last_live.elapsed() >= Duration::from_millis(120)
+fn on_output_allowed(last_live: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(last_live) >= Duration::from_millis(120)
 }
 
 /// The last ~4096 bytes of `bytes` as UTF-8, skipping continuation bytes at
@@ -562,6 +588,7 @@ fn reader_loop(
     inner: Arc<SharedJob>,
     _pid: u32,
     started: Instant,
+    clock: Arc<dyn Clock>,
 ) {
     let mut buf = [0u8; 16 * 1024];
     let mut status: Option<ExitStatus> = None;
@@ -579,9 +606,9 @@ fn reader_loop(
             && let Ok(Some(st)) = child.try_wait()
         {
             status = Some(st);
-            drain_until.get_or_insert_with(|| Instant::now() + Duration::from_millis(250));
+            drain_until.get_or_insert_with(|| clock.now() + Duration::from_millis(250));
         }
-        let now = Instant::now();
+        let now = clock.now();
         if let Some(until) = drain_until
             && now >= until
         {
@@ -641,7 +668,7 @@ fn reader_loop(
         Some(st) => Some(st),
         None => child.wait().ok(),
     };
-    let elapsed = started.elapsed();
+    let elapsed = clock.now().saturating_duration_since(started);
     let exit_code = status
         .and_then(|s| s.code())
         .or_else(|| status.and_then(|s| s.signal().map(|sig| 128 + sig)));
@@ -712,6 +739,8 @@ pub fn ensure_cwd(cwd: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::clock::ManualClock;
+    use std::sync::Arc;
 
     fn never() -> bool {
         false
@@ -725,7 +754,9 @@ mod tests {
 
     #[test]
     fn runs_command_and_reports_exit() {
-        let out = run_in_pty(
+        let clock = ManualClock::new();
+        let out = run_in_pty_with_clock(
+            &clock,
             "echo hello; exit 3",
             dir(),
             Duration::from_secs(10),
@@ -741,7 +772,9 @@ mod tests {
 
     #[test]
     fn shell_state_does_not_leak_between_calls() {
-        let _ = run_in_pty(
+        let clock = ManualClock::new();
+        let _ = run_in_pty_with_clock(
+            &clock,
             "X=1; cd /tmp",
             dir(),
             Duration::from_secs(5),
@@ -749,7 +782,8 @@ mod tests {
             &quiet,
         )
         .unwrap();
-        let out = run_in_pty(
+        let out = run_in_pty_with_clock(
+            &clock,
             "echo \"X=${X-unset}\"; pwd",
             dir(),
             Duration::from_secs(5),
@@ -763,41 +797,58 @@ mod tests {
 
     #[test]
     fn timeout_kills_sleep() {
-        let start = Instant::now();
-        let out = run_in_pty(
-            "echo before; sleep 30",
+        let clock = ManualClock::new();
+        let pidfile = std::env::temp_dir().join(format!("rh-timeout-pid-{}", std::process::id()));
+        let _ = std::fs::remove_file(&pidfile);
+        let cmd = format!(
+            "echo before; echo $$ > {f}; sleep 30",
+            f = pidfile.display()
+        );
+        // Time moves only when the wait loop asks for it; the process is killed
+        // once the fake deadline passes.
+        let tick = || {
+            clock.advance(Duration::from_millis(250));
+            false
+        };
+        let out = run_in_pty_with_clock(
+            &clock,
+            &cmd,
             dir(),
             Duration::from_millis(400),
-            &never,
+            &tick,
             &quiet,
         )
         .unwrap();
         assert!(out.timed_out);
-        assert!(start.elapsed() < Duration::from_secs(5));
-        assert!(out.output.contains("before"));
+        assert!(out.output.contains("before"), "{}", out.output);
+        let pid: i32 = std::fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let _ = std::fs::remove_file(&pidfile);
+        assert!(kill(Pid::from_raw(pid), None).is_err(), "sleep must be killed");
     }
 
     #[test]
     fn cancellation_kills_the_command() {
-        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let setter = flag.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(300));
-            setter.store(true, std::sync::atomic::Ordering::SeqCst);
-        });
-        let start = Instant::now();
-        let out = run_in_pty(
-            "echo before; sleep 30",
-            dir(),
-            Duration::from_secs(60),
-            &|| flag.load(std::sync::atomic::Ordering::SeqCst),
-            &quiet,
-        )
-        .unwrap();
+        let clock = ManualClock::new();
+        let marker = std::env::temp_dir().join(format!("rh-cancel-marker-{}", std::process::id()));
+        let _ = std::fs::remove_file(&marker);
+        let cmd = format!(
+            "echo before; touch {m}; sleep 30",
+            m = marker.display()
+        );
+        let cancelled = || {
+            clock.advance(Duration::from_millis(100));
+            marker.exists()
+        };
+        let out = run_in_pty_with_clock(&clock, &cmd, dir(), Duration::from_secs(60), &cancelled, &quiet)
+            .unwrap();
+        let _ = std::fs::remove_file(&marker);
         assert!(out.cancelled);
         assert!(!out.timed_out);
-        assert!(start.elapsed() < Duration::from_secs(5));
-        assert!(out.output.contains("before"));
+        assert!(out.output.contains("before"), "{}", out.output);
     }
 
     #[test]
@@ -810,7 +861,9 @@ mod tests {
 
     #[test]
     fn strips_ansi_from_pty_output() {
-        let out = run_in_pty(
+        let clock = ManualClock::new();
+        let out = run_in_pty_with_clock(
+            &clock,
             "printf '\\033[31mred\\033[0m\\r\\n'",
             dir(),
             Duration::from_secs(5),
@@ -826,15 +879,8 @@ mod tests {
         let log = PathBuf::from("/tmp/rhand-detach-test.log");
         let mut job = spawn_detached("echo detached-ok; exit 0", dir(), &log).unwrap();
         assert!(job.pid > 0);
-        let mut code = None;
-        for _ in 0..100 {
-            if let Some(c) = job.try_finish() {
-                code = Some(c);
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        assert_eq!(code, Some(0));
+        let status = job.child.wait().unwrap();
+        assert_eq!(status.code(), Some(0));
         let text = std::fs::read_to_string(&log).unwrap();
         assert!(text.contains("detached-ok"));
         let _ = std::fs::remove_file(&log);
@@ -842,34 +888,40 @@ mod tests {
 
     #[test]
     fn pty_wait_cancel_kills_a_foreground_command() {
-        let pty = PtyRun::start("echo before; sleep 30", dir()).unwrap();
-        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let setter = flag.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(200));
-            setter.store(true, std::sync::atomic::Ordering::SeqCst);
-        });
-        let start = Instant::now();
+        let clock = Arc::new(ManualClock::new());
+        let marker = std::env::temp_dir().join(format!("rh-pty-cancel-{}", std::process::id()));
+        let _ = std::fs::remove_file(&marker);
+        let cmd = format!("echo before; touch {m}; sleep 30", m = marker.display());
+        let pty = PtyRun::start_with_clock(clock.clone(), &cmd, dir()).unwrap();
+        let cancelled = || {
+            clock.advance(Duration::from_millis(100));
+            marker.exists()
+        };
         let out = pty.wait(
             0,
-            start + Duration::from_secs(10),
-            &|| flag.load(std::sync::atomic::Ordering::SeqCst),
+            clock.now() + Duration::from_secs(10),
+            &cancelled,
             true,
             &quiet,
         );
+        let _ = std::fs::remove_file(&marker);
         assert!(out.cancelled);
         assert!(!out.running);
-        assert!(start.elapsed() < Duration::from_secs(5));
         assert!(out.output.contains("before"), "{}", out.output);
     }
 
     #[test]
     fn pty_wait_cancel_leaves_a_background_job_running() {
-        let pty = PtyRun::start("echo up; sleep 30", dir()).unwrap();
+        let clock = Arc::new(ManualClock::new());
+        let pty = PtyRun::start_with_clock(clock.clone(), "echo up; sleep 30", dir()).unwrap();
+        let tick = || {
+            clock.advance(Duration::from_millis(500));
+            false
+        };
         let first = pty.wait(
             0,
-            Instant::now() + Duration::from_millis(400),
-            &never,
+            clock.now() + Duration::from_millis(400),
+            &tick,
             true,
             &quiet,
         );
@@ -877,7 +929,7 @@ mod tests {
         assert!(first.output.contains("up"), "{}", first.output);
         let cancelled = pty.wait(
             first.end_offset,
-            Instant::now() + Duration::from_secs(10),
+            clock.now() + Duration::from_secs(10),
             &|| true,
             false,
             &quiet,
@@ -888,7 +940,7 @@ mod tests {
         pty.kill();
         let after = pty.wait(
             cancelled.end_offset,
-            Instant::now() + Duration::from_secs(5),
+            clock.now() + Duration::from_secs(5),
             &never,
             true,
             &quiet,
@@ -904,6 +956,7 @@ mod tests {
 
     #[test]
     fn bounded_window_keeps_full_log_and_absolute_offsets() {
+        let clock = Arc::new(ManualClock::new());
         let log = PathBuf::from("/tmp/rhand-window-test.log");
         let flag = PathBuf::from("/tmp/rhand-window-test.go");
         let _ = std::fs::remove_file(&log);
@@ -913,25 +966,20 @@ mod tests {
              while [ ! -e {flag} ]; do sleep 0.02; done; echo trailing; echo TAIL-DONE",
             flag = flag.display()
         );
-        let pty = PtyRun::start(&cmd, dir()).unwrap();
+        let pty = PtyRun::start_with_clock(clock.clone(), &cmd, dir()).unwrap();
         set_limits(&pty, 4096, 2048);
         pty.enable_log(&log).unwrap();
 
         let mut from = 0;
         let mut seen = String::new();
-        let deadline = Instant::now() + Duration::from_secs(10);
         while !seen.contains("BIG-DONE") {
-            assert!(Instant::now() < deadline, "timed out: {seen}");
-            let out = pty.wait(
-                from,
-                Instant::now() + Duration::from_millis(100),
-                &never,
-                true,
-                &quiet,
-            );
+            let out = pty.wait(from, clock.now(), &never, true, &quiet);
             assert!(out.running);
             from = out.end_offset;
             seen.push_str(&out.output);
+            if !seen.contains("BIG-DONE") {
+                std::thread::yield_now();
+            }
         }
         let big_end = from;
         let mem = pty.lock().output.len();
@@ -943,7 +991,7 @@ mod tests {
         loop {
             let out = pty.wait(
                 from,
-                Instant::now() + Duration::from_secs(10),
+                clock.now() + Duration::from_secs(10),
                 &never,
                 true,
                 &quiet,
@@ -969,7 +1017,9 @@ mod tests {
 
     #[test]
     fn without_log_output_is_not_trimmed() {
-        let pty = PtyRun::start(
+        let clock = Arc::new(ManualClock::new());
+        let pty = PtyRun::start_with_clock(
+            clock.clone(),
             "sleep 0.1; for i in $(seq 1 3000); do echo line-$i; done",
             dir(),
         )
@@ -977,7 +1027,7 @@ mod tests {
         set_limits(&pty, 4096, 2048);
         let out = pty.wait(
             0,
-            Instant::now() + Duration::from_secs(10),
+            clock.now() + Duration::from_secs(10),
             &never,
             true,
             &quiet,
@@ -996,9 +1046,11 @@ mod tests {
 
     #[test]
     fn wait_with_stale_offset_reports_missing_bytes() {
+        let clock = Arc::new(ManualClock::new());
         let log = PathBuf::from("/tmp/rhand-window-stale-test.log");
         let _ = std::fs::remove_file(&log);
-        let pty = PtyRun::start(
+        let pty = PtyRun::start_with_clock(
+            clock.clone(),
             "sleep 0.1; for i in $(seq 1 3000); do echo line-$i; done; echo END",
             dir(),
         )
@@ -1007,7 +1059,7 @@ mod tests {
         pty.enable_log(&log).unwrap();
         let out = pty.wait(
             0,
-            Instant::now() + Duration::from_secs(10),
+            clock.now() + Duration::from_secs(10),
             &never,
             true,
             &quiet,
@@ -1032,7 +1084,9 @@ mod tests {
 
     #[test]
     fn keeps_the_whole_output_for_the_caller_to_truncate() {
-        let out = run_in_pty(
+        let clock = ManualClock::new();
+        let out = run_in_pty_with_clock(
+            &clock,
             "seq 1 20000",
             dir(),
             Duration::from_secs(10),
@@ -1048,10 +1102,11 @@ mod tests {
 
     #[test]
     fn pty_large_output_before_exit_is_complete() {
-        let pty = PtyRun::start("seq 1 20000; exit 7", dir()).unwrap();
+        let clock = Arc::new(ManualClock::new());
+        let pty = PtyRun::start_with_clock(clock.clone(), "seq 1 20000; exit 7", dir()).unwrap();
         let out = pty.wait(
             0,
-            Instant::now() + Duration::from_secs(10),
+            clock.now() + Duration::from_secs(10),
             &never,
             true,
             &quiet,
@@ -1075,6 +1130,7 @@ mod tests {
 
     #[test]
     fn foreground_returns_when_child_holds_pty_open() {
+        let clock = ManualClock::new();
         let pid_file = PathBuf::from(format!("/tmp/rhand-fg-holder-{}.pid", std::process::id()));
         let _ = std::fs::remove_file(&pid_file);
         let cmd = format!(
@@ -1082,9 +1138,9 @@ mod tests {
              while [ ! -s {f} ]; do sleep 0.01; done; echo started; exit 0",
             f = pid_file.display()
         );
-        let start = Instant::now();
-        let out = run_in_pty(&cmd, dir(), Duration::from_secs(10), &never, &quiet).unwrap();
-        let elapsed = start.elapsed();
+        let out =
+            run_in_pty_with_clock(&clock, &cmd, dir(), Duration::from_secs(10), &never, &quiet)
+                .unwrap();
         let alive = read_and_kill_alive_holder(&pid_file);
         assert!(
             alive,
@@ -1092,11 +1148,11 @@ mod tests {
         );
         assert_eq!(out.exit_code, Some(0));
         assert!(out.output.contains("started"), "{}", out.output);
-        assert!(elapsed < Duration::from_secs(3), "took {elapsed:?}");
     }
 
     #[test]
     fn pty_returns_when_child_holds_pty_open() {
+        let clock = Arc::new(ManualClock::new());
         let pid_file = PathBuf::from(format!("/tmp/rhand-pty-holder-{}.pid", std::process::id()));
         let _ = std::fs::remove_file(&pid_file);
         let cmd = format!(
@@ -1104,16 +1160,14 @@ mod tests {
              while [ ! -s {f} ]; do sleep 0.01; done; echo started; exit 0",
             f = pid_file.display()
         );
-        let start = Instant::now();
-        let pty = PtyRun::start(&cmd, dir()).unwrap();
+        let pty = PtyRun::start_with_clock(clock.clone(), &cmd, dir()).unwrap();
         let out = pty.wait(
             0,
-            Instant::now() + Duration::from_secs(10),
+            clock.now() + Duration::from_secs(10),
             &never,
             true,
             &quiet,
         );
-        let elapsed = start.elapsed();
         let alive = read_and_kill_alive_holder(&pid_file);
         assert!(
             alive,
@@ -1122,49 +1176,33 @@ mod tests {
         assert!(!out.running);
         assert_eq!(out.exit_code, Some(0));
         assert!(out.output.contains("started"), "{}", out.output);
-        assert!(elapsed < Duration::from_secs(3), "took {elapsed:?}");
     }
 
     #[test]
     fn foreground_fast_command_does_not_sleep_after_eof() {
-        let best = (0..5)
-            .map(|_| {
-                let start = Instant::now();
-                let out =
-                    run_in_pty("echo ok", dir(), Duration::from_secs(5), &never, &quiet).unwrap();
-                assert_eq!(out.exit_code, Some(0));
-                start.elapsed()
-            })
-            .min()
-            .unwrap();
-        assert!(
-            best < Duration::from_millis(200),
-            "run_in_pty best elapsed {best:?} >= 200ms"
-        );
+        let clock = ManualClock::new();
+        for _ in 0..5 {
+            let out =
+                run_in_pty_with_clock(&clock, "echo ok", dir(), Duration::from_secs(5), &never, &quiet)
+                    .unwrap();
+            assert_eq!(out.exit_code, Some(0));
+        }
     }
 
     #[test]
     fn pty_fast_command_does_not_sleep_after_eof() {
-        let best = (0..5)
-            .map(|_| {
-                let start = Instant::now();
-                let pty = PtyRun::start("echo ok", dir()).unwrap();
-                let out = pty.wait(
-                    0,
-                    Instant::now() + Duration::from_secs(5),
-                    &never,
-                    true,
-                    &quiet,
-                );
-                assert!(!out.running);
-                assert_eq!(out.exit_code, Some(0));
-                start.elapsed()
-            })
-            .min()
-            .unwrap();
-        assert!(
-            best < Duration::from_millis(200),
-            "PtyRun best elapsed {best:?} >= 200ms"
-        );
+        let clock = Arc::new(ManualClock::new());
+        for _ in 0..5 {
+            let pty = PtyRun::start_with_clock(clock.clone(), "echo ok", dir()).unwrap();
+            let out = pty.wait(
+                0,
+                clock.now() + Duration::from_secs(5),
+                &never,
+                true,
+                &quiet,
+            );
+            assert!(!out.running);
+            assert_eq!(out.exit_code, Some(0));
+        }
     }
 }

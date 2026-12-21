@@ -47,7 +47,7 @@ async fn tool_call_discards_truncated_reply_text() {
     let _ = std::fs::remove_dir_all(root);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn idle_event_starts_a_harness_turn() {
     let (mut a, root) = temp_agent("wake-turn");
     a.cfg.watch = false;

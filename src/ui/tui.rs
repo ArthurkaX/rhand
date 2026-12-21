@@ -124,6 +124,7 @@ pub async fn run(
     settings: UiSettings,
     picker: bool,
     restart: Restart,
+    first: Option<String>,
 ) -> Result<()> {
     let UiSettings { host } = settings;
     let mut app = App::new(String::new(), None, 0, host);
@@ -145,6 +146,9 @@ pub async fn run(
     app.replay(&snapshot.history);
     if picker {
         app.open_picker(true);
+    }
+    if let Some(task) = first {
+        app.queue_task(task);
     }
     let mut terminal = enter()?;
     let guard = Guard;
@@ -214,7 +218,7 @@ async fn event_loop(
     tick: &mut tokio::time::Interval,
     restart: &Restart,
 ) -> Result<()> {
-    let mut next: Option<PendingTurn> = None;
+    let mut next: Option<PendingTurn> = pending_turn(agent, app.next_queued());
     let mut steered: VecDeque<UserMessage> = VecDeque::new();
     let mut dirty = true;
     loop {

@@ -345,6 +345,11 @@ impl App {
         self.restart = true;
     }
 
+    /// Queues a task given on the command line as the first message.
+    pub(super) fn queue_task(&mut self, text: String) {
+        self.queue.push_back(text);
+    }
+
     pub(super) fn next_queued(&mut self) -> Option<UserMessage> {
         let text = self.queue.pop_front()?;
         Some(self.user_message(&text))

@@ -30,6 +30,8 @@ struct Args {
     resume: Option<Option<String>>,
     /// `--stats`: print telemetry for the given session ids (or recent ones).
     stats: bool,
+    /// `--print`: run the task without the TUI even in a terminal.
+    print: bool,
     task: Vec<String>,
 }
 
@@ -48,6 +50,7 @@ fn usage() -> &'static str {
      \x20 -c, --continue         continue the latest session in this directory\n\
      \x20 -r, --resume [id]      resume a session; no id opens the picker\n\
      \x20 --stats [id ...]       print per-step telemetry for sessions\n\
+     \x20 --print                run the task without the TUI and print the answer\n\
      \x20 -h, --help             show this help\n\
      \x20 -V, --version          show version"
 }
@@ -79,6 +82,7 @@ impl Args {
             continue_last: false,
             resume: None,
             stats: false,
+            print: false,
             task: Vec::new(),
         };
         // lexopt only takes a value joined to the flag; `-r <id>` is the
@@ -89,6 +93,7 @@ impl Args {
             match arg {
                 Short('h') | Long("help") => return Ok(Parsed::Help),
                 Short('V') | Long("version") => return Ok(Parsed::Version),
+                Long("print") => args.print = true,
                 Long("config") => args.config = Some(parser.value()?.into()),
                 Short('c') | Long("continue") => args.continue_last = true,
                 Short('r') | Long("resume") => {
@@ -191,8 +196,11 @@ async fn real_main() -> Result<()> {
         .context("building HTTP client")?;
 
     let task = args.task.join(" ");
-    let interactive =
-        task.is_empty() && std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    // In a terminal the TUI opens even with a task, which becomes its first
+    // message; headless runs need a pipe or `--print`.
+    let interactive = !(args.print && !task.is_empty())
+        && std::io::stdin().is_terminal()
+        && std::io::stdout().is_terminal();
     let picker = matches!(args.resume, Some(None));
     if picker && !interactive {
         bail!("-r without an id opens the picker, which needs a terminal");
@@ -245,6 +253,7 @@ async fn real_main() -> Result<()> {
             ui::tui::UiSettings { host },
             picker,
             restart,
+            (!task.is_empty()).then_some(task),
         )
         .await;
     }

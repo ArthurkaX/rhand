@@ -215,6 +215,25 @@ fn run_in_pty_with_clock(
     })
 }
 
+/// Blocks until `pid` has exited, using a pidfd when the kernel offers one.
+/// Returns true when the process is gone (including already absent).
+#[cfg(test)]
+pub fn wait_pid_gone(pid: u32) -> bool {
+    let raw = unsafe { nix::libc::syscall(nix::libc::SYS_pidfd_open, pid as i32, 0) } as i32;
+    if raw < 0 {
+        return std::io::Error::last_os_error().raw_os_error() == Some(nix::libc::ESRCH);
+    }
+    let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(raw) };
+    let mut fds = [PollFd::new(fd.as_fd(), PollFlags::POLLIN)];
+    loop {
+        match poll(&mut fds, PollTimeout::NONE) {
+            Ok(_) => return true,
+            Err(Errno::EINTR) => continue,
+            Err(_) => return false,
+        }
+    }
+}
+
 /// Kills the child's process group (and the child itself as a fallback).
 pub fn kill_group(pid: u32) {
     let pid = Pid::from_raw(pid as i32);

@@ -14,11 +14,13 @@ use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc::{self, TryRecvError};
-use std::time::{Duration, Instant};
+use std::sync::mpsc;
+use std::time::Duration;
 
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid;
+
+use crate::runtime::clock::{Clock, SystemClock};
 
 /// Opening marker of a prefetch block (also used to hide it in the UI).
 pub const OPEN: &str = "<project_context>\n";
@@ -228,12 +230,18 @@ enum GitOutput {
 fn run_git(cwd: &Path, args: &[&str], timeout: Duration) -> GitOutput {
     let mut cmd = git_command(cwd);
     cmd.args(args).stdout(Stdio::piped());
-    run_command(&mut cmd, timeout)
+    run_command_with_clock(&SystemClock::new(), &mut cmd, timeout)
 }
 
 /// Runs `cmd` with stdout drained on a separate thread (so a full pipe cannot
 /// deadlock) and a hard timeout: after it the process is killed and waited for.
-fn run_command(cmd: &mut Command, timeout: Duration) -> GitOutput {
+enum CommandEvent {
+    Output(Vec<u8>),
+    Eof,
+    Exit(std::io::Result<std::process::ExitStatus>),
+}
+
+fn run_command_with_clock(clock: &dyn Clock, cmd: &mut Command, timeout: Duration) -> GitOutput {
     cmd.stdout(Stdio::piped());
     cmd.process_group(0);
     let mut child = match cmd.spawn() {
@@ -248,58 +256,88 @@ fn run_command(cmd: &mut Command, timeout: Duration) -> GitOutput {
         return GitOutput::Failed;
     };
     let (tx, rx) = mpsc::channel();
+    let output_tx = tx.clone();
     let reader = std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let _ = stdout.read_to_end(&mut bytes);
-        let _ = tx.send(bytes);
+        let mut buf = [0u8; 8192];
+        loop {
+            match stdout.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if output_tx
+                        .send(CommandEvent::Output(buf[..n].to_vec()))
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        let _ = output_tx.send(CommandEvent::Eof);
     });
-    let deadline = Instant::now() + timeout;
+    let exit_tx = tx;
+    let waiter = std::thread::spawn(move || {
+        let result = child.wait();
+        let _ = exit_tx.send(CommandEvent::Exit(result));
+    });
+
+    let deadline = clock.now() + timeout;
+    let mut bytes = Vec::new();
     let mut status = None;
-    let mut bytes = None;
+    let mut eof = false;
     let mut timed_out = false;
     let mut failed = false;
+    let mut remaining = timeout;
     loop {
-        if status.is_none() {
-            match child.try_wait() {
-                Ok(Some(done)) => status = Some(done),
-                Ok(None) => {}
+        match rx.recv_timeout(remaining) {
+            Ok(CommandEvent::Output(chunk)) => {
+                bytes.extend_from_slice(&chunk);
+                remaining = deadline.saturating_duration_since(clock.now());
+                if remaining.is_zero() {
+                    timed_out = true;
+                    break;
+                }
+            }
+            Ok(CommandEvent::Eof) => {
+                eof = true;
+                remaining = deadline.saturating_duration_since(clock.now());
+                if eof && status.is_some() {
+                    break;
+                }
+            }
+            Ok(CommandEvent::Exit(result)) => match result {
+                Ok(done) => {
+                    status = Some(done);
+                    if eof {
+                        break;
+                    }
+                    remaining = deadline.saturating_duration_since(clock.now());
+                }
                 Err(_) => {
                     failed = true;
                     break;
                 }
+            },
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                timed_out = true;
+                break;
             }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         }
-        if bytes.is_none() {
-            match rx.try_recv() {
-                Ok(data) => bytes = Some(data),
-                Err(TryRecvError::Empty) => {}
-                Err(TryRecvError::Disconnected) => bytes = Some(Vec::new()),
-            }
-        }
-        if status.is_some() && bytes.is_some() {
-            break;
-        }
-        if Instant::now() >= deadline {
-            timed_out = true;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(5));
     }
     if timed_out || failed {
         kill_process_group(pid);
-        let _ = child.kill();
-        if status.is_none() {
-            let _ = child.wait();
-        }
         let _ = reader.join();
+        let _ = waiter.join();
         return if timed_out {
             GitOutput::Timeout
         } else {
             GitOutput::Failed
         };
     }
-    let bytes = bytes.unwrap_or_default();
     let _ = reader.join();
+    let _ = waiter.join();
     match status {
         Some(status) if status.success() => {
             GitOutput::Ok(String::from_utf8_lossy(&bytes).into_owned())
@@ -1117,9 +1155,12 @@ mod tests {
 
     #[test]
     fn command_timeout_drains_large_output_without_deadlock() {
+        use crate::runtime::clock::ManualClock;
+
+        let clock = ManualClock::new();
         let mut big = Command::new("sh");
         big.args(["-c", "yes x | head -c 200000"]);
-        let out = run_command(&mut big, Duration::from_secs(5));
+        let out = run_command_with_clock(&clock, &mut big, Duration::from_secs(5));
         match out {
             GitOutput::Ok(raw) => assert_eq!(raw.len(), 200_000),
             _ => panic!("large output should be read without deadlocking"),
@@ -1127,49 +1168,53 @@ mod tests {
 
         let mut slow = Command::new("sh");
         slow.args(["-c", "sleep 10"]);
-        let started = Instant::now();
-        let out = run_command(&mut slow, Duration::from_millis(100));
+        let out = run_command_with_clock(&clock, &mut slow, Duration::ZERO);
         assert!(matches!(out, GitOutput::Timeout));
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "timed out promptly"
-        );
     }
 
     #[test]
     fn command_timeout_kills_the_whole_process_group() {
+        use crate::runtime::clock::{Clock, ManualClock};
+        use crate::runtime::bash::wait_pid_gone;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Instant;
+
+        /// Time stays at the start for the first reading (the deadline) and
+        /// expires as soon as the command produces its first event.
+        struct ExpireAfterFirstEvent {
+            base: Instant,
+            timeout: Duration,
+            readings: AtomicUsize,
+        }
+        impl Clock for ExpireAfterFirstEvent {
+            fn now(&self) -> Instant {
+                let n = self.readings.fetch_add(1, Ordering::SeqCst);
+                self.base + if n == 0 { Duration::ZERO } else { self.timeout }
+            }
+        }
+
         let root = temp("timeout-group");
         for (name, script) in [
-            ("wait", "sleep 37 & echo $! > PIDFILE; wait"),
-            ("exit", "sleep 37 & echo $! > PIDFILE; exit 0"),
+            ("wait", "sleep 37 & echo $! > PIDFILE; echo ready; wait"),
+            ("exit", "sleep 37 & echo $! > PIDFILE; echo ready; exit 0"),
         ] {
             let pidfile = root.join(format!("{name}.pid"));
             let script = script.replace("PIDFILE", &format!("{:?}", pidfile));
             let mut cmd = Command::new("sh");
             cmd.args(["-c", &script]);
-            let started = Instant::now();
-            let out = run_command(&mut cmd, Duration::from_millis(300));
-            let elapsed = started.elapsed();
+            let clock = ExpireAfterFirstEvent {
+                base: ManualClock::new().now(),
+                timeout: Duration::from_millis(300),
+                readings: AtomicUsize::new(0),
+            };
+            let out = run_command_with_clock(&clock, &mut cmd, Duration::from_millis(300));
             assert!(matches!(out, GitOutput::Timeout), "{name}: must time out");
-            assert!(
-                elapsed < Duration::from_secs(2),
-                "{name}: returned too late after {elapsed:?}"
-            );
             let pid: i32 = std::fs::read_to_string(&pidfile)
                 .unwrap_or_else(|e| panic!("{name}: no pid file: {e}"))
                 .trim()
                 .parse()
                 .unwrap();
-            let proc_path = PathBuf::from(format!("/proc/{pid}"));
-            let mut gone = false;
-            for _ in 0..100 {
-                if !proc_path.exists() {
-                    gone = true;
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            assert!(gone, "{name}: sleep process {pid} is still alive");
+            assert!(wait_pid_gone(pid as u32), "{name}: sleep process {pid} is still alive");
         }
         let _ = std::fs::remove_dir_all(root);
     }

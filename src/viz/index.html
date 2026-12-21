@@ -70,7 +70,8 @@
   .session-top { display: flex; align-items: center; gap: 7px; min-width: 0; }
   .dot { width: 8px; height: 8px; border-radius: 50%; background: #484f58; flex: 0 0 auto; }
   .dot.active { background: var(--ok); box-shadow: 0 0 0 3px rgba(63,185,80,.18); }
-  .session-title { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 600; }
+  .session-project { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 650; }
+  .session-title { font-size: 12px; margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .session-id { color: var(--muted); font-size: 11px; margin-top: 2px; }
   .session-meta { color: var(--muted); font-size: 11px; margin-top: 1px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .empty-small { color: var(--muted); padding: 12px 8px; font-size: 12px; }
@@ -284,8 +285,13 @@ function renderSessions() {
     item.type = 'button';
     const top = el('div', 'session-top');
     top.append(el('span', 'dot' + (s.active ? ' active' : '')));
-    top.append(el('span', 'session-title', s.title || '(untitled)'));
+    // The project folder names the agent; the title says what it works on.
+    const project = (s.cwd || '').replace(/\/+$/, '').split('/').pop() || '?';
+    const name = el('span', 'session-project', project);
+    if (s.cwd) name.title = s.cwd;
+    top.append(name);
     item.append(top);
+    item.append(el('div', 'session-title', s.title || '(untitled)'));
     item.append(el('div', 'session-id', s.id));
     item.append(el('div', 'session-meta',
       (s.model || '?') + ' · ' + fmt(s.context) + ' tok · ' + fmt(s.turns) + ' turns'));

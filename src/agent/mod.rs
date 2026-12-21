@@ -772,7 +772,7 @@ impl Agent {
             };
             let sink = Arc::clone(&self.sink);
             let started = Instant::now();
-            let mut recorder = telemetry::Recorder::new(started);
+            let mut recorder = telemetry::Recorder::new();
             let options =
                 RequestOptions::summary(cap).with_effort(self.cfg.compact_effort.as_deref());
             let prefix = self.provider.request_prefix(
@@ -796,15 +796,15 @@ impl Agent {
                         // The summary itself is not streamed into the feed.
                         match event {
                             Progress::Text(_) => {
-                                recorder.observe(DeltaKind::Output, Instant::now());
+                                recorder.observe(DeltaKind::Output, started.elapsed());
                             }
                             Progress::Reasoning(piece) => {
                                 if !piece.is_empty() {
-                                    recorder.observe(DeltaKind::Reasoning, Instant::now());
+                                    recorder.observe(DeltaKind::Reasoning, started.elapsed());
                                 }
                             }
                             Progress::ToolCall => {
-                                recorder.observe(DeltaKind::Output, Instant::now());
+                                recorder.observe(DeltaKind::Output, started.elapsed());
                             }
                             Progress::Notice(notice) => {
                                 sink.emit(Event::Notice(notice.to_string()))
@@ -817,7 +817,7 @@ impl Agent {
                     },
                 )
                 .await;
-            let metrics = recorder.finish(Instant::now());
+            let metrics = recorder.finish(started.elapsed());
             match &reply {
                 Ok(reply) => self.record_telemetry(
                     "compaction",

@@ -43,13 +43,11 @@ use serde::{Deserialize, Serialize};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::Duration;
 
 use crate::llm::provider::Usage;
 
-pub use crate::llm::prefix::{
-    Prefix, PrefixChange, PrefixDigest, compare_prefix, prefix_from_body,
-};
+pub use crate::llm::prefix::{Prefix, PrefixChange, PrefixDigest, compare_prefix};
 
 pub const FILE: &str = "telemetry.jsonl";
 
@@ -108,59 +106,50 @@ pub struct StreamMetrics {
 }
 
 /// Records substantive stream events and derives the per-step timings.
-#[derive(Debug)]
+/// Every time is an offset from the start of the request.
+#[derive(Debug, Default)]
 pub struct Recorder {
-    started: Instant,
-    first_delta: Option<Instant>,
-    first_reasoning: Option<Instant>,
-    last_reasoning: Option<Instant>,
-    first_output: Option<Instant>,
-    last_output: Option<Instant>,
+    first_delta: Option<Duration>,
+    first_reasoning: Option<Duration>,
+    last_reasoning: Option<Duration>,
+    first_output: Option<Duration>,
+    last_output: Option<Duration>,
 }
 
 impl Recorder {
-    pub fn new(started: Instant) -> Self {
-        Self {
-            started,
-            first_delta: None,
-            first_reasoning: None,
-            last_reasoning: None,
-            first_output: None,
-            last_output: None,
-        }
+    pub fn new() -> Self {
+        Self::default()
     }
 
-    pub fn observe(&mut self, kind: DeltaKind, now: Instant) {
+    pub fn observe(&mut self, kind: DeltaKind, at: Duration) {
         if self.first_delta.is_none() {
-            self.first_delta = Some(now);
+            self.first_delta = Some(at);
         }
         match kind {
             DeltaKind::Reasoning => {
-                self.first_reasoning.get_or_insert(now);
-                self.last_reasoning = Some(now);
+                self.first_reasoning.get_or_insert(at);
+                self.last_reasoning = Some(at);
             }
             DeltaKind::Output => {
-                self.first_output.get_or_insert(now);
-                self.last_output = Some(now);
+                self.first_output.get_or_insert(at);
+                self.last_output = Some(at);
             }
         }
     }
 
-    pub fn finish(&self, ended: Instant) -> StreamMetrics {
-        let ms = |from: Instant, to: Instant| -> u64 {
-            to.saturating_duration_since(from).as_millis() as u64
-        };
+    pub fn finish(&self, ended: Duration) -> StreamMetrics {
+        let ms = |span: Duration| -> u64 { span.as_millis() as u64 };
         StreamMetrics {
-            request_ms: ms(self.started, ended),
-            first_delta_ms: self.first_delta.map(|at| ms(self.started, at)),
+            request_ms: ms(ended),
+            first_delta_ms: self.first_delta.map(ms),
             reasoning_ms: self
                 .first_reasoning
                 .zip(self.last_reasoning)
-                .map(|(first, last)| ms(first, last)),
+                .map(|(first, last)| ms(last.saturating_sub(first))),
             generation_ms: self
                 .first_output
                 .zip(self.last_output)
-                .map(|(first, last)| ms(first, last)),
+                .map(|(first, last)| ms(last.saturating_sub(first))),
         }
     }
 }
@@ -376,24 +365,24 @@ pub fn summary_text(id: &str, meta_title: &str, model: &str, records: &[Step]) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::llm::prefix::prefix_from_body;
     use std::time::Duration;
 
     #[test]
     fn recorder_distinguishes_zero_from_unavailable() {
-        let start = Instant::now();
-        let mut r = Recorder::new(start);
+        let mut r = Recorder::new();
         // Only one output delta: both first-delta and generation are present,
         // generation is a genuine zero, reasoning is unavailable.
-        r.observe(DeltaKind::Output, start + Duration::from_millis(120));
-        let m = r.finish(start + Duration::from_millis(500));
+        r.observe(DeltaKind::Output, Duration::from_millis(120));
+        let m = r.finish(Duration::from_millis(500));
         assert_eq!(m.request_ms, 500);
         assert_eq!(m.first_delta_ms, Some(120));
         assert_eq!(m.generation_ms, Some(0));
         assert_eq!(m.reasoning_ms, None);
 
         // No substantive delta at all.
-        let r = Recorder::new(start);
-        let m = r.finish(start + Duration::from_millis(300));
+        let r = Recorder::new();
+        let m = r.finish(Duration::from_millis(300));
         assert_eq!(m.request_ms, 300);
         assert_eq!(m.first_delta_ms, None);
         assert_eq!(m.reasoning_ms, None);
@@ -402,13 +391,12 @@ mod tests {
 
     #[test]
     fn recorder_measures_stream_spans() {
-        let start = Instant::now();
-        let mut r = Recorder::new(start);
-        r.observe(DeltaKind::Reasoning, start + Duration::from_millis(100));
-        r.observe(DeltaKind::Reasoning, start + Duration::from_millis(400));
-        r.observe(DeltaKind::Output, start + Duration::from_millis(500));
-        r.observe(DeltaKind::Output, start + Duration::from_millis(900));
-        let m = r.finish(start + Duration::from_millis(1000));
+        let mut r = Recorder::new();
+        r.observe(DeltaKind::Reasoning, Duration::from_millis(100));
+        r.observe(DeltaKind::Reasoning, Duration::from_millis(400));
+        r.observe(DeltaKind::Output, Duration::from_millis(500));
+        r.observe(DeltaKind::Output, Duration::from_millis(900));
+        let m = r.finish(Duration::from_millis(1000));
         assert_eq!(m.first_delta_ms, Some(100));
         assert_eq!(m.reasoning_ms, Some(300));
         assert_eq!(m.generation_ms, Some(400));

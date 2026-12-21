@@ -418,7 +418,7 @@ impl Agent {
         let prefix =
             provider.request_prefix(&self.system, &tool_description, &self.history, &options);
         let started = Instant::now();
-        let mut recorder = telemetry::Recorder::new(started);
+        let mut recorder = telemetry::Recorder::new();
         let result = provider
             .complete(
                 &self.system,
@@ -433,18 +433,18 @@ impl Agent {
                     match event {
                         Progress::Text(text) => {
                             if !text.is_empty() {
-                                recorder.observe(DeltaKind::Output, Instant::now());
+                                recorder.observe(DeltaKind::Output, started.elapsed());
                             }
                             printed = true;
                             sink.emit(Event::Text(text.to_string()));
                         }
                         Progress::Reasoning(piece) => {
                             if !piece.is_empty() {
-                                recorder.observe(DeltaKind::Reasoning, Instant::now());
+                                recorder.observe(DeltaKind::Reasoning, started.elapsed());
                             }
                         }
                         Progress::ToolCall => {
-                            recorder.observe(DeltaKind::Output, Instant::now());
+                            recorder.observe(DeltaKind::Output, started.elapsed());
                         }
                         Progress::Notice(notice) => sink.emit(Event::Notice(notice.to_string())),
                         Progress::Retry { seconds, text } => sink.emit(Event::Retry {
@@ -458,7 +458,7 @@ impl Agent {
         if printed {
             self.emit(Event::TextEnd);
         }
-        let metrics = recorder.finish(Instant::now());
+        let metrics = recorder.finish(started.elapsed());
         (result, metrics, prefix)
     }
 

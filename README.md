@@ -2,7 +2,7 @@
 
 An observable, steerable coding subagent for the terminal, written in Rust. You give it a task in a project folder; the model reads, edits and runs things through a single `bash` tool until the task is done.
 
-rhand is designed to run in a live, persistent terminal — for example inside herdr with its `hc` CLI — where a parent agent delegates tasks to it and tracks its status, while a human can inspect or attach to the same session at any time to watch, interrupt, or steer. It also works as a standalone full-screen TUI or as a headless command.
+rhand is designed to run in a live, persistent terminal — for example a Zed terminal driven with the `zc` CLI — where a parent agent delegates tasks to it and tracks its status, while a human can inspect or attach to the same session at any time to watch, interrupt, or steer. It also works as a standalone full-screen TUI or as a headless command.
 
 ## Why
 
@@ -23,11 +23,12 @@ export ANTHROPIC_API_KEY=...                 # or see Connecting providers
 
 ## Using it as a subagent
 
-Start rhand interactively in a pane managed by herdr (or any terminal host that runs `hc`):
+Start rhand interactively in a terminal, without a task argument. From another agent in Zed, open one and send the task with `zc`:
 
 ```
-cd your-project
-rh
+zc term --project ~/code/app --name "Fix tests" rh   # prints the address, e.g. z3
+zc send z3 "fix the failing tests"
+zc read z3
 ```
 
 rhand stays alive in that terminal, keeps its own session and context, and reports its state on stdout using OSC 7501:
@@ -36,7 +37,9 @@ rhand stays alive in that terminal, keeps its own session and context, and repor
 ESC ] 7501;state=<idle|working|done|error>:app=rhand BEL
 ```
 
-`idle` is reported at start and while waiting for input, `working` during a turn, `done` after a successful turn, and `error` after a failed one. A parent agent can delegate work with `hc send` and watch the state sequence rather than parsing the transcript. If a task needs clarification or correction, the human can attach to the live terminal at any time, type a message into the running session, or interrupt the turn with Esc.
+The full-screen TUI also sets the window title to the session's name with a leading symbol: a turning `◐` during a turn, `⌁` otherwise. Zed shows that symbol as the terminal's icon in the sidebar.
+
+`idle` is reported at start and while waiting for input, `working` during a turn, `done` after a successful turn, and `error` after a failed one. A terminal host that understands the sequence can show the state without parsing the transcript. With `zc`, read the screen with `zc read`, or ask rhand in the task to report back with `zc send`. If a task needs clarification or correction, the human can attach to the live terminal at any time, type a message into the running session, or interrupt the turn with Esc.
 
 Headless `rh "task"` runs do not send OSC reports; use an interactive rhand session when a parent needs to observe status.
 

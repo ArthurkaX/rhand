@@ -17,6 +17,7 @@ use crossterm::event::{
     Event as TermEvent, EventStream, KeyCode, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags,
     PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
+use crossterm::style::Print;
 use crossterm::{cursor, execute, terminal};
 use futures_util::StreamExt;
 use ratatui::Terminal;
@@ -469,6 +470,7 @@ fn edit_context(
     let edited = run_editor(&path);
     *terminal = enter()?;
     terminal.clear()?;
+    app.forget_window_title();
     app.reset_terminal_images();
     if let Err(e) = edited {
         app.show_error(format!("The editor could not be started: {e:#}"));
@@ -517,6 +519,7 @@ fn edit_input(
     let edited = run_editor(&path);
     *terminal = enter()?;
     terminal.clear()?;
+    app.forget_window_title();
     app.reset_terminal_images();
     let text = std::fs::read_to_string(&path).unwrap_or_default();
     let _ = std::fs::remove_file(&path);
@@ -537,6 +540,7 @@ fn suspend(
     let _ = nix::sys::signal::raise(nix::sys::signal::Signal::SIGTSTP);
     *terminal = enter()?;
     terminal.clear()?;
+    app.forget_window_title();
     app.reset_terminal_images();
     Ok(())
 }
@@ -697,8 +701,15 @@ fn drain(rx: &mut UnboundedReceiver<Event>, app: &mut App) -> bool {
 fn draw(terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>, app: &mut App) -> Result<()> {
     terminal.draw(|frame| app.render(frame))?;
     app.present_images().context("drawing terminal images")?;
+    if let Some(title) = app.window_title_change() {
+        execute!(std::io::stdout(), terminal::SetTitle(title)).context("setting the title")?;
+    }
     Ok(())
 }
+
+/// XTWINOPS: save the window title and bring it back.
+const PUSH_TITLE: &str = "\x1b[22;0t";
+const POP_TITLE: &str = "\x1b[23;0t";
 
 /// 0 = not probed, 1 = unsupported, 2 = supported.
 static KEYBOARD_ENHANCED: AtomicU8 = AtomicU8::new(0);
@@ -726,6 +737,7 @@ fn enter() -> Result<Terminal<CrosstermBackend<std::io::Stdout>>> {
     KEYBOARD_PUSHED.store(false, Ordering::Relaxed);
     let entered = execute!(
         out,
+        Print(PUSH_TITLE),
         terminal::EnterAlternateScreen,
         crossterm::event::EnableMouseCapture,
         crossterm::event::EnableBracketedPaste,
@@ -786,6 +798,7 @@ fn restore() {
         crossterm::event::DisableBracketedPaste,
         crossterm::event::DisableMouseCapture,
         terminal::LeaveAlternateScreen,
+        Print(POP_TITLE),
         cursor::Show
     );
     let _ = terminal::disable_raw_mode();

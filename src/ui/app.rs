@@ -174,6 +174,8 @@ pub struct App {
     reuse: Option<f64>,
     turn: u32,
     title: String,
+    /// The window title the terminal has now; None after it was given back.
+    window_title: Option<String>,
     feed: Feed,
     /// A command whose modal can still be cancelled: its echo then goes too.
     pending_echo: Option<String>,
@@ -266,6 +268,7 @@ impl App {
             reuse: None,
             turn: 0,
             title: String::new(),
+            window_title: None,
             feed: Feed::default(),
             pending_echo: None,
             focused_message: None,
@@ -322,6 +325,36 @@ impl App {
 
     fn busy(&self) -> bool {
         self.turn_start.is_some()
+    }
+
+    /// The window title when it differs from the one on screen. Hosts such as
+    /// Zed show the leading symbol as the agent's icon, so it turns while busy.
+    pub(super) fn window_title_change(&mut self) -> Option<String> {
+        let icon = match self.turn_start {
+            Some(start) => ["◐", "◓", "◑", "◒"][(start.elapsed().as_secs() % 4) as usize],
+            None => "⌁",
+        };
+        let name = if self.title.trim().is_empty() {
+            self.cwd
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "rh".to_string())
+        } else {
+            self.title.clone()
+        };
+        // A control character would end the escape sequence early.
+        let name: String = name.chars().filter(|c| !c.is_control()).collect();
+        let title = format!("{icon} {name}");
+        if self.window_title.as_ref() == Some(&title) {
+            return None;
+        }
+        self.window_title = Some(title.clone());
+        Some(title)
+    }
+
+    /// The shell or an editor had the terminal: the title must be sent again.
+    pub(super) fn forget_window_title(&mut self) {
+        self.window_title = None;
     }
 
     pub(super) fn announce_idle(&mut self) {
@@ -814,6 +847,9 @@ impl App {
     }
 
     fn begin_turn_with(&mut self, task: &str, blocks: &[MsgBlock]) {
+        if self.title.is_empty() {
+            self.title = crate::session::title_from(task);
+        }
         self.turn_start = Some(Instant::now());
         self.last_event = Instant::now();
         self.streamed = 0;

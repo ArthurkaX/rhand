@@ -1970,3 +1970,21 @@ fn tool_images_ignore_symlinks_failures_and_paths_only_mentioned_in_output() {
     }
     assert!(app.feed.images().is_empty());
 }
+
+#[test]
+fn the_window_title_shows_whether_the_agent_works() {
+    let mut app = App::new("m".into(), None, 1000, String::new());
+    app.set_cwd(Path::new("/work/demo"));
+    assert_eq!(app.window_title_change().as_deref(), Some("⌁ demo"));
+    assert_eq!(app.window_title_change(), None);
+
+    app.begin_turn("fix the\u{7} test\nmore");
+    assert_eq!(app.window_title_change().as_deref(), Some("◐ fix the test"));
+    app.turn_start = Some(Instant::now() - Duration::from_secs(1));
+    assert_eq!(app.window_title_change().as_deref(), Some("◓ fix the test"));
+
+    app.end_turn(&TurnOutcome::Interrupted);
+    assert_eq!(app.window_title_change().as_deref(), Some("⌁ fix the test"));
+    app.forget_window_title();
+    assert!(app.window_title_change().is_some());
+}

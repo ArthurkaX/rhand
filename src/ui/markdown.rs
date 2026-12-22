@@ -788,7 +788,7 @@ pub fn thinking_parts(text: &str) -> (Option<String>, String) {
     if let Some(rest) = trimmed.strip_prefix("**")
         && let Some(end) = rest.find("**")
     {
-        let title = clean_title(&rest[..end], 100);
+        let title = clean_title(&rest[..end]);
         if !title.is_empty() {
             return (Some(past_tense(&title)), rest[end + 2..].trim().to_string());
         }
@@ -797,7 +797,7 @@ pub fn thinking_parts(text: &str) -> (Option<String>, String) {
     let Some(first) = lines.next() else {
         return (None, String::new());
     };
-    let title = clean_title(first, 100);
+    let title = clean_title(first);
     let body = lines.collect::<Vec<_>>().join("\n");
     (
         if title.is_empty() {
@@ -809,19 +809,14 @@ pub fn thinking_parts(text: &str) -> (Option<String>, String) {
     )
 }
 
-fn clean_title(text: &str, limit: usize) -> String {
+/// The title without Markdown marks, at full length: the feed fits it to the
+/// screen, so a resize brings back what a narrow one hid.
+fn clean_title(text: &str) -> String {
     let plain: String = text
         .chars()
         .filter(|c| !matches!(c, '*' | '#' | '`' | '_'))
         .collect();
-    let words = plain.split_whitespace().collect::<Vec<_>>().join(" ");
-    if words.chars().count() > limit {
-        let mut cut: String = words.chars().take(limit).collect();
-        cut.push('…');
-        cut
-    } else {
-        words
-    }
+    plain.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 const NOT_VERBS: [&str; 12] = [

@@ -602,7 +602,7 @@ impl App {
         let Some(title) = title else {
             return;
         };
-        let body = (self.thinking == ThinkingMode::Full && !body.is_empty()).then_some(body);
+        let body = (self.thinking == ThinkingMode::Full).then_some(body);
         self.feed.thinking(title, body);
     }
 

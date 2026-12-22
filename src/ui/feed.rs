@@ -534,23 +534,31 @@ fn branch_lines(
             markdown::render_streaming(text, width.saturating_sub(4), *done)
         }
         Item::Thinking { title, body } => {
-            let mut line = LogLine::new(" ◇ ", line::text());
-            line.push(line::cut(title, width.saturating_sub(4)), line::text());
-            lines.push(line);
-            if let Some(body) = body {
-                for text in body.lines().filter(|line| !line.trim().is_empty()).take(40) {
-                    for line in line::wrap(
-                        &[Span::new(text.to_string(), line::italic_dim())],
-                        width.saturating_sub(4),
-                        &[],
-                        &[],
-                    ) {
-                        let mut out = LogLine::new(" │   ", line::rule());
-                        for span in line.spans {
-                            out.push(span.text, span.style);
-                        }
-                        lines.push(out);
+            let Some(body) = body else {
+                let mut line = LogLine::new(" ◇ ", line::text());
+                line.push(line::cut(title, width.saturating_sub(4)), line::text());
+                lines.push(line);
+                return;
+            };
+            // Full mode hides nothing, so a long title wraps.
+            lines.extend(line::wrap(
+                &[Span::new(title.clone(), line::text())],
+                width.saturating_sub(1),
+                &[Span::new(" ◇ ", line::text())],
+                &[Span::new(" │ ", line::rule())],
+            ));
+            for text in body.lines().filter(|line| !line.trim().is_empty()).take(40) {
+                for line in line::wrap(
+                    &[Span::new(text.to_string(), line::italic_dim())],
+                    width.saturating_sub(4),
+                    &[],
+                    &[],
+                ) {
+                    let mut out = LogLine::new(" │   ", line::rule());
+                    for span in line.spans {
+                        out.push(span.text, span.style);
                     }
+                    lines.push(out);
                 }
             }
             return;
@@ -1371,6 +1379,25 @@ mod tests {
 
     fn plain(feed: &mut Feed, width: usize) -> Vec<String> {
         feed.lines(width).iter().map(LogLine::plain).collect()
+    }
+
+    #[test]
+    fn a_long_thinking_title_follows_the_width() {
+        let text = format!("{}end", "word ".repeat(40));
+        let (title, _) = markdown::thinking_parts(&text);
+        let title = title.unwrap();
+        let mut feed = Feed::default();
+        feed.thinking(title.clone(), None);
+        let narrow = plain(&mut feed, 40);
+        assert!(narrow.iter().any(|l| l.ends_with('…')), "{narrow:?}");
+        let wide = plain(&mut feed, 240);
+        assert!(wide.iter().any(|l| l.ends_with("end")), "{wide:?}");
+
+        let mut feed = Feed::default();
+        feed.thinking(title, Some(String::new()));
+        let full = plain(&mut feed, 40);
+        assert!(full.iter().all(|l| !l.contains('…')), "{full:?}");
+        assert!(full.iter().any(|l| l.ends_with("end")), "{full:?}");
     }
 
     #[test]

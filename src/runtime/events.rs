@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
+use crate::agent::UserMessage;
 use crate::llm::provider::Usage;
 use crate::meter;
 use crate::runtime::watch::WatchKind;
@@ -132,6 +133,8 @@ pub enum Event {
         after: u64,
     },
     Meter(Meter),
+    /// Messages typed during the turn were handed to the model.
+    Delivered(Vec<UserMessage>),
     /// Anything worth a line of its own: retries, compaction, job exits.
     Notice(String),
 }
@@ -228,6 +231,11 @@ impl Sink for Headless {
             ),
             Event::Compacted { before, after, .. } => {
                 eprintln!("[rh] context compacted: {before} → {after} tokens")
+            }
+            Event::Delivered(messages) => {
+                for message in messages {
+                    eprintln!("[rh] message delivered: {}", message.label);
+                }
             }
             Event::Meter(m) => eprintln!("{}", m.line()),
             Event::Notice(text) => {

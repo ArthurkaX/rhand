@@ -493,14 +493,14 @@ impl App {
                 lines.push(line);
             }
         }
-        for (i, queued) in self.queue.iter().take(3).enumerate() {
+        for (i, queued) in self.queue.labels(3).iter().enumerate() {
             let first = queued.lines().next().unwrap_or("");
             let last = i + 1 == self.queue.len().min(3);
             let mut line = TextLine::from(vec![
                 TextSpan::styled(" │  ", line::rule()),
                 TextSpan::styled("↳ ", line::accent_plain()),
-                TextSpan::styled(line::cut(first, width.saturating_sub(30)), line::dim()),
-                TextSpan::styled(" · waits · ctrl+enter steers", line::dim()),
+                TextSpan::styled(line::cut(first, width.saturating_sub(50)), line::dim()),
+                TextSpan::styled(" · goes in after this step · ctrl+enter now", line::dim()),
             ]);
             if last && width > 40 {
                 line.push_span(TextSpan::styled(" · ↑ takes it back", line::dim()));
@@ -536,7 +536,7 @@ impl App {
         });
         let hint = search_hint.clone().unwrap_or_else(|| {
             if self.busy() {
-                "enter queues · ctrl+enter steers now".to_string()
+                "enter: after this step · ctrl+enter: now".to_string()
             } else if self.shell_mode() {
                 "! shell · runs here, the model does not see it".to_string()
             } else {

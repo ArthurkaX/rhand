@@ -13,7 +13,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line as TextLine, Span as TextSpan};
 use ratatui::widgets::Paragraph;
 
-use crate::agent::{HarnessTurn, RuntimeSettings, UserMessage};
+use crate::agent::{HarnessTurn, Inbox, RuntimeSettings, UserMessage};
 use crate::compaction;
 use crate::config::EFFORTS;
 use crate::history::{Block as MsgBlock, Msg, Role};
@@ -186,7 +186,7 @@ pub struct App {
     history_path: PathBuf,
     files: Option<Vec<String>>,
     menu: Option<Menu>,
-    queue: VecDeque<String>,
+    queue: Inbox,
     phase: Phase,
     turn_start: Option<Instant>,
     streamed: usize,
@@ -277,7 +277,7 @@ impl App {
             history_path,
             files: None,
             menu: None,
-            queue: VecDeque::new(),
+            queue: Inbox::default(),
             phase: Phase::Idle,
             turn_start: None,
             streamed: 0,
@@ -380,12 +380,16 @@ impl App {
 
     /// Queues a task given on the command line as the first message.
     pub(super) fn queue_task(&mut self, text: String) {
-        self.queue.push_back(text);
+        self.queue.push_back(UserMessage::text(text));
     }
 
     pub(super) fn next_queued(&mut self) -> Option<UserMessage> {
-        let text = self.queue.pop_front()?;
-        Some(self.user_message(&text))
+        self.queue.pop_front()
+    }
+
+    /// Queues into the agent's inbox, so a running turn can pick messages up.
+    pub(super) fn use_inbox(&mut self, inbox: Inbox) {
+        self.queue = inbox;
     }
 
     pub(super) fn animating(&self) -> bool {
@@ -1013,6 +1017,16 @@ impl App {
                 text: format!("context compacted: {before} → {after} tokens"),
                 kind: NoticeKind::Note,
             }),
+            Event::Delivered(messages) => {
+                self.feed.end_text();
+                for message in messages {
+                    self.feed.push(Item::User(message.label));
+                    let images = images_from_blocks(&message.blocks);
+                    if !images.is_empty() {
+                        self.feed.push(Item::Images(images));
+                    }
+                }
+            }
             Event::Meter(meter) => {
                 self.context = meter.context;
                 self.cache = meter.cache;
@@ -1301,9 +1315,9 @@ impl App {
                     self.input.up();
                 } else if self.input.is_blank()
                     && self.busy()
-                    && let Some(text) = self.queue.pop_back()
+                    && let Some(message) = self.queue.pop_back()
                 {
-                    self.input.set_text(&text);
+                    self.input.set_text(&message.label);
                 } else if let Some(text) = self.history.prev(&self.input.text()) {
                     self.input.set_text(&text);
                 }
@@ -1432,12 +1446,12 @@ impl App {
             if let Err(e) = self.history.save(&self.history_path) {
                 self.flash(format!("input history: {e}"));
             }
-            self.queue.push_back(text);
+            self.queue.push_back(self.user_message(&text));
         }
-        let Some(text) = self.queue.pop_front() else {
-            return Action::None;
-        };
-        Action::Steer(self.user_message(&text))
+        match self.queue.pop_front() {
+            Some(message) => Action::Steer(message),
+            None => Action::None,
+        }
     }
 
     fn submit(&mut self) -> Action {
@@ -1561,8 +1575,8 @@ impl App {
             return Action::None;
         }
         if self.busy() {
-            self.queue.push_back(text);
-            self.flash("queued · enter sends later, ctrl+enter steers now");
+            self.queue.push_back(self.user_message(&text));
+            self.flash("queued · goes in after this step, ctrl+enter interrupts now");
             return Action::None;
         }
         let message = self.user_message(&text);

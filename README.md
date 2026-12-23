@@ -84,7 +84,7 @@ Options: `--config <path>`, `-p, --provider anthropic|openai`, `-m, --model <id>
  ● Running…  8s · ↓ 120 tokens · esc to interrupt
  │  $ cargo test · 8s
  │    error[E0308]: mismatched types
- ↳ a message typed during the turn · waits · ctrl+enter steers · ↑ takes it back
+ ↳ a message typed during the turn · goes in after this step · ctrl+enter now · ↑ takes it back
 ──────────────────────────────────────────────────────────────────────────────
  › fix the failing test
 ──────────────────────────────────────────────────────────────────────────────
@@ -113,12 +113,15 @@ the input history (kept in `${XDG_STATE_HOME:-~/.local/state}/rhand/input_histor
 this folder's messages first) and, on an empty input during a turn, takes back the
 last queued message. Tab or Enter completes `/commands` and `@files` (prefixes
 first, then names containing what was typed; folders stay open); a message typed
-while the model works is queued and waits for the turn to finish or for the next
-Ctrl-Enter. During a turn Ctrl-Enter appends a non-empty draft to the tail of
+while the model works is queued and handed over between steps: after the current
+reply's commands, before the next request, without ending the turn. A command or
+job wait that still runs 5 seconds after the message arrived moves to the
+background and keeps running. If the model is already writing its final answer,
+the message starts the next turn. During a turn Ctrl-Enter appends a non-empty draft to the tail of
 that queue and immediately interrupts the current generation and sends the model
 exactly one oldest queued message (FIFO); it also sends the oldest queued message
 with an empty input, while an empty input and empty queue do nothing. The rest
-of the queue waits for normal turn completion or another Ctrl-Enter. History and
+of the queue goes in at the next step or with another Ctrl-Enter. History and
 finished work stay; a running bash command is moved to a background job without
 killing it, with its job id and output reported to the model and matching tool
 call/result pairs kept. Ctrl-Enter needs a terminal that reports it distinctly

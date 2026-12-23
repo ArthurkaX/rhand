@@ -3,6 +3,7 @@
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use serde_json::Value;
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -160,6 +161,64 @@ impl SteerHandle {
     }
 }
 
+/// How long a running command may still hold back a message that is waiting.
+const DELIVERY_GRACE: Duration = Duration::from_secs(5);
+
+/// Messages typed while the model works, shared by the interface and the agent.
+/// The agent takes them before its next request; what is left when the turn ends
+/// starts the next one.
+#[derive(Clone, Default)]
+pub struct Inbox(Arc<Mutex<VecDeque<(UserMessage, Instant)>>>);
+
+impl Inbox {
+    fn lock(&self) -> std::sync::MutexGuard<'_, VecDeque<(UserMessage, Instant)>> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn push_back(&self, message: UserMessage) {
+        self.lock().push_back((message, Instant::now()));
+    }
+
+    pub fn pop_front(&self) -> Option<UserMessage> {
+        self.lock().pop_front().map(|(message, _)| message)
+    }
+
+    pub fn pop_back(&self) -> Option<UserMessage> {
+        self.lock().pop_back().map(|(message, _)| message)
+    }
+
+    pub fn clear(&self) {
+        self.lock().clear();
+    }
+
+    pub fn len(&self) -> usize {
+        self.lock().len()
+    }
+
+    /// The first `count` messages as the interface shows them.
+    pub fn labels(&self, count: usize) -> Vec<String> {
+        let queue = self.lock();
+        queue
+            .iter()
+            .take(count)
+            .map(|(message, _)| message.label.clone())
+            .collect()
+    }
+
+    fn take_all(&self) -> Vec<UserMessage> {
+        self.lock().drain(..).map(|(message, _)| message).collect()
+    }
+
+    /// A message is waiting and the wait that began at `since` had its grace.
+    fn overdue(&self, since: Instant) -> bool {
+        self.lock()
+            .front()
+            .is_some_and(|(_, at)| since.max(*at).elapsed() >= DELIVERY_GRACE)
+    }
+}
+
 /// A turn started by harness events, optionally together with a user message.
 #[derive(Clone, Debug)]
 pub struct HarnessTurn {
@@ -307,6 +366,8 @@ pub struct Agent {
     cancel: Arc<AtomicBool>,
     /// Set by Ctrl+Enter to interrupt the turn and hand over one queued message.
     steer: Arc<SteerSignal>,
+    /// Messages waiting for the next request of the running turn.
+    inbox: Inbox,
     /// Where turn events go: stderr when headless, the feed in the TUI.
     sink: Arc<Mutex<Box<dyn Sink>>>,
     /// Harness notes delivered to the model before the next user message (/undo, /context).
@@ -450,6 +511,7 @@ impl Agent {
             started: Instant::now(),
             cancel: Arc::new(AtomicBool::new(false)),
             steer: Arc::new(SteerSignal::default()),
+            inbox: Inbox::default(),
             sink: Arc::new(Mutex::new(sink)),
             notes: Vec::new(),
             snap_warned: false,

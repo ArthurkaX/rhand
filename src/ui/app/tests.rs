@@ -981,7 +981,7 @@ fn a_submit_during_a_turn_is_queued() {
     app.begin_turn("first");
     app.input.set_text("second");
     assert_eq!(app.submit(), Action::None);
-    assert_eq!(app.queue.pop_front().as_deref(), Some("second"));
+    assert_eq!(app.queue.labels(1), ["second"]);
     assert!(app.input.is_blank());
 }
 
@@ -997,15 +997,15 @@ fn ctrl_enter_during_a_turn_steers_one_oldest_message_fifo() {
         other => panic!("expected steering the older message, got {other:?}"),
     }
     assert!(app.input.is_blank());
-    assert_eq!(app.queue.front().map(String::as_str), Some("newer"));
+    assert_eq!(app.queue.labels(1), ["newer"]);
 
     match app.on_key(steer) {
         Action::Steer(message) => assert_eq!(message.label, "newer"),
         other => panic!("expected steering the queued message, got {other:?}"),
     }
-    assert!(app.queue.is_empty());
+    assert!(app.queue.len() == 0);
     assert_eq!(app.on_key(steer), Action::None);
-    assert!(app.queue.is_empty());
+    assert!(app.queue.len() == 0);
 }
 
 #[test]
@@ -1019,7 +1019,7 @@ fn ctrl_enter_with_only_a_draft_sends_it_immediately() {
         other => panic!("expected steering the draft, got {other:?}"),
     }
     assert!(app.input.is_blank());
-    assert!(app.queue.is_empty());
+    assert!(app.queue.len() == 0);
 }
 
 #[test]
@@ -1987,4 +1987,16 @@ fn the_window_title_shows_whether_the_agent_works() {
     assert_eq!(app.window_title_change().as_deref(), Some("⌁ fix the test"));
     app.forget_window_title();
     assert!(app.window_title_change().is_some());
+}
+
+#[test]
+fn delivered_messages_leave_the_queue_and_show_in_the_feed() {
+    let mut app = App::new("m".into(), None, 1000, String::new());
+    app.begin_turn("first");
+    app.input.set_text("second");
+    app.submit();
+    let message = app.queue.pop_front().unwrap();
+    app.on_event(Event::Delivered(vec![message]));
+    assert!(flat(&mut app).contains("second"));
+    assert!(app.busy(), "the turn goes on");
 }

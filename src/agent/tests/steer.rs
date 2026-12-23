@@ -16,7 +16,10 @@ async fn steer_interrupts_a_pending_provider_call_and_keeps_history() {
         out = &mut future => Some(out),
         _ = tokio::task::yield_now() => None,
     };
-    assert!(waiting.is_none(), "the provider call should still be pending");
+    assert!(
+        waiting.is_none(),
+        "the provider call should still be pending"
+    );
     handle.request();
     let result = future.await;
     assert_eq!(result.unwrap(), TurnResult::Steered);
@@ -141,7 +144,11 @@ async fn steer_moves_an_active_bash_to_a_background_job_and_keeps_pairs() {
     let (provider, calls) = ScriptedProvider::new(vec![text_reply("new direction")]);
     a.provider = Box::new(provider);
     assert_eq!(
-        a.run_user_outcome("change course".into()).await.unwrap().into_answer().unwrap(),
+        a.run_user_outcome("change course".into())
+            .await
+            .unwrap()
+            .into_answer()
+            .unwrap(),
         "new direction"
     );
     {
@@ -226,4 +233,97 @@ async fn steer_releases_a_job_wait_and_keeps_the_job_running() {
     assert!(gone(pgid).await);
     drop(a);
     let _ = std::fs::remove_dir_all(root);
+}
+
+fn bash_reply(command: &str) -> ReplyStep {
+    reply(
+        vec![Block::ToolUse {
+            id: "tu_1".into(),
+            name: "bash".into(),
+            input: serde_json::json!({"command": command, "description": "step"}),
+        }],
+        "tool_use",
+    )
+}
+
+#[tokio::test]
+async fn queued_messages_reach_the_next_request_of_the_same_turn() {
+    let (mut a, root) = temp_agent("inbox-step");
+    let inbox = a.inbox();
+    let hook_inbox = inbox.clone();
+    let (provider, calls) = ScriptedProvider::with_hook(
+        vec![bash_reply("echo step"), text_reply("both done")],
+        Some(Box::new(move |index| {
+            if index == 0 {
+                hook_inbox.push_back("also check B".into());
+                hook_inbox.push_back("and C".into());
+            }
+        })),
+    );
+    a.provider = Box::new(provider);
+    let result = a.run_user_outcome("do A".into()).await.unwrap();
+    assert_eq!(result, TurnResult::Answer("both done".into()));
+    assert_eq!(inbox.len(), 0);
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert!(!all_text(&calls[0]).contains("also check B"));
+    let tail = &calls[1][calls[1].len() - 3..];
+    assert!(
+        tail[0]
+            .blocks
+            .iter()
+            .any(|b| matches!(b, Block::ToolResult { .. })),
+        "the messages follow the finished tool results"
+    );
+    assert!(matches!(&tail[1].blocks[..], [Block::Text(t)] if t == "also check B"));
+    assert!(
+        matches!(&tail[2].blocks[..], [Block::Text(t), Block::Text(note)]
+        if t == "and C" && note.starts_with("[harness] "))
+    );
+    let sent: Vec<String> = a.checkpoints().into_iter().map(|(_, text)| text).collect();
+    assert_eq!(sent, ["do A", "also check B", "and C"]);
+    drop(calls);
+    drop(a);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn a_message_during_the_final_answer_stays_queued() {
+    let (mut a, root) = temp_agent("inbox-final");
+    let inbox = a.inbox();
+    let hook_inbox = inbox.clone();
+    let (provider, _) = ScriptedProvider::with_hook(
+        vec![text_reply("done")],
+        Some(Box::new(move |_| hook_inbox.push_back("next task".into()))),
+    );
+    a.provider = Box::new(provider);
+    a.run_user_outcome("do A".into()).await.unwrap();
+    assert_eq!(inbox.labels(3), ["next task"]);
+    drop(a);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn a_waiting_message_moves_a_long_command_to_the_background() {
+    for watch in [true, false] {
+        let (mut a, root) = temp_agent(&format!("inbox-long-{watch}"));
+        a.cfg.watch = watch;
+        a.cfg.check_interval = 60;
+        let inbox = a.inbox();
+        let (provider, calls) =
+            ScriptedProvider::new(vec![bash_reply("echo up; sleep 40"), text_reply("ok")]);
+        a.provider = Box::new(provider);
+        inbox.push_back("look here".into());
+        let started = Instant::now();
+        a.run_user_outcome("start".into()).await.unwrap();
+        assert!(started.elapsed() < Duration::from_secs(20));
+        assert!(started.elapsed() >= DELIVERY_GRACE);
+        assert_eq!(a.running_job_count(), 1);
+        let text = format!("{:?}", calls.lock().unwrap()[1]);
+        assert!(text.contains("the user sent a message"), "{text}");
+        assert!(text.contains("look here"), "{text}");
+        assert_eq!(a.shutdown_jobs(), 1);
+        drop(a);
+        let _ = std::fs::remove_dir_all(root);
+    }
 }

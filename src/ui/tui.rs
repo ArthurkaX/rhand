@@ -129,6 +129,7 @@ pub async fn run(
 ) -> Result<()> {
     let UiSettings { host } = settings;
     let mut app = App::new(String::new(), None, 0, host);
+    app.use_inbox(agent.inbox());
     apply_agent_settings(&mut app, &agent);
     app.set_provider(agent.provider_name());
     app.announce_idle();

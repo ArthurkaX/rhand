@@ -55,6 +55,17 @@ pub(super) fn delayed_poll(command: &str) -> bool {
 }
 
 impl Agent {
+    /// Why a wait that began at `since` must return control now, if it must.
+    fn release_reason(&self, since: Instant) -> Option<&'static str> {
+        if self.steer.requested() {
+            Some("steered by the user (Ctrl+Enter)")
+        } else if self.inbox.overdue(since) {
+            Some("returned early: the user sent a message")
+        } else {
+            None
+        }
+    }
+
     pub(super) async fn run_tool(&mut self, id: &str, input: Value) -> Block {
         let parsed: BashInput = match serde_json::from_value(input) {
             Ok(p) => p,
@@ -324,6 +335,7 @@ impl Agent {
                 Instant::now(),
             )
         });
+        let wait_started = Instant::now();
         let mut from = 0usize;
         let mut job: Option<u32> = None;
         let mut first = true;
@@ -347,9 +359,10 @@ impl Agent {
             let wait_pty = pty.clone();
             let wait_cancel = Arc::clone(&cancel);
             let wait_steer = Arc::clone(&self.steer);
+            let wait_inbox = self.inbox.clone();
             let outcome = match tokio::task::spawn_blocking(move || {
                 let cancelled = || wait_cancel.load(Ordering::SeqCst);
-                let released = || wait_steer.requested();
+                let released = || wait_steer.requested() || wait_inbox.overdue(wait_started);
                 let on_output = |text: &str| {
                     if let Ok(mut sink) = live.lock() {
                         sink.emit(Event::ToolOutput {
@@ -453,7 +466,7 @@ impl Agent {
                 );
             }
 
-            if self.steer.requested() {
+            if let Some(reason) = self.release_reason(wait_started) {
                 let job_id = match self.ensure_job(&pty, &mut job) {
                     Ok(job_id) => job_id,
                     Err(e) => {
@@ -469,7 +482,7 @@ impl Agent {
                 }
                 let full_path = self.job_log_path(job, buffer.lost());
                 let tail = format!(
-                    "{}\n[steered by the user (Ctrl+Enter); the command keeps running]",
+                    "{}\n[{reason}; the command keeps running]",
                     running_line(job_id, pty.pid, outcome.elapsed)
                 );
                 return self.tool_result_from_output(
@@ -734,6 +747,7 @@ impl Agent {
                 Instant::now(),
             )
         });
+        let wait_started = Instant::now();
         let mut from = original_from;
         loop {
             let now = Instant::now();
@@ -750,9 +764,10 @@ impl Agent {
             let wait_pty = pty.clone();
             let wait_cancel = Arc::clone(&cancel);
             let wait_steer = Arc::clone(&self.steer);
+            let wait_inbox = self.inbox.clone();
             let outcome = match tokio::task::spawn_blocking(move || {
                 let cancelled = || wait_cancel.load(Ordering::SeqCst);
-                let released = || wait_steer.requested();
+                let released = || wait_steer.requested() || wait_inbox.overdue(wait_started);
                 let on_output = |text: &str| {
                     if let Ok(mut sink) = live.lock() {
                         sink.emit(Event::ToolOutput {
@@ -857,11 +872,11 @@ impl Agent {
                 );
             }
 
-            if self.steer.requested() {
+            if let Some(reason) = self.release_reason(wait_started) {
                 self.reset_job_monitor(job_id, end, Instant::now());
                 let full_path = buffer.lost().then_some(log);
                 let tail = format!(
-                    "{}\n[steered by the user (Ctrl+Enter); the job keeps running]",
+                    "{}\n[{reason}; the job keeps running]",
                     running_line(job_id, pty.pid, outcome.elapsed)
                 );
                 return self.tool_result_from_output(

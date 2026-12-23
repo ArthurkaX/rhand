@@ -1,5 +1,7 @@
 use super::*;
 
+const DELIVERED_NOTE: &str = "[harness] The user sent this while you were working. Take it into account now; then finish the earlier work too, unless the message changes or cancels it.";
+
 impl Agent {
     pub async fn run(&mut self, task: String) -> Result<String> {
         let blocks = vec![Block::Text(task.clone())];
@@ -92,7 +94,7 @@ impl Agent {
         let mut on_task_compact = on_task_compact;
         let mut overflow_compacted = false;
         let mut accumulated = String::new();
-        for _ in 1..=self.cfg.max_turns {
+        for step in 1..=self.cfg.max_turns {
             if self.steer_requested() {
                 return Ok(self.abort_for_steer());
             }
@@ -132,6 +134,10 @@ impl Agent {
                     }
                     None => return Ok(self.abort_for_steer()),
                 }
+            }
+
+            if step > 1 {
+                self.deliver_messages();
             }
 
             let mut retried_thinking = false;
@@ -574,6 +580,33 @@ impl Agent {
     /// A handle the terminal loop uses to raise Ctrl+Enter steering.
     pub fn steer_handle(&self) -> SteerHandle {
         SteerHandle(Arc::clone(&self.steer))
+    }
+
+    /// The queue the interface fills while a turn is running.
+    pub fn inbox(&self) -> Inbox {
+        self.inbox.clone()
+    }
+
+    /// Puts the messages typed during the turn into the history, each as its own
+    /// user message, so the next request already carries them.
+    fn deliver_messages(&mut self) {
+        let messages = self.inbox.take_all();
+        let Some(first) = messages.first() else {
+            return;
+        };
+        self.checkpoint_turn(&first.label);
+        for message in &messages {
+            self.history.push(Msg {
+                role: Role::User,
+                blocks: message.blocks.clone(),
+            });
+        }
+        // After the user's text: a message starting with [harness] is not the user's.
+        if let Some(last) = self.history.last_mut() {
+            last.blocks.push(Block::Text(DELIVERED_NOTE.into()));
+        }
+        self.persist();
+        self.emit(Event::Delivered(messages));
     }
 
     fn steer_requested(&self) -> bool {

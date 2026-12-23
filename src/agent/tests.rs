@@ -30,6 +30,7 @@ fn agent() -> Agent {
         started: ManualClock::new().now(),
         cancel: Arc::new(AtomicBool::new(false)),
         steer: Arc::new(SteerSignal::default()),
+        inbox: Inbox::default(),
         sink: Arc::new(Mutex::new(Box::new(crate::runtime::events::Null))),
         notes: Vec::new(),
         snap_warned: false,

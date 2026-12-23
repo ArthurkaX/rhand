@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::compaction::{self, Prepared, Settings};
+use crate::compaction::{self, Pinned, Prepared, Settings};
 use crate::config::{self, Autocompact, Config, EFFORTS, ProviderKind};
 use crate::history::{Block, Msg, Role, est_msg_tokens, est_tokens};
 use crate::llm::provider::{self, Progress, Provider, Reply, RequestOptions, ToolChoice, Usage};
@@ -319,6 +319,8 @@ pub struct Agent {
     saved_len: usize,
     /// Whether an edited transcript has not yet been accepted by the API.
     edited_pending: bool,
+    /// After a failed compaction, the context size at which to try again.
+    compact_retry_at: Option<u64>,
     /// Last sequence number written to `telemetry.jsonl`.
     telemetry_seq: u32,
     /// Prefix hashes and seq of the last recorded request, for local comparison.
@@ -454,6 +456,7 @@ impl Agent {
             transcript_sha,
             saved_len,
             edited_pending,
+            compact_retry_at: None,
             telemetry_seq,
             last_prefix: None,
             last_request_prompt,
@@ -524,17 +527,6 @@ impl Agent {
         let window = (self.cfg.context_window > 0).then_some(self.cfg.context_window);
         let limit = compaction::threshold(window, &settings)?;
         Some(limit as f64 * compaction::PRUNE_TRIGGER_RATIO)
-    }
-
-    /// Lower on-task compaction threshold used after batch archival ran in the previous task.
-    fn pruned_on_task_limit(&self) -> Option<f64> {
-        let settings = self.compaction_settings();
-        if !settings.enabled {
-            return None;
-        }
-        let window = (self.cfg.context_window > 0).then_some(self.cfg.context_window);
-        let limit = compaction::threshold(window, &settings)?;
-        Some(limit as f64 * compaction::PRUNED_ON_TASK_RATIO)
     }
 
     /// Durably writes a tool result's original content to `<session>/output/`
@@ -638,22 +630,11 @@ impl Agent {
                 *content = stub;
             }
         }
-        self.meta.pruned_since_task = true;
         self.last_context = 0;
         self.measured_at = 0;
         let after = self.context_tokens();
         self.persist();
-        self.record_telemetry(
-            "prune",
-            self.turns_done,
-            &StreamMetrics::default(),
-            Usage::default(),
-            true,
-            None,
-            count,
-            None,
-            None,
-        );
+        self.record_rewrite("prune", before, after, count);
         self.emit(Event::Notice(format!(
             "archived {count} old tool outputs: {before} → {after} tokens ({saved} saved)"
         )));
@@ -692,18 +673,21 @@ impl Agent {
         )));
     }
 
-    fn archive_history(&self) -> Result<PathBuf> {
+    /// The first unused `compaction-NNNN.json` of the session.
+    fn next_archive_path(&self) -> PathBuf {
         let mut n = 1u32;
-        let path = loop {
+        loop {
             let candidate = self.session.dir.join(format!("compaction-{n:04}.json"));
             if !candidate.exists() {
-                break candidate;
+                return candidate;
             }
             n += 1;
-        };
+        }
+    }
+
+    fn archive_history(&self, path: &std::path::Path) -> Result<()> {
         let bytes = session::serialize_transcript(&self.session.dir, &self.history)?;
-        std::fs::write(&path, bytes).with_context(|| format!("writing {}", path.display()))?;
-        Ok(path)
+        std::fs::write(path, bytes).with_context(|| format!("writing {}", path.display()))
     }
 
     async fn compact_context(&mut self, force: bool) -> Result<bool> {
@@ -719,8 +703,16 @@ impl Agent {
         let settings = self.compaction_settings();
         let before = self.context_tokens();
         let limit = compaction::threshold(window, &settings);
-        if !force && limit.is_none_or(|limit| before <= limit) {
-            return Ok(false);
+        if !force {
+            let Some(limit) = limit.filter(|limit| before > *limit) else {
+                self.compact_retry_at = None;
+                return Ok(false);
+            };
+            if self.compact_retry_at.is_some_and(|at| before < at) {
+                return Ok(false);
+            }
+            // Until this attempt succeeds, wait for the context to grow before another.
+            self.compact_retry_at = Some(before + limit / compaction::RETRY_GROWTH_DIVISOR);
         }
         let prepared = if next_task.is_some() {
             compaction::prepare_on_task(&self.history, compaction::ON_TASK_KEEP_TOKENS)
@@ -748,21 +740,15 @@ impl Agent {
             prefix,
             kept,
         } = prepared;
-        let mut tasks = Vec::new();
-        let mut parts = Vec::new();
-        if compaction::reuse_previous(&previous, &history, &prefix, next_task) {
-            // A long task is cut inside its own turn again: the earlier summary
-            // is kept as written rather than summarized a second time.
-            parts.push(previous);
-        } else if !history.is_empty() || !previous.is_empty() {
-            tasks.push((history, previous, false));
-        }
-        if !prefix.is_empty() {
-            tasks.push((prefix, String::new(), true));
-        }
+        let docs = compaction::task_docs(&self.history);
+        let (mut pinned, previous) = Pinned::split(&previous);
+        pinned.collect(&history);
+        pinned.collect(&prefix);
+        let (kept_summary, requests) = compaction::plan(previous, history, prefix);
+        let mut parts: Vec<String> = kept_summary.into_iter().collect();
 
-        for (messages, previous, split) in tasks {
-            let content = compaction::prompt(&messages, &previous, split, next_task);
+        for (messages, previous, part) in requests {
+            let content = compaction::prompt(&messages, &previous, part, next_task, &docs);
             let user = Msg::user_text(content);
             let request_tokens = est_tokens(compaction::SYSTEM) + est_msg_tokens(&user);
             let Some(cap) = compaction::summary_cap(self.cfg.max_tokens, window, request_tokens)
@@ -870,12 +856,7 @@ impl Agent {
                         );
                         return Ok(false);
                     }
-                    let mut part = String::new();
-                    if split {
-                        part.push_str("## Current Task (Early Messages)\n");
-                    }
-                    part.push_str(&summary);
-                    parts.push(part);
+                    parts.push(format!("{}{summary}", part.heading()));
                 }
                 Err(e) => {
                     self.save_meta_only();
@@ -889,12 +870,15 @@ impl Agent {
         // A transcript edit made while the summary was being generated wins over it.
         self.load_transcript_if_edited("while compacting");
         if self.transcript_sha != original_sha {
+            self.compact_retry_at = None;
             self.compaction_failed("the transcript changed while summarizing; kept the edit");
             return Ok(false);
         }
+        let archive = self.next_archive_path();
         let replacement: Vec<Msg> = std::iter::once(Msg::user_text(format!(
-            "{}{}{}",
+            "{}{}{}{}",
             compaction::PREFIX,
+            pinned.render(&archive),
             summary,
             compaction::SUFFIX
         )))
@@ -907,19 +891,18 @@ impl Agent {
             self.compaction_failed("the summary would not reduce the context");
             return Ok(false);
         }
-        if let Err(e) = self.archive_history() {
+        if let Err(e) = self.archive_history(&archive) {
             self.compaction_failed(format!("could not archive the old history: {e:#}"));
             return Ok(false);
         }
         self.history = replacement;
-        if next_task.is_some() {
-            self.meta.pruned_since_task = false;
-        }
+        self.compact_retry_at = None;
         self.last_context = 0;
         self.measured_at = 0;
         self.edited_pending = true;
         let after = self.context_tokens();
         self.persist();
+        self.record_rewrite("compacted", before, after, 0);
         self.emit(Event::Compacted { before, after });
         Ok(true)
     }

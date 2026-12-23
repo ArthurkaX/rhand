@@ -136,9 +136,10 @@ async fn compact_on_task_is_below_or_equal_at_75_percent_and_runs_above() {
     let main = all_text(&calls[1]);
     assert!(main.contains("short summary"), "{main}");
     assert!(main.contains("TAIL_MARKER"), "{main}");
+    assert!(main.contains("<user-message>\nOLD_MARKER"), "{main}");
     assert!(
-        !main.contains("OLD_MARKER"),
-        "old history was summarized away"
+        !main.contains(&"a".repeat(20_000)),
+        "a long old message keeps only its start and end"
     );
     assert_eq!(main.matches("NEW_TASK_MARKER").count(), 1, "{main}");
     assert_eq!(
@@ -377,7 +378,14 @@ async fn compact_on_task_uses_only_the_users_text() {
             },
         ],
     };
-    assert_eq!(a.run_user_outcome(message).await.unwrap().into_answer().unwrap(), "done");
+    assert_eq!(
+        a.run_user_outcome(message)
+            .await
+            .unwrap()
+            .into_answer()
+            .unwrap(),
+        "done"
+    );
     let calls = calls.lock().unwrap();
     assert_eq!(calls.len(), 2);
     let summary = all_text(&calls[0]);
@@ -602,7 +610,6 @@ fn batch_prune_archives_without_overwriting_and_records_telemetry() {
     a.cfg.autocompact = Some(100_000);
     a.cfg.context_window = 1_000_000;
     assert!(a.prune_tool_results());
-    assert!(a.meta.pruned_since_task);
     assert_eq!(
         std::fs::read_to_string(&existing).unwrap(),
         "ORIGINAL_FULL_LOG"
@@ -614,7 +621,8 @@ fn batch_prune_archives_without_overwriting_and_records_telemetry() {
     assert!(compaction::is_archived_tool_result(content));
     assert!(content.contains("001.archived-1.txt"));
     let steps = telemetry::load(&a.session.dir);
-    assert!(steps.iter().any(|s| s.kind == "prune" && s.ok));
+    let prune = steps.iter().find(|s| s.kind == "prune" && s.ok).unwrap();
+    assert!(prune.context_after.unwrap() < prune.context_before.unwrap());
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -628,7 +636,6 @@ fn batch_prune_keeps_history_on_io_failure_and_respects_thresholds_and_off() {
     a.cfg.autocompact = Some(100_000);
     a.cfg.context_window = 1_000_000;
     assert!(!a.prune_tool_results());
-    assert!(!a.meta.pruned_since_task);
     assert_eq!(a.history.len(), original.len());
     assert_eq!(a.history[2].blocks, original[2].blocks);
     let _ = std::fs::remove_dir_all(root);
@@ -650,24 +657,48 @@ fn batch_prune_keeps_history_on_io_failure_and_respects_thresholds_and_off() {
 }
 
 #[tokio::test]
-async fn post_prune_on_task_compact_triggers_above_20_percent_and_resets_flag() {
-    let (mut a, root) = temp_agent("on-task-post-prune");
-    set_on_task_context(&mut a, 65_000, 300_000);
-    a.meta.pruned_since_task = true;
-    let (provider, calls) =
-        ScriptedProvider::new(vec![text_reply("short summary"), text_reply("done")]);
+async fn repeated_compactions_keep_the_task_and_the_first_summary_as_written() {
+    let (mut a, root) = temp_agent("compact-repeat");
+    a.cfg.autocompact = Some(1);
+    a.history = vec![Msg::user_text("TASK: never touch src/a.rs")];
+    for round in 0..4 {
+        a.history.push(Msg::assistant_text(
+            "work ".repeat(20_000) + &round.to_string(),
+        ));
+        a.history.push(Msg::user_text("[harness] turn"));
+        a.history.push(Msg::assistant_text("t".repeat(80_000)));
+        a.provider = Box::new(StubProvider::text(&format!("SUMMARY_{round}")));
+        assert!(a.compact_context(true).await.unwrap(), "round {round}");
+        let text = compaction::text(&a.history[0]);
+        assert_eq!(text.matches("TASK: never touch src/a.rs").count(), 1);
+        for earlier in 0..=round {
+            assert!(text.contains(&format!("SUMMARY_{earlier}")), "{round}");
+        }
+        assert!(text.contains(&format!("compaction-{:04}.json", round + 1)));
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn a_failed_compaction_waits_for_the_context_to_grow() {
+    let (mut a, root) = temp_agent("compact-cooldown");
+    set_on_task_context(&mut a, 101_000, 100_000);
+    let (provider, calls) = ScriptedProvider::new(vec![
+        Err("network down".into()),
+        text_reply("short summary"),
+    ]);
     a.provider = Box::new(provider);
-    assert_eq!(a.run("go ahead".into()).await.unwrap(), "done");
-    let calls = calls.lock().unwrap();
-    assert_eq!(
-        calls.len(),
-        2,
-        "expected summary + main call for short continuation after prune"
-    );
-    assert!(all_text(&calls[0]).contains("<next-task>\ngo ahead\n</next-task>"));
-    assert!(
-        !a.meta.pruned_since_task,
-        "flag must reset after deep compaction"
-    );
+    assert!(!a.compact_context(false).await.unwrap());
+    assert!(!a.compact_context(false).await.unwrap());
+    a.last_context = 105_999;
+    assert!(!a.compact_context(false).await.unwrap());
+    assert_eq!(calls.lock().unwrap().len(), 1, "no retry before 5% growth");
+    a.last_context = 106_000;
+    assert!(a.compact_context(false).await.unwrap());
+    assert_eq!(calls.lock().unwrap().len(), 2);
+    let steps = telemetry::load(&a.session.dir);
+    let done = steps.iter().find(|s| s.kind == "compacted").unwrap();
+    assert_eq!(done.context_before, Some(106_000));
+    assert!(done.context_after.unwrap() < 106_000);
     let _ = std::fs::remove_dir_all(root);
 }

@@ -80,8 +80,6 @@ pub struct Meta {
     pub autocompact: Option<Autocompact>,
     /// A turn was started and has not produced a final answer yet.
     pub unfinished_turn: bool,
-    /// Batch tool-output archival ran since the last completed task boundary.
-    pub pruned_since_task: bool,
 }
 
 impl Meta {
@@ -113,7 +111,6 @@ impl Meta {
             effort: None,
             autocompact: None,
             unfinished_turn: false,
-            pruned_since_task: false,
         }
     }
 }

@@ -68,13 +68,9 @@ impl Agent {
         let on_task_compact = new_task.filter(|text| {
             !text.trim().is_empty()
                 && self.previous_work_finished()
-                && (self
+                && self
                     .on_task_compact_limit()
                     .is_some_and(|limit| self.context_tokens() as f64 > limit)
-                    || (self.meta.pruned_since_task
-                        && self
-                            .pruned_on_task_limit()
-                            .is_some_and(|limit| self.context_tokens() as f64 > limit)))
         });
         if first_message {
             blocks.insert(0, Block::Text(session::context_block(&self.cwd)));
@@ -499,6 +495,8 @@ impl Agent {
             ok,
             prefetch: self.cfg.prefetch,
             error,
+            context_before: None,
+            context_after: None,
         };
         match telemetry::append(&self.session.dir, &step) {
             Ok(()) => {
@@ -512,6 +510,26 @@ impl Agent {
         }
         let prompt = usage.prompt();
         self.last_request_prompt = (prompt > 0).then_some(prompt);
+    }
+
+    /// Records the context size before and after the history was rewritten.
+    pub(super) fn record_rewrite(&mut self, kind: &str, before: u64, after: u64, count: u32) {
+        self.telemetry_seq += 1;
+        let step = telemetry::Step {
+            seq: self.telemetry_seq,
+            turn: self.turns_done,
+            kind: kind.to_string(),
+            time: session::now(),
+            tool_calls: count,
+            ok: true,
+            prefetch: self.cfg.prefetch,
+            context_before: Some(before),
+            context_after: Some(after),
+            ..telemetry::Step::default()
+        };
+        if let Err(e) = telemetry::append(&self.session.dir, &step) {
+            self.emit(Event::Notice(format!("telemetry not saved: {e:#}")));
+        }
     }
 
     /// After a cancelled turn, answers every dangling `tool_use` of the last

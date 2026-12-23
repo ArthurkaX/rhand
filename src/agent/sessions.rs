@@ -312,7 +312,6 @@ impl Agent {
         meta.usage = self.total;
         meta.transcript_edit_pending = self.edited_pending;
         meta.unfinished_turn = self.meta.unfinished_turn;
-        meta.pruned_since_task = self.meta.pruned_since_task;
         let sha = session::save_transcript(&session.dir, &self.history)?;
         meta.transcript_sha = sha.clone();
         session::save_meta(&session.dir, &meta)?;
@@ -375,7 +374,6 @@ impl Agent {
         };
         self.history.truncate(at);
         self.meta.unfinished_turn = false;
-        self.meta.pruned_since_task = false;
         self.turns_done = self
             .history
             .iter()

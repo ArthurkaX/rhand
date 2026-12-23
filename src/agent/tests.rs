@@ -36,6 +36,7 @@ fn agent() -> Agent {
         transcript_sha: String::new(),
         saved_len: 0,
         edited_pending: false,
+        compact_retry_at: None,
         telemetry_seq: 0,
         last_prefix: None,
         last_request_prompt: None,

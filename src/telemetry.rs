@@ -58,7 +58,8 @@ pub struct Step {
     pub seq: u32,
     /// Model reply number this record belongs to.
     pub turn: u32,
-    /// `"step"` for a main-loop request, `"compaction"` for a summary request.
+    /// `"step"` for a main-loop request, `"compaction"` for a summary request,
+    /// `"prune"` for a batch archival, `"compacted"` for an applied compaction.
     pub kind: String,
     /// Unix time when the record was written.
     pub time: u64,
@@ -89,6 +90,11 @@ pub struct Step {
     pub prefetch: bool,
     /// Short failure summary when `ok` is false.
     pub error: Option<String>,
+    /// Estimated context size around a rewrite (`prune` and `compacted` only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_before: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_after: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

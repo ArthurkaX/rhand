@@ -2,7 +2,7 @@
 //!
 //! Serves one embedded page and a few JSON/SSE endpoints on 127.0.0.1. A
 //! session is active when its `rh.pid` names a live process whose
-//! `/proc/<pid>/comm` is `rh`; the page also has a switch to show recent
+//! `/proc/<pid>/comm` is `rh` or `rhand`; the page also has a switch to show recent
 //! sessions by `updated` from `session.json`.
 
 #[allow(dead_code)]
@@ -354,7 +354,7 @@ fn pid_is_rh_in(pid: u32, proc_root: &Path) -> bool {
     }
     let comm = proc_root.join(pid.to_string()).join("comm");
     match std::fs::read_to_string(comm) {
-        Ok(text) => text.trim() == "rh" && !is_zombie(pid, proc_root),
+        Ok(text) => matches!(text.trim(), "rh" | "rhand") && !is_zombie(pid, proc_root),
         Err(_) => false,
     }
 }
@@ -1086,6 +1086,8 @@ mod tests {
         std::fs::write(dir.join("comm"), "rh\n").unwrap();
         assert!(pid_is_rh_in(pid, &root));
         std::fs::write(dir.join("comm"), "rhand\n").unwrap();
+        assert!(pid_is_rh_in(pid, &root));
+        std::fs::write(dir.join("comm"), "other\n").unwrap();
         assert!(!pid_is_rh_in(pid, &root));
         std::fs::write(dir.join("comm"), "rh\n").unwrap();
         std::fs::write(dir.join("stat"), format!("{pid} (rh) Z 1 2 3 4 5 6\n")).unwrap();
